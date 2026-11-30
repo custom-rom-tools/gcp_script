@@ -1,0 +1,59 @@
+From d14c9d28bc9b10b33b6dfe657820516245b11ed5 Mon Sep 17 00:00:00 2001
+From: Codex <codex@local>
+Date: Mon, 30 Nov 2026 09:23:14 +0530
+Subject: [PATCH] fsgen: preserve lib PRODUCT_COPY_FILES paths
+
+---
+ build/soong/etc/prebuilt_etc.go               | 15 +++++++++++++++
+ build/soong/fsgen/prebuilt_etc_modules_gen.go |  2 +-
+ 2 files changed, 16 insertions(+), 1 deletion(-)
+
+diff --git a/build/soong/etc/prebuilt_etc.go b/build/soong/etc/prebuilt_etc.go
+index 7820047..712a69a 100644
+--- a/build/soong/etc/prebuilt_etc.go
++++ b/build/soong/etc/prebuilt_etc.go
+@@ -69,6 +69,7 @@ func RegisterPrebuiltEtcBuildComponents(ctx android.RegistrationContext) {
+ 	ctx.RegisterModuleType("prebuilt_dsp", PrebuiltDSPFactory)
+ 	ctx.RegisterModuleType("prebuilt_rfsa", PrebuiltRFSAFactory)
+ 	ctx.RegisterModuleType("prebuilt_renderscript_bitcode", PrebuiltRenderScriptBitcodeFactory)
++	ctx.RegisterModuleType("prebuilt_lib", PrebuiltLibFactory)
+ 	ctx.RegisterModuleType("prebuilt_media", PrebuiltMediaFactory)
+ 	ctx.RegisterModuleType("prebuilt_voicepack", PrebuiltVoicepackFactory)
+ 	ctx.RegisterModuleType("prebuilt_bin", PrebuiltBinaryFactory)
+@@ -897,6 +898,20 @@ func PrebuiltRenderScriptBitcodeFactory() android.Module {
+ 	return module
+ }
+ 
++// prebuilt_lib installs a prebuilt file to <partition>/lib directory for system
++// image.
++// If soc_specific property is set to true, the prebuilt file is installed to the
++// vendor <partition>/lib directory for vendor image.
++func PrebuiltLibFactory() android.Module {
++	module := &PrebuiltEtc{}
++	module.socInstallDirBase = "lib"
++	InitPrebuiltEtcModule(module, "lib")
++	// This module is device-only
++	android.InitAndroidArchModule(module, android.DeviceSupported, android.MultilibFirst)
++	android.InitDefaultableModule(module)
++	return module
++}
++
+ // prebuilt_rfsa installs a firmware file that will be available through Qualcomm's RFSA
+ // to the <partition>/lib/rfsa directory.
+ func PrebuiltRFSAFactory() android.Module {
+diff --git a/build/soong/fsgen/prebuilt_etc_modules_gen.go b/build/soong/fsgen/prebuilt_etc_modules_gen.go
+index c0f114c..908f77c 100644
+--- a/build/soong/fsgen/prebuilt_etc_modules_gen.go
++++ b/build/soong/fsgen/prebuilt_etc_modules_gen.go
+@@ -202,7 +202,7 @@ var (
+ 		"first_stage_ramdisk": etc.PrebuiltFirstStageRamdiskFactory,
+ 		"fonts":               etc.PrebuiltFontFactory,
+ 		"framework":           etc.PrebuiltFrameworkFactory,
+-		"lib":                 etc.PrebuiltRenderScriptBitcodeFactory,
++		"lib":                 etc.PrebuiltLibFactory,
+ 		"lib64":               etc.PrebuiltRenderScriptBitcodeFactory,
+ 		"lib/rfsa":            etc.PrebuiltRFSAFactory,
+ 		"media":               etc.PrebuiltMediaFactory,
+-- 
+2.54.0 (Apple Git-157)
+

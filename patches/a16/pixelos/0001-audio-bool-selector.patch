@@ -1,0 +1,24 @@
+Subject: [PATCH] audio: use bool selector for speaker layout config
+
+The device common tree sets skip_speaker_layout_channel_mask_field as a
+boolean. Match the Soong select key type in PixelOS Android 16's audio
+interfaces tree.
+
+---
+ audio/common/all-versions/default/Android.bp | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/audio/common/all-versions/default/Android.bp b/audio/common/all-versions/default/Android.bp
+--- a/audio/common/all-versions/default/Android.bp
++++ b/audio/common/all-versions/default/Android.bp
+@@ -81,7 +81,7 @@ cc_defaults {
+     ],
+ 
+     cflags: select(soong_config_variable("android_hardware_audio", "skip_speaker_layout_channel_mask_field"), {
+-        "true": ["-include common/all-versions/SkipSpeakerLayoutChannelMaskField.h"],
++        true: ["-include common/all-versions/SkipSpeakerLayoutChannelMaskField.h"],
+         default: [],
+     }),
+ }
+-- 
+2.39.2

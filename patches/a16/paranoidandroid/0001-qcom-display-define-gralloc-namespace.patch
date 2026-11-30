@@ -1,0 +1,17 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+Subject: [PATCH] hardware: qcom: display: define gralloc Soong namespace
+
+Qualcomm vendor Adreno modules import hardware/qcom/display/gralloc.
+Declare that namespace so Soong can resolve those vendor modules.
+
+---
+diff --git a/hardware/qcom/display/gralloc/Android.bp b/hardware/qcom/display/gralloc/Android.bp
+--- a/hardware/qcom/display/gralloc/Android.bp
++++ b/hardware/qcom/display/gralloc/Android.bp
+@@ -1,3 +1,6 @@
++soong_namespace {
++}
++
+ //libgralloc
+ cc_library_shared {
+     name: "libgralloc.qti",

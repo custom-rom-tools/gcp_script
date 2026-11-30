@@ -1,0 +1,442 @@
+{
+  "evolution": {
+    "name": "Evolution X",
+    "aliases": [
+      "evox"
+    ],
+    "default_variant": "userdebug",
+    "versions": {
+      "16": {
+        "rom_manifest_url": "https://github.com/Evolution-X/manifest",
+        "rom_manifest_branch": "bka",
+        "build_target": "evolution",
+        "lunch_prefix": "lineage",
+        "lunch_suffix": "bp4a",
+        "fallback_lunch_without_suffix": false,
+        "work_dir": "/mnt/rom/evox",
+        "disk_mount": "/mnt/rom",
+        "disk_name": "gcp-rom-disk",
+        "upload_subdir_suffix": "EvolutionX/16",
+        "devices": {
+          "RMX2061": {
+            "name": "Realme 6 Pro",
+            "manifest_url": "https://github.com/realme-atoll/RMX2061-manifest",
+            "manifest_branch": "evolution/bka"
+          },
+          "RMX2170": {
+            "name": "Realme 7 Pro",
+            "manifest_url": "https://github.com/realme-atoll/RMX2170-manifest",
+            "manifest_branch": "evolution/bka"
+          },
+          "RMX3081": {
+            "name": "Realme 8 Pro",
+            "manifest_url": "https://github.com/realme-atoll/RMX3081-manifest",
+            "manifest_branch": "evolution/bka"
+          }
+        }
+      },
+      "17": {
+        "rom_manifest_url": "https://github.com/Evolution-X/manifest",
+        "rom_manifest_branch": "cnb",
+        "build_target": "evolution",
+        "lunch_prefix": "lineage",
+        "lunch_suffix": "cp2a",
+        "fallback_lunch_without_suffix": false,
+        "work_dir": "/mnt/rom/evox",
+        "disk_mount": "/mnt/rom",
+        "disk_name": "gcp-rom-disk",
+        "upload_subdir_suffix": "EvolutionX/17",
+        "devices": {
+          "RMX2061": {
+            "name": "Realme 6 Pro",
+            "manifest_url": "https://github.com/realme-atoll/RMX2061-manifest",
+            "manifest_branch": "evolution/cnb"
+          },
+          "RMX2170": {
+            "name": "Realme 7 Pro",
+            "manifest_url": "https://github.com/realme-atoll/RMX2170-manifest",
+            "manifest_branch": "evolution/cnb"
+          },
+          "RMX3081": {
+            "name": "Realme 8 Pro",
+            "manifest_url": "https://github.com/realme-atoll/RMX3081-manifest",
+            "manifest_branch": "evolution/cnb"
+          }
+        }
+      }
+    }
+  },
+  "lineage": {
+    "name": "LineageOS",
+    "aliases": [
+      "los"
+    ],
+    "default_variant": "userdebug",
+    "versions": {
+      "16": {
+        "rom_manifest_url": "https://github.com/LineageOS/android.git",
+        "rom_manifest_branch": "lineage-23.2",
+        "build_target": "bacon",
+        "lunch_prefix": "lineage",
+        "lunch_suffix": "bp4a",
+        "fallback_lunch_without_suffix": false,
+        "work_dir": "/mnt/rom/los",
+        "disk_mount": "/mnt/rom",
+        "disk_name": "gcp-rom-disk",
+        "upload_subdir_suffix": "LineageOS/16",
+        "devices": {
+          "RMX2061": {
+            "name": "Realme 6 Pro",
+            "manifest_url": "https://github.com/realme-atoll/RMX2061-manifest",
+            "manifest_branch": "lineage/23.0"
+          },
+          "RMX2170": {
+            "name": "Realme 7 Pro",
+            "manifest_url": "https://github.com/realme-atoll/RMX2170-manifest",
+            "manifest_branch": "lineage/23.0"
+          },
+          "RMX3081": {
+            "name": "Realme 8 Pro",
+            "manifest_url": "https://github.com/realme-atoll/RMX3081-manifest",
+            "manifest_branch": "lineage/23.0"
+          }
+        }
+      },
+      "17": {
+        "rom_manifest_url": "https://github.com/LineageOS/android.git",
+        "rom_manifest_branch": "lineage-24.0",
+        "build_target": "bacon",
+        "lunch_prefix": "lineage",
+        "lunch_suffix": "cp2a",
+        "fallback_lunch_without_suffix": false,
+        "work_dir": "/mnt/rom/los",
+        "disk_mount": "/mnt/rom",
+        "disk_name": "gcp-rom-disk",
+        "upload_subdir_suffix": "LineageOS/17",
+        "devices": {
+          "RMX2061": {
+            "name": "Realme 6 Pro",
+            "manifest_url": "https://github.com/realme-atoll/RMX2061-manifest",
+            "manifest_branch": "lineage/24.0"
+          },
+          "RMX2170": {
+            "name": "Realme 7 Pro",
+            "manifest_url": "https://github.com/realme-atoll/RMX2170-manifest",
+            "manifest_branch": "lineage/24.0"
+          },
+          "RMX3081": {
+            "name": "Realme 8 Pro",
+            "manifest_url": "https://github.com/realme-atoll/RMX3081-manifest",
+            "manifest_branch": "lineage/24.0"
+          }
+        }
+      }
+    }
+  },
+  "lunaris": {
+    "name": "Lunaris AOSP",
+    "aliases": [
+      "lunar"
+    ],
+    "default_variant": "userdebug",
+    "versions": {
+      "16": {
+        "rom_manifest_url": "https://github.com/Lunaris-AOSP/android",
+        "rom_manifest_branch": "16.2",
+        "build_target": "bacon",
+        "lunch_prefix": "lineage",
+        "lunch_suffix": "bp4a",
+        "fallback_lunch_without_suffix": false,
+        "work_dir": "/mnt/rom/lunaris",
+        "disk_mount": "/mnt/rom",
+        "disk_name": "gcp-rom-disk",
+        "upload_subdir_suffix": "Lunaris/16",
+        "devices": {
+          "RMX2061": {
+            "name": "Realme 6 Pro",
+            "manifest_url": "https://github.com/realme-atoll/RMX2061-manifest",
+            "manifest_branch": "lunaris/16.2"
+          },
+          "RMX2170": {
+            "name": "Realme 7 Pro",
+            "manifest_url": "https://github.com/realme-atoll/RMX2170-manifest",
+            "manifest_branch": "lunaris/16.2"
+          },
+          "RMX3081": {
+            "name": "Realme 8 Pro",
+            "manifest_url": "https://github.com/realme-atoll/RMX3081-manifest",
+            "manifest_branch": "lunaris/16.2"
+          }
+        }
+      }
+    }
+  },
+  "crdroid": {
+    "name": "crDroid",
+    "aliases": [
+      "cr"
+    ],
+    "default_variant": "userdebug",
+    "versions": {
+      "16": {
+        "rom_manifest_url": "https://github.com/crdroidandroid/android.git",
+        "rom_manifest_branch": "16.0",
+        "build_target": "bacon",
+        "lunch_prefix": "lineage",
+        "lunch_suffix": "bp4a",
+        "fallback_lunch_without_suffix": false,
+        "work_dir": "/mnt/rom/crdroid",
+        "disk_mount": "/mnt/rom",
+        "disk_name": "gcp-rom-disk",
+        "upload_subdir_suffix": "crDroid/16",
+        "devices": {
+          "RMX2061": {
+            "name": "Realme 6 Pro",
+            "manifest_url": "https://github.com/realme-atoll/RMX2061-manifest",
+            "manifest_branch": "crdroid/16.0"
+          },
+          "RMX2170": {
+            "name": "Realme 7 Pro",
+            "manifest_url": "https://github.com/realme-atoll/RMX2170-manifest",
+            "manifest_branch": "crdroid/16.0"
+          },
+          "RMX3081": {
+            "name": "Realme 8 Pro",
+            "manifest_url": "https://github.com/realme-atoll/RMX3081-manifest",
+            "manifest_branch": "crdroid/16.0"
+          }
+        }
+      },
+      "17": {
+        "rom_manifest_url": "https://github.com/crdroidandroid/android.git",
+        "rom_manifest_branch": "17.0",
+        "build_target": "bacon",
+        "lunch_prefix": "lineage",
+        "lunch_suffix": "cp2a",
+        "fallback_lunch_without_suffix": false,
+        "work_dir": "/mnt/rom/crdroid",
+        "disk_mount": "/mnt/rom",
+        "disk_name": "gcp-rom-disk",
+        "upload_subdir_suffix": "crDroid/17",
+        "devices": {
+          "RMX2061": {
+            "name": "Realme 6 Pro",
+            "manifest_url": "https://github.com/realme-atoll/RMX2061-manifest",
+            "manifest_branch": "crdroid/17.0"
+          },
+          "RMX2170": {
+            "name": "Realme 7 Pro",
+            "manifest_url": "https://github.com/realme-atoll/RMX2170-manifest",
+            "manifest_branch": "crdroid/17.0"
+          },
+          "RMX3081": {
+            "name": "Realme 8 Pro",
+            "manifest_url": "https://github.com/realme-atoll/RMX3081-manifest",
+            "manifest_branch": "crdroid/17.0"
+          }
+        }
+      }
+    }
+  },
+  "pixelos": {
+    "name": "PixelOS",
+    "aliases": [
+      "pos"
+    ],
+    "default_variant": "userdebug",
+    "versions": {
+      "16": {
+        "rom_manifest_url": "https://github.com/PixelOS-AOSP/android_manifest.git",
+        "rom_manifest_branch": "sixteen",
+        "build_target": "pixelos",
+        "lunch_prefix": "lineage",
+        "lunch_suffix": "bp2a",
+        "fallback_lunch_without_suffix": false,
+        "work_dir": "/mnt/rom/pixelos",
+        "disk_mount": "/mnt/rom",
+        "disk_name": "gcp-rom-disk",
+        "upload_subdir_suffix": "PixelOS/16",
+        "devices": {
+          "RMX2061": {
+            "name": "Realme 6 Pro",
+            "manifest_url": "https://github.com/realme-atoll/RMX2061-manifest",
+            "manifest_branch": "pixelos/sixteen"
+          },
+          "RMX2170": {
+            "name": "Realme 7 Pro",
+            "manifest_url": "https://github.com/realme-atoll/RMX2170-manifest",
+            "manifest_branch": "pixelos/sixteen"
+          },
+          "RMX3081": {
+            "name": "Realme 8 Pro",
+            "manifest_url": "https://github.com/realme-atoll/RMX3081-manifest",
+            "manifest_branch": "pixelos/sixteen"
+          }
+        }
+      },
+      "17": {
+        "rom_manifest_url": "https://github.com/PixelOS-AOSP/android_manifest.git",
+        "rom_manifest_branch": "seventeen",
+        "build_target": "pixelos",
+        "lunch_prefix": "lineage",
+        "lunch_suffix": "cp2a",
+        "fallback_lunch_without_suffix": false,
+        "work_dir": "/mnt/rom/pixelos",
+        "disk_mount": "/mnt/rom",
+        "disk_name": "gcp-rom-disk",
+        "upload_subdir_suffix": "PixelOS/17",
+        "devices": {
+          "RMX2061": {
+            "name": "Realme 6 Pro",
+            "manifest_url": "https://github.com/realme-atoll/RMX2061-manifest",
+            "manifest_branch": "pixelos/seventeen"
+          },
+          "RMX2170": {
+            "name": "Realme 7 Pro",
+            "manifest_url": "https://github.com/realme-atoll/RMX2170-manifest",
+            "manifest_branch": "pixelos/seventeen"
+          },
+          "RMX3081": {
+            "name": "Realme 8 Pro",
+            "manifest_url": "https://github.com/realme-atoll/RMX3081-manifest",
+            "manifest_branch": "pixelos/seventeen"
+          }
+        }
+      }
+    }
+  },
+  "aospa": {
+    "name": "Paranoid Android",
+    "aliases": [
+      "pa"
+    ],
+    "default_variant": "userdebug",
+    "versions": {
+      "16": {
+        "rom_manifest_url": "https://github.com/AOSPA/manifest.git",
+        "rom_manifest_branch": "beryl",
+        "build_target": "otapackage",
+        "lunch_prefix": "aospa",
+        "lunch_suffix": "",
+        "fallback_lunch_without_suffix": false,
+        "work_dir": "/mnt/rom/aospa",
+        "disk_mount": "/mnt/rom",
+        "disk_name": "gcp-rom-disk",
+        "upload_subdir_suffix": "AOSPA/16",
+        "devices": {
+          "RMX2061": {
+            "name": "Realme 6 Pro",
+            "manifest_url": "https://github.com/realme-atoll/RMX2061-manifest",
+            "manifest_branch": "aospa/beryl"
+          },
+          "RMX2170": {
+            "name": "Realme 7 Pro",
+            "manifest_url": "https://github.com/realme-atoll/RMX2170-manifest",
+            "manifest_branch": "aospa/beryl"
+          },
+          "RMX3081": {
+            "name": "Realme 8 Pro",
+            "manifest_url": "https://github.com/realme-atoll/RMX3081-manifest",
+            "manifest_branch": "aospa/beryl"
+          }
+        }
+      },
+      "17": {
+        "rom_manifest_url": "https://github.com/AOSPA/manifest.git",
+        "rom_manifest_branch": "calcite",
+        "build_target": "otapackage",
+        "lunch_prefix": "aospa",
+        "lunch_suffix": "",
+        "fallback_lunch_without_suffix": false,
+        "work_dir": "/mnt/rom/aospa",
+        "disk_mount": "/mnt/rom",
+        "disk_name": "gcp-rom-disk",
+        "upload_subdir_suffix": "AOSPA/17",
+        "devices": {
+          "RMX2061": {
+            "name": "Realme 6 Pro",
+            "manifest_url": "https://github.com/realme-atoll/RMX2061-manifest",
+            "manifest_branch": "aospa/calcite"
+          },
+          "RMX2170": {
+            "name": "Realme 7 Pro",
+            "manifest_url": "https://github.com/realme-atoll/RMX2170-manifest",
+            "manifest_branch": "aospa/calcite"
+          },
+          "RMX3081": {
+            "name": "Realme 8 Pro",
+            "manifest_url": "https://github.com/realme-atoll/RMX3081-manifest",
+            "manifest_branch": "aospa/calcite"
+          }
+        }
+      }
+    }
+  },
+  "derpfest": {
+    "name": "DerpFest",
+    "aliases": [
+      "derp"
+    ],
+    "default_variant": "userdebug",
+    "versions": {
+      "16": {
+        "rom_manifest_url": "https://github.com/DerpFest-AOSP/android_manifest.git",
+        "rom_manifest_branch": "16",
+        "build_target": "derp",
+        "lunch_prefix": "lineage",
+        "lunch_suffix": "bp2a",
+        "fallback_lunch_without_suffix": false,
+        "work_dir": "/mnt/rom/derpfest",
+        "disk_mount": "/mnt/rom",
+        "disk_name": "gcp-rom-disk",
+        "upload_subdir_suffix": "DerpFest/16",
+        "devices": {
+          "RMX2061": {
+            "name": "Realme 6 Pro",
+            "manifest_url": "https://github.com/realme-atoll/RMX2061-manifest",
+            "manifest_branch": "derpfest/16"
+          },
+          "RMX2170": {
+            "name": "Realme 7 Pro",
+            "manifest_url": "https://github.com/realme-atoll/RMX2170-manifest",
+            "manifest_branch": "derpfest/16"
+          },
+          "RMX3081": {
+            "name": "Realme 8 Pro",
+            "manifest_url": "https://github.com/realme-atoll/RMX3081-manifest",
+            "manifest_branch": "derpfest/16"
+          }
+        }
+      },
+      "17": {
+        "rom_manifest_url": "https://github.com/DerpFest-AOSP/android_manifest.git",
+        "rom_manifest_branch": "17",
+        "build_target": "derp",
+        "lunch_prefix": "lineage",
+        "lunch_suffix": "cp2a",
+        "fallback_lunch_without_suffix": false,
+        "work_dir": "/mnt/rom/derpfest",
+        "disk_mount": "/mnt/rom",
+        "disk_name": "gcp-rom-disk",
+        "upload_subdir_suffix": "DerpFest/17",
+        "devices": {
+          "RMX2061": {
+            "name": "Realme 6 Pro",
+            "manifest_url": "https://github.com/realme-atoll/RMX2061-manifest",
+            "manifest_branch": "derpfest/17"
+          },
+          "RMX2170": {
+            "name": "Realme 7 Pro",
+            "manifest_url": "https://github.com/realme-atoll/RMX2170-manifest",
+            "manifest_branch": "derpfest/17"
+          },
+          "RMX3081": {
+            "name": "Realme 8 Pro",
+            "manifest_url": "https://github.com/realme-atoll/RMX3081-manifest",
+            "manifest_branch": "derpfest/17"
+          }
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,63 @@
+{
+  "default_zone": "us-central1-a",
+  "default_machine_type": "t2d-standard-16",
+  "machine_types": [
+    { "type": "t2d-standard-8",  "desc": " 8 AMD Milan vCPU,  32GB RAM (Budget Dev,    ~$0.338/hr)" },
+    { "type": "n2d-standard-8",  "desc": " 8 AMD Rome vCPU,   32GB RAM (Budget,         ~$0.349/hr)" },
+    { "type": "c2d-standard-8",  "desc": " 8 AMD Milan vCPU,  32GB RAM (Compute Budget, ~$0.363/hr)" },
+    { "type": "t2d-standard-16", "desc": "16 AMD Milan vCPU,  64GB RAM (Cheapest 16c,   ~$0.675/hr)" },
+    { "type": "n2d-standard-16", "desc": "16 AMD Rome vCPU,   64GB RAM (Balanced 16c,   ~$0.698/hr)" },
+    { "type": "c2d-standard-16", "desc": "16 AMD Milan vCPU,  64GB RAM (Fastest 16c,    ~$0.726/hr)" },
+    { "type": "n2-standard-16",  "desc": "16 Intel Ice Lake,  64GB RAM (High Quota,     ~$0.778/hr)" },
+    { "type": "c2-standard-16",  "desc": "16 Intel Cascade,   64GB RAM (Intel Fallback, ~$0.835/hr)" },
+    { "type": "c2d-standard-32", "desc": "32 AMD Milan vCPU, 128GB RAM (Fastest 32c,    ~$1.452/hr)" },
+    { "type": "n2-standard-32",  "desc": "32 Intel Ice Lake, 128GB RAM (Intel 32c,      ~$1.556/hr)" }
+  ],
+  "disks": {
+    "general": {
+      "name": "gcp-general-disk",
+      "size_gb": 500,
+      "type": "pd-balanced",
+      "device_name": "rom-general",
+      "default_mount": "/mnt/rom",
+      "role": "General Shared ROM & Kernel Disk (/mnt/rom)"
+    },
+    "rom": {
+      "name": "gcp-rom-disk",
+      "size_gb": 500,
+      "type": "pd-balanced",
+      "device_name": "rom-disk",
+      "default_mount": "/mnt/rom",
+      "role": "Dedicated ROM & Kernel Storage (/mnt/rom)"
+    },
+    "rom_a16": {
+      "name": "gcp-rom-a16-disk",
+      "size_gb": 500,
+      "type": "pd-balanced",
+      "device_name": "rom-a16",
+      "default_mount": "/mnt/rom",
+      "role": "ROM & Kernel Storage (/mnt/rom)"
+    },
+    "rom_a17": {
+      "name": "gcp-rom-a17-disk",
+      "size_gb": 500,
+      "type": "pd-balanced",
+      "device_name": "rom-a17",
+      "default_mount": "/mnt/rom",
+      "role": "ROM & Kernel Storage (/mnt/rom)"
+    },
+    "recovery": {
+      "name": "gcp-recovery-disk",
+      "size_gb": 300,
+      "type": "pd-balanced",
+      "device_name": "rom-recovery",
+      "default_mount": "/mnt/recovery",
+      "role": "Dedicated Recovery Storage (/mnt/recovery)"
+    },
+    "boot": {
+      "size_gb": 30,
+      "type": "pd-standard",
+      "role": "OS Boot Disk (Ubuntu 22.04 LTS, CCache, Toolchains)"
+    }
+  }
+}
