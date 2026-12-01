@@ -182,6 +182,9 @@ def resolve_target_path(item: str) -> Path:
 
     # Check common VM build mount paths
     for mnt_base in [
+        Path("/mnt/kernel/atoll"),
+        Path("/mnt/kernel"),
+        Path("/mnt/rom/kernel"),
         Path("/mnt/rom/evox"),
         Path("/mnt/rom/los"),
         Path("/mnt/rom/lunaris"),
@@ -189,9 +192,9 @@ def resolve_target_path(item: str) -> Path:
         Path("/mnt/recovery/ofrp"),
         Path("/mnt/recovery/twrp"),
     ]:
-        cand = mnt_base / "out" / "target" / "product" / item
-        if cand.is_dir():
-            return cand
+        for cand in (mnt_base / "out" / "kernel", mnt_base / "out" / "target" / "product" / item):
+            if cand.is_dir():
+                return cand
 
     return p
 
@@ -259,31 +262,42 @@ def discover_candidates(search_dir: Path, build_type: str, remote_subdir: str = 
                 candidates.append(chosen[0])
 
         case "kernel":
-            all_imgs = list(search_dir.glob("*.img"))
-            if not all_imgs and search_dir.name == "product":
-                all_imgs = list(search_dir.glob("*/*.img"))
-            imgs = [
-                i for i in all_imgs
-                if i.name.lower() == "boot.img"
-                or i.stem.lower().startswith("boot-")
-                or i.stem.lower().startswith("boot_")
+            all_zips = list(search_dir.glob("*.zip"))
+            if not all_zips and search_dir.name == "product":
+                all_zips = list(search_dir.glob("*/*.zip"))
+            kernel_zips = [
+                z for z in all_zips
+                if not any(ign in z.name.lower() for ign in ["target_files", "target-files", "symbols", "ota_update"])
             ]
-            if not imgs:
+            if kernel_zips:
+                kernel_zips.sort(key=get_build_sort_key, reverse=True)
+                candidates.append(kernel_zips[0])
+            else:
+                all_imgs = list(search_dir.glob("*.img"))
+                if not all_imgs and search_dir.name == "product":
+                    all_imgs = list(search_dir.glob("*/*.img"))
                 imgs = [
                     i for i in all_imgs
-                    if not any(
-                        skip in i.name.lower()
-                        for skip in ["recovery", "dtbo", "logo", "vbmeta", "super",
-                                     "vendor_boot", "init_boot"]
-                    )
+                    if i.name.lower() == "boot.img"
+                    or i.stem.lower().startswith("boot-")
+                    or i.stem.lower().startswith("boot_")
                 ]
-            if imgs:
-                imgs.sort(key=get_build_sort_key, reverse=True)
-                candidates.append(imgs[0])
-            dtbo_imgs = [i for i in all_imgs if i.name.lower() == "dtbo.img"]
-            if dtbo_imgs:
-                dtbo_imgs.sort(key=get_build_sort_key, reverse=True)
-                candidates.append(dtbo_imgs[0])
+                if not imgs:
+                    imgs = [
+                        i for i in all_imgs
+                        if not any(
+                            skip in i.name.lower()
+                            for skip in ["recovery", "dtbo", "logo", "vbmeta", "super",
+                                         "vendor_boot", "init_boot"]
+                        )
+                    ]
+                if imgs:
+                    imgs.sort(key=get_build_sort_key, reverse=True)
+                    candidates.append(imgs[0])
+                dtbo_imgs = [i for i in all_imgs if i.name.lower() == "dtbo.img"]
+                if dtbo_imgs:
+                    dtbo_imgs.sort(key=get_build_sort_key, reverse=True)
+                    candidates.append(dtbo_imgs[0])
 
         case "rom" | _:
             all_zips = list(search_dir.glob("*.zip"))
@@ -813,6 +827,7 @@ def record_links(entries: list[tuple[str, str, str]], remote_subdir: str) -> Non
     for extra_dest in [
         Path("/mnt/rom/.upload_links.log"),
         Path("/mnt/recovery/.upload_links.log"),
+        Path("/mnt/kernel/.upload_links.log"),
         Path("/tmp/.upload_links.log"),
     ]:
         try:

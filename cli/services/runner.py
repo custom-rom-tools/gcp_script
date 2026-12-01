@@ -255,7 +255,7 @@ fi
 if [ -n "$active" ]; then
     echo BUILD_ALREADY_RUNNING
     echo "$active"
-    for f in /mnt/rom/build.status /mnt/recovery/build.status; do
+    for f in /mnt/rom/build.status /mnt/recovery/build.status /mnt/kernel/build.status; do
         [ -f "$f" ] && echo "$f: $(cat "$f")"
     done
 else
@@ -417,6 +417,9 @@ echo {q_mp} | sudo tee {q_mp}/.last_mount >/dev/null 2>&1 || true
 echo {shlex.quote(marker)} | sudo tee {q_target} >/dev/null 2>&1 || true
 if [ {shlex.quote(branch)} = 'recovery' ] && [ {q_mp} != '/mnt/recovery' ]; then
     sudo mkdir -p {q_mp}/recovery && sudo ln -sfn {q_mp}/recovery /mnt/recovery
+fi
+if [ {shlex.quote(branch)} = 'kernel' ] && [ {q_mp} != '/mnt/kernel' ]; then
+    sudo mkdir -p {q_mp}/kernel && sudo ln -sfn {q_mp}/kernel /mnt/kernel
 fi
 echo "BUILD_STATUS: RUNNING ($BUILD_VARIANT) - $(date)" | sudo tee {q_status} >/dev/null 2>&1 || true
 
@@ -630,7 +633,7 @@ def _target_work_folder(target_type: str, name: str, version: str = "") -> str:
                             return Path(ver_cfg["work_dir"]).name
         except Exception:
             pass
-        return "evox"
+        return "atoll"
     else:  # rom
         try:
             cfg_path = REPO_ROOT / "configs" / "rom.json"
@@ -700,11 +703,10 @@ def _is_same_build_source(
         if prev_work_folder and target_work_folder and prev_work_folder == target_work_folder:
             return True
 
-    # 4. Kernel <-> Evolution X ROM cross-compatibility (both share evox workspace)
-    is_current_evo_kernel = (t_type == "kernel") or (t_type == "rom" and "evo" in t_name)
-    is_prev_evo_kernel = any(k in p_clean for k in ("kernel", "atoll", "evolution", "evox", "evo"))
-    if is_current_evo_kernel and is_prev_evo_kernel:
-        return True
+    # 4. Standalone kernel builds live on /mnt/kernel (/mnt/kernel/atoll)
+    if t_type == "kernel" or mount_point == "/mnt/kernel":
+        if p_type == "kernel" or target_work_folder in dir_list or any(k in p_clean for k in ("kernel", "atoll")):
+            return True
 
     # 5. Recovery builds on /mnt/recovery (OrangeFox and TWRP coexist in separate subfolders)
     if t_type == "recovery" or mount_point == "/mnt/recovery":
@@ -848,6 +850,8 @@ def dispatch_build(
     auto_shutdown: bool = True,
     format_disk: bool = False,
     attach_live: bool = True,
+    rom_kernel_only: bool = False,
+    kernel_flavor: str = "",
 ) -> bool:
     """Deploy and launch a build pipeline inside the remote tmux session."""
     target_type = (target_type or "rom").lower()
@@ -867,14 +871,14 @@ def dispatch_build(
         detail_label = f"{name.upper()} • {device.strip().upper()}"
         target_id = f"recovery:{name.lower()}:recovery"
     elif target_type == "kernel":
-        resolved = resolve_build_disk(vm, version)
-        # Kernel builds share the ROM workspace, so track the same target.
+        resolved = resolve_build_disk(vm, "kernel")
         branch = target_type
         rom_display = _format_display_name(name)
-        target_label = f"{rom_display} A{version} Kernel"
+        flavor_tag = (kernel_flavor or "custom").lower()
+        target_label = f"{rom_display} A{version} Kernel ({flavor_tag})"
         build_label = f"KERNEL A{version}"
-        win_label = f"kernel-{name}-{version}".lower()
-        detail_label = f"{name} • {device.strip().upper()}"
+        win_label = f"kernel-{name}-{version}-{flavor_tag}".lower()
+        detail_label = f"{flavor_tag.upper()} • {device.strip().upper()}"
         target_id = f"kernel:{name.lower()}:{version}"
     else:
         resolved = resolve_build_disk(vm, version)
@@ -888,10 +892,16 @@ def dispatch_build(
             target_id = f"rom:{name.lower()}:{version}"
         else:
             rom_display = _format_display_name(name)
-            target_label = f"{rom_display} ROM A{version}"
-            build_label = f"ROM A{version}"
-            win_label = f"{name}_{device}".lower()
-            detail_label = f"{rom_display} • {device.strip().upper()}"
+            if rom_kernel_only:
+                target_label = f"{rom_display} Kernel A{version}"
+                build_label = f"ROM KERNEL A{version}"
+                win_label = f"{name}_kernel_{device}".lower()
+                detail_label = f"{rom_display} Kernel • {device.strip().upper()}"
+            else:
+                target_label = f"{rom_display} ROM A{version}"
+                build_label = f"ROM A{version}"
+                win_label = f"{name}_{device}".lower()
+                detail_label = f"{rom_display} • {device.strip().upper()}"
             target_id = f"rom:{name.lower()}:{version}"
 
     target_disk = resolved["disk"]
@@ -899,15 +909,25 @@ def dispatch_build(
     disk_mode = resolved["mode"]
 
     clear_screen()
-    header_title = f"{rom_display.upper()} A{version} BUILD" if (name.lower() == "all" or "," in name) else f"{name.upper()} {target_type.upper()} BUILD"
+    if name.lower() == "all" or "," in name:
+        header_title = f"{rom_display.upper()} A{version} BUILD"
+    elif rom_kernel_only:
+        header_title = f"{name.upper()} KERNEL (BOOTIMAGE) BUILD"
+    else:
+        header_title = f"{name.upper()} {target_type.upper()} BUILD"
     print_header(header_title)
     print(f"{CYAN}Target Device{NC}       {device}")
-    print(f"{CYAN}Build Type / Variant{NC} {variant}")
-    mode_label = "(General Shared Fallback)" if disk_mode == "general" else "(Specific)"
+    if target_type == "kernel" and kernel_flavor:
+        print(f"{CYAN}Kernel Flavor{NC}       {kernel_flavor}")
+    elif target_type != "kernel":
+        print(f"{CYAN}Build Type / Variant{NC} {variant}")
+    mode_label = "(General Shared Fallback)" if disk_mode in ("general", "shared-kernel", "shared-recovery") else "(Specific)"
     print(f"{CYAN}Target Storage Disk{NC}  {target_disk} {YELLOW}{mode_label}{NC}")
     print(f"{CYAN}Mount Point Path{NC}     {mount_point}")
     if target_type == "recovery" and mount_point != "/mnt/recovery":
         print(f"{CYAN}Recovery Workspace{NC}   {mount_point}/recovery")
+    elif target_type == "kernel" and mount_point != "/mnt/kernel":
+        print(f"{CYAN}Kernel Workspace{NC}     {mount_point}/kernel")
     print(f"{CYAN}SourceForge Upload{NC}   {sf_upload}")
     print(f"{CYAN}Gofile.io Upload{NC}     {gofile_upload}")
     shutdown_text = ("Power off immediately on success (30m idle fallback on error)"
@@ -952,11 +972,15 @@ def dispatch_build(
     if target_type == "kernel":
         args = ["--kernel", name, "--ver", str(version), "--dev", device,
                 "--variant", variant]
+        if kernel_flavor:
+            args.extend(["--kernel-flavor", kernel_flavor])
     elif target_type == "recovery":
         args = ["--recovery", name, "--dev", device, "--variant", variant]
     else:
         args = ["--rom", name, "--ver", str(version), "--dev", device,
                 "--variant", variant]
+        if rom_kernel_only:
+            args.append("--kernel-only")
     if sf_upload:
         args.append("--sf")
     else:

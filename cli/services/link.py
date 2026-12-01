@@ -128,6 +128,7 @@ def sync_links_from_vm(vm: dict) -> list[str]:
                 "cat ~/.upload_links.log "
                 "/mnt/rom/.upload_links.log "
                 "/mnt/recovery/.upload_links.log "
+                "/mnt/kernel/.upload_links.log "
                 "/tmp/.upload_links.log 2>/dev/null || true"
             )
             res = vm_exec(vm, cmd, check=False, timeout=10)

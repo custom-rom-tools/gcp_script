@@ -112,27 +112,28 @@ def submenu_swap_manager(vm: dict):
         print()
         print(f" {GREEN}1){NC} {GREEN}Create Swap on ROM Mount (/mnt/rom){NC}")
         print(f" {GREEN}2){NC} {GREEN}Create Swap on Recovery Mount (/mnt/recovery){NC}")
-        print(f" {GREEN}3){NC} {GREEN}Create Swap on Boot Disk (/){NC}")
-        print(f" {GREEN}4){NC} {YELLOW}Turn Off All Swap (swapoff -a){NC}")
-        print(f" {GREEN}5){NC} {RED}Delete Swapfile{NC}")
+        print(f" {GREEN}3){NC} {GREEN}Create Swap on Kernel Mount (/mnt/kernel){NC}")
+        print(f" {GREEN}4){NC} {GREEN}Create Swap on Boot Disk (/){NC}")
+        print(f" {GREEN}5){NC} {YELLOW}Turn Off All Swap (swapoff -a){NC}")
+        print(f" {GREEN}6){NC} {RED}Delete Swapfile{NC}")
         print()
         print(f"   {CYAN}0){NC} Back")
         print(f"   {YELLOW}r){NC} Reload")
         print(f"   {RED}q){NC} Quit")
         print_divider()
 
-        choice = read_input(" Select option [0-5, r, q, default: 0]: ").strip().lower() or "0"
+        choice = read_input(" Select option [0-6, r, q, default: 0]: ").strip().lower() or "0"
         if choice == "0":
             return
         if choice in ("r", "reload", "refresh"):
             continue
 
-        if choice in ("1", "2"):
+        if choice in ("1", "2", "3"):
             if not is_vm_running(vm):
                 print(">>> VM is powered OFF. Start it first.")
                 pause()
                 continue
-            mount = {"1": "/mnt/rom", "2": "/mnt/recovery"}[choice]
+            mount = {"1": "/mnt/rom", "2": "/mnt/recovery", "3": "/mnt/kernel"}[choice]
             size = _prompt_size(16)
             if size < 0:
                 print(">>> Swap creation cancelled.")
@@ -145,7 +146,7 @@ def submenu_swap_manager(vm: dict):
             if create_swap(vm, mount, size):
                 print(f">>> {size}GB swap active at {mount}/swapfile.")
             pause()
-        elif choice == "3":
+        elif choice == "4":
             if not is_vm_running(vm):
                 print(">>> VM is powered OFF. Start it first.")
                 pause()
@@ -162,7 +163,7 @@ def submenu_swap_manager(vm: dict):
             if create_boot_swap(vm, size):
                 print(f">>> {size}GB swap active at /swapfile.")
             pause()
-        elif choice == "4":
+        elif choice == "5":
             if not is_vm_running(vm):
                 print(">>> VM is powered OFF. Start it first.")
                 pause()
@@ -170,7 +171,7 @@ def submenu_swap_manager(vm: dict):
             if disable_all_swap(vm):
                 print(">>> All swap disabled.")
             pause()
-        elif choice == "5":
+        elif choice == "6":
             if not is_vm_running(vm):
                 print(">>> VM is powered OFF. Start it first.")
                 pause()

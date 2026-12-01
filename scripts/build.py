@@ -9,14 +9,14 @@ parameterised through ``configs/*.json``:
   ROM      : repo init -> local manifest -> clean/sync -> lunch -> m <target>
   Recovery : OrangeFox/TWRP base repo -> local manifest -> clean/sync ->
              qcom deps -> lunch fallbacks -> m recoveryimage
-  Kernel   : the Evolution X ROM workspace, lunch target and device manifests,
-             then ``m bootimage`` (the kernel cannot be built standalone).
+  Kernel   : Standalone kernel build (kernel repo + prebuilt Clang/GCC +
+             libufdt/mkdtboimg + AnyKernel3) -> flashable AnyKernel3 .zip
 
 Typical invocation (from the remote tmux runner):
 
   python3 scripts/build.py --rom evolution --ver 16 --dev all --variant userdebug
   python3 scripts/build.py --recovery ofrp --dev sm7125 --variant eng
-  python3 scripts/build.py --kernel atoll --ver 16 --dev RMX2170
+  python3 scripts/build.py --kernel atoll --ver 16 --dev sm7125
 """
 
 from __future__ import annotations
@@ -307,6 +307,7 @@ def upload_artifacts(
     *,
     sf_upload: bool,
     gofile_upload: bool,
+    artifact_path: Path | None = None,
 ) -> bool:
     candidates = [
         SCRIPT_DIR / "upload.py",
@@ -320,11 +321,12 @@ def upload_artifacts(
         print(">>> [WARN] upload.py is missing; artifacts were not uploaded.", flush=True)
         return False
 
+    target_arg = str(artifact_path) if artifact_path else device
     uploader_cmd = [
         "python3",
         shlex.quote(str(uploader)),
         shlex.quote(remote_subdir),
-        shlex.quote(device),
+        shlex.quote(target_arg),
         shlex.quote(build_type),
     ]
     if sf_upload:
@@ -550,6 +552,369 @@ def build_rom_device(
         raise RuntimeError(f"Upload failed for {device}")
 
 
+# ---------------------------------------------------------------------------
+# Standalone Kernel + AnyKernel3 build
+# ---------------------------------------------------------------------------
+
+def _sync_git_repo(
+    repo_dir: Path,
+    url: str,
+    branch: str,
+    *,
+    label: str,
+    depth: int = 1,
+    clean_tree: bool = False,
+) -> None:
+    """Clone or shallow-update a git repository onto ``repo_dir``."""
+    repo_dir.parent.mkdir(parents=True, exist_ok=True)
+    need_clone = not (repo_dir / ".git").is_dir()
+
+    if not need_clone:
+        res = subprocess.run(
+            ["git", "-C", str(repo_dir), "config", "--get", "remote.origin.url"],
+            capture_output=True, text=True, check=False,
+        )
+        current_url = (res.stdout or "").strip().rstrip("/")
+        if current_url.rstrip(".git") != url.rstrip("/").rstrip(".git"):
+            print(f">>> [GIT] Origin changed for {repo_dir.name}; re-cloning...", flush=True)
+            shutil.rmtree(repo_dir, ignore_errors=True)
+            need_clone = True
+
+    if need_clone:
+        if repo_dir.exists():
+            shutil.rmtree(repo_dir, ignore_errors=True)
+        run_command(
+            f"git clone --progress --depth={depth} -b {shlex.quote(branch)} "
+            f"{shlex.quote(url)} {shlex.quote(str(repo_dir))}",
+            label=label,
+        )
+        return
+
+    cmds = [
+        f"git -C {shlex.quote(str(repo_dir))} fetch --depth={depth} origin {shlex.quote(branch)}",
+        f"git -C {shlex.quote(str(repo_dir))} checkout -B {shlex.quote(branch)} FETCH_HEAD",
+    ]
+    if clean_tree:
+        cmds.append(f"git -C {shlex.quote(str(repo_dir))} reset --hard FETCH_HEAD")
+        cmds.append(f"git -C {shlex.quote(str(repo_dir))} clean -fdx")
+    run_command(shell_join(cmds), label=label)
+
+
+def _ensure_kernel_host_tools() -> None:
+    """Install lightweight host tools required for standalone kernel compilation."""
+    required_pkgs = ["bc", "bison", "flex", "libssl-dev", "libelf-dev", "ccache", "zip", "device-tree-compiler"]
+    res = subprocess.run(
+        ["dpkg-query", "-W", "-f=${Package}\n", *required_pkgs],
+        capture_output=True, text=True, check=False,
+    )
+    if res.returncode == 0:
+        return
+    print(">>> [SETUP] Installing missing kernel host build dependencies...", flush=True)
+    run_command(
+        f"sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq {' '.join(required_pkgs)}",
+        label=">>> Installing kernel build packages",
+    )
+
+
+def _write_anykernel_script(
+    stage_dir: Path,
+    *,
+    flavor_name: str,
+    version: str,
+    short_sha: str,
+) -> None:
+    """Write a unified AnyKernel3 installer script for SM7125 (RMX2061/RMX2170/RMX3081)."""
+    script = f"""### AnyKernel3 Ramdisk Mod Script
+## Realme Atoll Unified Kernel (RMX2061 / RMX2170 / RMX3081)
+## Based on osm0sis @ xda-developers
+
+### AnyKernel setup
+properties() {{ '
+kernel.string={flavor_name} (Android {version}) - {short_sha}
+do.devicecheck=1
+do.modules=0
+do.systemless=1
+do.cleanup=1
+do.cleanuponabort=0
+device.name1=RMX2061
+device.name2=RMX2170
+device.name3=RMX3081
+device.name4=atoll
+device.name5=reatoll
+device.name6=realme6pro
+device.name7=realme7pro
+device.name8=realme8pro
+device.name9=rmx2061
+device.name10=rmx2170
+device.name11=rmx3081
+supported.versions=12-17
+supported.patchlevels=
+supported.vendorpatchlevels=
+'; }}
+
+### AnyKernel install
+BLOCK=/dev/block/bootdevice/by-name/boot;
+IS_SLOT_DEVICE=0;
+RAMDISK_COMPRESSION=auto;
+PATCH_VBMETA_FLAG=auto;
+
+. tools/ak3-core.sh;
+
+split_boot;
+flash_boot;
+flash_dtbo;
+"""
+    ak_sh = stage_dir / "anykernel.sh"
+    ak_sh.write_text(script, encoding="utf-8")
+    ak_sh.chmod(0o755)
+
+
+def resolve_kernel_flavors(ver_cfg: dict, kern_cfg: dict, raw_flavor: str | None) -> list[tuple[str, dict]]:
+    """Resolve a kernel flavor selector (``ksu``, ``sukisu``, ``stock``, ``custom``, ``all``) into ordered entries."""
+    flavors_cfg = ver_cfg.get("flavors") or {}
+    if not flavors_cfg:
+        return [(
+            "stock",
+            {
+                "name": kern_cfg.get("name", "Realme Atoll Kernel"),
+                "kernel_branch": ver_cfg["kernel_branch"],
+                "zip_prefix": "Atoll-Kernel",
+            },
+        )]
+
+    alias_map = {
+        "kernelsu": "ksu",
+        "kernelsu-next": "ksu",
+        "ksu-next": "ksu",
+        "atoll-ksu": "ksu",
+        "sukisu-ultra": "sukisu",
+        "atoll-sukisu": "sukisu",
+        "nonksu": "stock",
+        "non-ksu": "stock",
+        "vanilla": "stock",
+        "aosp": "stock",
+    }
+    wanted = (raw_flavor or kern_cfg.get("default_flavor") or "custom").strip().lower()
+    if wanted == "all":
+        keys = list(flavors_cfg.keys())
+    elif wanted in ("custom", "both"):
+        keys = [k for k in ("ksu", "sukisu") if k in flavors_cfg] or list(flavors_cfg.keys())
+    else:
+        keys = []
+        for tok in [t.strip() for t in wanted.replace(" ", ",").split(",") if t.strip()]:
+            canon = alias_map.get(tok, tok)
+            if canon not in flavors_cfg:
+                raise KeyError(
+                    f"Unknown kernel flavor '{tok}'. Available: {', '.join(flavors_cfg)}, custom, all"
+                )
+            if canon not in keys:
+                keys.append(canon)
+    return [(k, flavors_cfg[k]) for k in keys]
+
+
+def build_standalone_kernel(
+    work_dir: Path,
+    kern_cfg: dict,
+    ver_cfg: dict,
+    version: str,
+    device: str,
+    *,
+    flavor_key: str = "stock",
+    flavor_cfg: dict | None = None,
+    sf_upload: bool,
+    gofile_upload: bool,
+) -> Path:
+    """Compile the SM7125 kernel standalone and package a flashable AnyKernel3 .zip."""
+    work_dir.mkdir(parents=True, exist_ok=True)
+    toolchains_dir = work_dir / "toolchains"
+    clang_dir = toolchains_dir / "clang"
+    gcc_dir = toolchains_dir / "gcc"
+    libufdt_dir = toolchains_dir / "libufdt"
+    ak3_dir = toolchains_dir / "AnyKernel3"
+    src_dir = work_dir / "src"
+    kout_dir = work_dir / "out" / "kbuild"
+    zips_dir = work_dir / "out" / "kernel"
+    stage_dir = work_dir / "out" / "ak3_stage"
+
+    kernel_url = kern_cfg["kernel_repo_url"]
+    f_cfg = flavor_cfg or {}
+    kernel_branch = f_cfg.get("kernel_branch") or ver_cfg["kernel_branch"]
+    flavor_name = f_cfg.get("name") or kern_cfg["name"]
+    zip_prefix = f_cfg.get("zip_prefix") or "Atoll-Kernel"
+    defconfig = kern_cfg.get("defconfig", "atoll_defconfig")
+    page_size = int(kern_cfg.get("page_size", 4096))
+
+    banner(
+        f"Building {flavor_name} (Android {version}) - Standalone AnyKernel3\n"
+        f" Flavor    : {flavor_key}\n"
+        f" Target    : {device}\n"
+        f" Kernel    : {kernel_url} [{kernel_branch}]\n"
+        f" Defconfig : {defconfig}\n"
+        f" Workspace : {work_dir}"
+    )
+
+    _ensure_kernel_host_tools()
+
+    # Sync toolchains & templates (cached on /mnt/rom/kernel/toolchains)
+    _sync_git_repo(
+        clang_dir, kern_cfg["clang_url"], kern_cfg["clang_branch"],
+        label=f">>> Syncing Clang toolchain [{kern_cfg['clang_branch']}]",
+    )
+    _sync_git_repo(
+        gcc_dir, kern_cfg["gcc_url"], kern_cfg["gcc_branch"],
+        label=f">>> Syncing GCC aarch64 toolchain [{kern_cfg['gcc_branch']}]",
+    )
+    _sync_git_repo(
+        libufdt_dir, kern_cfg["libufdt_url"], kern_cfg["libufdt_branch"],
+        label=f">>> Syncing libufdt (mkdtboimg) [{kern_cfg['libufdt_branch']}]",
+    )
+    _sync_git_repo(
+        ak3_dir, kern_cfg["anykernel_url"], kern_cfg["anykernel_branch"],
+        label=f">>> Syncing AnyKernel3 template [{kern_cfg['anykernel_branch']}]",
+        clean_tree=True,
+    )
+    _sync_git_repo(
+        src_dir, kernel_url, kernel_branch,
+        label=f">>> Syncing kernel source [{kernel_branch}]",
+        clean_tree=True,
+    )
+
+    invoke_helper(
+        "patch.py",
+        ["--target", "kernel", "--rom", "atoll", "--dev", device],
+        src_dir,
+    )
+
+    sha_res = subprocess.run(
+        ["git", "-C", str(src_dir), "rev-parse", "--short=7", "HEAD"],
+        capture_output=True, text=True, check=False,
+    )
+    short_sha = (sha_res.stdout or "").strip() or "unknown"
+
+    # Fresh kernel out directory to prevent stale A16/A17 configs across runs
+    shutil.rmtree(kout_dir, ignore_errors=True)
+    kout_dir.mkdir(parents=True, exist_ok=True)
+    zips_dir.mkdir(parents=True, exist_ok=True)
+
+    nproc = os.cpu_count() or 16
+    cc_cmd = "ccache clang" if shutil.which("ccache") else "clang"
+    build_path = f"{clang_dir / 'bin'}:{gcc_dir / 'bin'}:{os.environ.get('PATH', '')}"
+    build_env = {
+        "PATH": build_path,
+        "ARCH": "arm64",
+        "SUBARCH": "arm64",
+        "CLANG_TRIPLE": "aarch64-linux-gnu-",
+        "CROSS_COMPILE": "aarch64-linux-gnu-",
+        "USE_CCACHE": "1",
+        "CCACHE_DIR": str(Path.home() / ".ccache"),
+    }
+
+    make_common = (
+        f"O={shlex.quote(str(kout_dir))} ARCH=arm64 LLVM=1 LLVM_IAS=1"
+    )
+    setup_ccache = (
+        'ccache -M 15G >/dev/null 2>&1 || true; '
+        'clang --version | head -n 1'
+    )
+    run_command(
+        f"{setup_ccache} && make {make_common} {shlex.quote(defconfig)}",
+        cwd=src_dir,
+        env=build_env,
+        label=f">>> Configuring {defconfig}",
+    )
+
+    compile_cmd = (
+        f"make -j{nproc} {make_common} "
+        f"CC={shlex.quote(cc_cmd)} "
+        "LD=ld.lld AR=llvm-ar NM=llvm-nm "
+        "OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip "
+        "CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu-"
+    )
+    run_command(
+        compile_cmd,
+        cwd=src_dir,
+        env=build_env,
+        label=f">>> Compiling kernel ({kernel_branch}, -j{nproc})",
+        pty=True,
+    )
+
+    boot_out = kout_dir / "arch" / "arm64" / "boot"
+    image_gz = boot_out / "Image.gz"
+    image_gz_dtb = boot_out / "Image.gz-dtb"
+    if not image_gz.is_file() and not image_gz_dtb.is_file():
+        raise FileNotFoundError(f"Kernel compile produced neither {image_gz} nor {image_gz_dtb}")
+
+    # Stage AnyKernel3 package
+    shutil.rmtree(stage_dir, ignore_errors=True)
+    shutil.copytree(
+        ak3_dir, stage_dir,
+        ignore=shutil.ignore_patterns(".git", ".github", "*.zip", "README.md", "zImage*"),
+    )
+
+    dts_out = boot_out / "dts"
+    dtb_files = sorted(dts_out.rglob("*.dtb")) if dts_out.is_dir() else []
+    dtbo_files = sorted(dts_out.rglob("*.dtbo")) if dts_out.is_dir() else []
+
+    if image_gz.is_file() and dtb_files:
+        shutil.copy2(image_gz, stage_dir / "Image.gz")
+        with (stage_dir / "dtb").open("wb") as dtb_out:
+            for dtb in dtb_files:
+                dtb_out.write(dtb.read_bytes())
+        print(f">>> [PACKAGE] Packed Image.gz + {len(dtb_files)} DTB(s) into AnyKernel3.", flush=True)
+    else:
+        src_img = image_gz_dtb if image_gz_dtb.is_file() else image_gz
+        shutil.copy2(src_img, stage_dir / src_img.name)
+        print(f">>> [PACKAGE] Packed {src_img.name} into AnyKernel3.", flush=True)
+
+    mkdtboimg = libufdt_dir / "utils" / "src" / "mkdtboimg.py"
+    if dtbo_files and mkdtboimg.is_file():
+        dtbo_img = stage_dir / "dtbo.img"
+        dtbo_args = " ".join(shlex.quote(str(p)) for p in dtbo_files)
+        run_command(
+            f"python3 {shlex.quote(str(mkdtboimg))} create {shlex.quote(str(dtbo_img))} "
+            f"--page_size={page_size} {dtbo_args}",
+            label=f">>> Building dtbo.img from {len(dtbo_files)} DTBO(s)",
+        )
+
+    _write_anykernel_script(
+        stage_dir,
+        flavor_name=flavor_name,
+        version=version,
+        short_sha=short_sha,
+    )
+
+    stamp = time.strftime("%Y%m%d-%H%M")
+    dev_tag = device.lower() if device.lower() == "sm7125" else device.upper()
+    zip_name = f"{zip_prefix}-A{version}-{dev_tag}-{stamp}-{short_sha}.zip"
+    zip_path = zips_dir / zip_name
+    zip_path.unlink(missing_ok=True)
+
+    run_command(
+        f"zip -r9 {shlex.quote(str(zip_path))} . -x '*.git*'",
+        cwd=stage_dir,
+        label=f">>> Creating AnyKernel3 zip ({zip_name})",
+    )
+    if not zip_path.is_file() or zip_path.stat().st_size == 0:
+        raise RuntimeError(f"Failed to create AnyKernel3 zip: {zip_path}")
+
+    size_mb = zip_path.stat().st_size / (1024 * 1024)
+    print(f">>> [READY] Flashable AnyKernel3 zip: {zip_path} ({size_mb:.2f} MB)", flush=True)
+
+    remote_subdir = f"{device.upper()}/{ver_cfg['upload_subdir']}"
+    if not upload_artifacts(
+        work_dir,
+        remote_subdir,
+        device,
+        "kernel",
+        sf_upload=sf_upload,
+        gofile_upload=gofile_upload,
+        artifact_path=zip_path,
+    ):
+        raise RuntimeError(f"Upload failed for {zip_name}")
+
+    return zip_path
+
+
 def build_rom_batch(
     work_dir: Path,
     rom_cfg: dict,
@@ -559,6 +924,9 @@ def build_rom_batch(
     *,
     sf_upload: bool,
     gofile_upload: bool,
+    build_target: str | None = None,
+    upload_type: str = "rom",
+    upload_subdir_override: str = "",
 ) -> tuple[list[str], list[str]]:
     """Build several devices in one workspace, mirroring ``*_all.sh``."""
     work_dir.mkdir(parents=True, exist_ok=True)
@@ -586,6 +954,7 @@ def build_rom_batch(
 
     for index, device in enumerate(devices, start=1):
         dev_info = ver_cfg["devices"][device]
+        subdir_suffix = upload_subdir_override or ver_cfg["upload_subdir_suffix"]
         try:
             build_rom_device(
                 work_dir,
@@ -593,6 +962,9 @@ def build_rom_batch(
                 device,
                 dev_info,
                 variant,
+                build_target=build_target,
+                upload_type=upload_type,
+                upload_subdir=f"{device}/{subdir_suffix}",
                 sf_upload=sf_upload,
                 gofile_upload=gofile_upload,
                 batch=True,
@@ -917,6 +1289,10 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
                         help="Target device code or all")
     parser.add_argument("--variant", "--type", default=None,
                         help="Build variant: userdebug, user, eng")
+    parser.add_argument("--kernel-flavor", default=None,
+                        help="Standalone kernel flavor: ksu, sukisu, stock, custom (ksu+sukisu), all")
+    parser.add_argument("--kernel-only", action="store_true",
+                        help="For --rom builds, compile only bootimage dtboimage from the ROM source")
     parser.add_argument("--sf", action="store_true",
                         help="Upload release to SourceForge")
     parser.add_argument("--no-sf", action="store_true",
@@ -957,6 +1333,7 @@ def get_recorded_upload_links() -> list[str]:
         Path.home() / ".upload_links.log",
         Path("/mnt/rom/.upload_links.log"),
         Path("/mnt/recovery/.upload_links.log"),
+        Path("/mnt/kernel/.upload_links.log"),
         Path("/tmp/.upload_links.log"),
     ]
     all_lines: list[str] = []
@@ -1034,14 +1411,21 @@ def maybe_shutdown(failures: list[str], args: argparse.Namespace) -> None:
     subprocess.run(["sudo", "poweroff"], check=False)
 
 
-def dry_run_rom(rom_cfg: dict, ver_cfg: dict, devices: list[str], variant: str) -> None:
+def dry_run_rom(
+    rom_cfg: dict,
+    ver_cfg: dict,
+    devices: list[str],
+    variant: str,
+    *,
+    build_target_override: str | None = None,
+) -> None:
     print(f"=== [DRY-RUN] ROM Configuration Valid: {rom_cfg['name']} ===")
     print(f" Target devices: {devices}")
     print(f" Variant       : {variant}")
     print(f" Work Dir      : {ver_cfg['work_dir']}")
     print(f" Source        : {ver_cfg['rom_manifest_url']} "
           f"[{ver_cfg['rom_manifest_branch']}]")
-    print(f" Build Target  : {ver_cfg['build_target']}")
+    print(f" Build Target  : {build_target_override or ver_cfg['build_target']}")
     work_dir = Path(ver_cfg["work_dir"])
     for device in devices:
         print(f"  - {device}: {', '.join(rom_lunch_targets(ver_cfg, device, variant))}")
@@ -1230,59 +1614,48 @@ def main(argv: list[str] | None = None) -> int:
             ver_cfg = versions[version]
             devices_cfg = ver_cfg.get("devices", {})
             if not args.dev or args.dev.lower() == "all":
-                devices = ordered_devices(devices_cfg)
+                devices = ["sm7125"] if "sm7125" in devices_cfg else ordered_devices(devices_cfg)
             else:
                 devices = [resolve_device(devices_cfg, args.dev)]
 
-            variant = (
-                args.variant
-                or os.environ.get("BUILD_VARIANT")
-                or kern_cfg.get("default_variant", "userdebug")
-            )
-            build_target = kern_cfg.get("build_target", "bootimage")
+            flavors = resolve_kernel_flavors(ver_cfg, kern_cfg, args.kernel_flavor)
 
             if args.dry_run:
                 print(f"=== [DRY-RUN] Kernel Configuration Valid: {kern_cfg['name']} ===")
-                print(f" Version : {version}")
-                print(f" Devices : {devices}")
-                print(f" Variant : {variant}")
-                print(f" Work Dir: {ver_cfg['work_dir']}")
-                print(f" Target  : {build_target}")
+                print(f" Mode      : {kern_cfg.get('build_mode', 'standalone_anykernel3')}")
+                print(f" Version   : Android {version}")
+                print(f" Kernel    : {kern_cfg['kernel_repo_url']}")
+                print(f" Defconfig : {kern_cfg.get('defconfig', 'atoll_defconfig')}")
+                print(f" Devices   : {devices} (AnyKernel3 supports RMX2061/RMX2170/RMX3081)")
+                print(f" Work Dir  : {ver_cfg['work_dir']}")
+                for f_key, f_cfg in flavors:
+                    print(f"  * Flavor [{f_key}]: {f_cfg['name']} | branch={f_cfg['kernel_branch']} | zip={f_cfg.get('zip_prefix', 'Atoll-Kernel')}-A{version}-*.zip")
                 for device in devices:
-                    print(f"  - {device}: "
-                          f"{', '.join(rom_lunch_targets(ver_cfg, device, variant))}")
+                    print(f"  - Upload {device} -> {device.upper()}/{ver_cfg['upload_subdir']}")
                 return report_summary([], [])
 
-            uploads = UploadQueue() if len(devices) > 1 else None
-            for device in devices:
-                dev_info = devices_cfg[device]
-                try:
-                    build_rom_device(
-                        Path(ver_cfg["work_dir"]),
-                        ver_cfg,
-                        device,
-                        dev_info,
-                        variant,
-                        build_target=build_target,
-                        upload_type="kernel",
-                        upload_subdir=f"{device.upper()}/{ver_cfg['upload_subdir']}",
-                        sf_upload=sf_upload,
-                        gofile_upload=gofile_upload,
-                        label_prefix=f"{kern_cfg['name']} (Android {version})",
-                        upload_queue=uploads,
-                    )
-                    successes.append(f"{kern_cfg['name']} {version} - {device}")
-                except Exception as exc:
-                    failures.append(f"{kern_cfg['name']} {version} - {device} ({exc})")
-                    print(f"\n>>> [ERROR] Failed to build kernel for {device}: {exc}",
-                          flush=True)
-                    print(">>> Stopping device batch after the first failure; later devices were not started.", flush=True)
+            for f_key, f_cfg in flavors:
+                for device in devices:
+                    try:
+                        build_standalone_kernel(
+                            Path(ver_cfg["work_dir"]),
+                            kern_cfg,
+                            ver_cfg,
+                            version,
+                            device,
+                            flavor_key=f_key,
+                            flavor_cfg=f_cfg,
+                            sf_upload=sf_upload,
+                            gofile_upload=gofile_upload,
+                        )
+                        successes.append(f"{f_cfg['name']} A{version} - {device}")
+                    except Exception as exc:
+                        failures.append(f"{f_cfg['name']} A{version} - {device} ({exc})")
+                        print(f"\n>>> [ERROR] Failed to build {f_cfg['name']} for {device}: {exc}",
+                              flush=True)
+                        break
+                if failures:
                     break
-            if uploads is not None:
-                failures.extend(
-                    f"{kern_cfg['name']} {version} - {item}" for item in uploads.finish()
-                )
-                uploads.close()
 
         else:
             rom_data = load_json_config("rom.json")
@@ -1419,10 +1792,14 @@ def main(argv: list[str] | None = None) -> int:
                     or os.environ.get("BUILD_VARIANT")
                     or rom_cfg.get("default_variant", "userdebug")
                 )
-                build_target = ver_cfg.get("build_target", "bacon")
+                rom_konly = bool(args.kernel_only)
+                build_target = "bootimage dtboimage" if rom_konly else ver_cfg.get("build_target", "bacon")
+                rom_upload_type = "kernel" if rom_konly else "rom"
+                subdir_override = f"{ver_cfg['upload_subdir_suffix']}/Kernel" if rom_konly else ""
 
                 if args.dry_run:
-                    dry_run_rom(rom_cfg, ver_cfg, devices, variant)
+                    dry_run_rom(rom_cfg, ver_cfg, devices, variant,
+                                build_target_override=build_target)
                     return report_summary([], [])
 
                 if len(devices) == 1:
@@ -1434,11 +1811,14 @@ def main(argv: list[str] | None = None) -> int:
                             device,
                             devices_cfg[device],
                             variant,
+                            build_target=build_target,
+                            upload_type=rom_upload_type,
+                            upload_subdir=(f"{device}/{subdir_override}" if subdir_override else None),
                             sf_upload=sf_upload,
                             gofile_upload=gofile_upload,
                             label_prefix=rom_cfg["name"],
                         )
-                        successes.append(f"{rom_cfg['name']} {version} - {device}")
+                        successes.append(f"{rom_cfg['name']} {version} - {device}" + (" (Kernel)" if rom_konly else ""))
                     except Exception as exc:
                         failures.append(f"{rom_cfg['name']} {version} - {device} ({exc})")
                         print(f"\n>>> [ERROR] Failed to build {rom_cfg['name']} "
@@ -1447,6 +1827,9 @@ def main(argv: list[str] | None = None) -> int:
                     ok, failed = build_rom_batch(
                         Path(ver_cfg["work_dir"]), rom_cfg, ver_cfg, devices, variant,
                         sf_upload=sf_upload, gofile_upload=gofile_upload,
+                        build_target=build_target,
+                        upload_type=rom_upload_type,
+                        upload_subdir_override=subdir_override,
                     )
                     successes.extend(f"{rom_cfg['name']} {version} - {d}" for d in ok)
                     failures.extend(f"{rom_cfg['name']} {version} - {d}" for d in failed)

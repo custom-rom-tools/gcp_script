@@ -33,19 +33,19 @@ def _resolve_download_dir() -> Path:
         return fallback
 
 
-MOUNTS = ("/mnt/rom", "/mnt/recovery")
+MOUNTS = ("/mnt/rom", "/mnt/recovery", "/mnt/kernel")
 DOWNLOAD_DIR = _resolve_download_dir()
 LOCAL_LOGS_DIR = Path.home() / ".gcp_farm" / "logs"
 
 PATTERNS = {
     "rom": ("*.zip",),
     "recovery": ("*OrangeFox*", "*twrp*", "recovery.img", "recovery.zip"),
-    "kernel": ("boot.img", "dtbo.img"),
+    "kernel": ("Atoll-*.zip", "*Kernel*.zip", "boot.img", "dtbo.img"),
 }
 ARTIFACT_NAMES = {
     "rom": "ROM package",
     "recovery": "recovery package",
-    "kernel": "kernel images",
+    "kernel": "kernel package",
 }
 RECOVERY_HINTS = re.compile(r"(orangefox|twrp|recovery)", re.IGNORECASE)
 
@@ -62,18 +62,25 @@ def _artifact_origin(remote: str) -> str:
             if "out" in parts:
                 idx = parts.index("out")
                 workspace = "/".join(parts[:idx])
+                if len(parts) > idx + 2 and parts[idx + 1] == "kernel":
+                    return "/".join(filter(None, (mount_name, workspace)))
                 device = parts[idx + 3] if len(parts) > idx + 3 else ""
                 return "/".join(filter(None, (mount_name, workspace, device)))
             return mount_name
     return "remote"
 
 
-def _find_artifacts(vm: dict, patterns: tuple[str, ...]) -> list[dict]:
-    """Find matching files under ``<workspace>/out/target/product/<device>``.
+def _find_artifacts(
+    vm: dict,
+    patterns: tuple[str, ...],
+    *,
+    include_kernel_out: bool = False,
+) -> list[dict]:
+    """Find matching files under ``<workspace>/out/target/product/<device>`` (and ``out/kernel`` when requested).
 
-    Only the build output tree is scanned; unrelated zips or images elsewhere on
-    the data disk are intentionally ignored.  Results are returned newest
-    first and include the remote size and modification time.
+    Only the build output trees are scanned; unrelated zips or images
+    elsewhere on the data disk are intentionally ignored.  Results are
+    returned newest first and include the remote size and modification time.
     """
     name_expr = " -o ".join(f"-iname {shlex.quote(p)}" for p in patterns)
     files: dict[str, dict] = {}
@@ -86,6 +93,14 @@ def _find_artifacts(vm: dict, patterns: tuple[str, ...]) -> list[dict]:
             f"-printf '%T@\\t%s\\t%p\\n' 2>/dev/null; "
             f"done"
         )
+        if include_kernel_out:
+            cmd += (
+                f"; for kdir in {q_mount}/out/kernel {q_mount}/*/out/kernel; do "
+                f"[ -d \"$kdir\" ] || continue; "
+                f"find \"$kdir\" -maxdepth 1 -type f \\( {name_expr} \\) "
+                f"-printf '%T@\\t%s\\t%p\\n' 2>/dev/null; "
+                f"done"
+            )
         res = vm_exec(vm, cmd, check=False, timeout=90)
         for line in (res.stdout or "").replace("\r", "").splitlines():
             parts = line.strip().split("\t", 2)
@@ -277,7 +292,7 @@ def _download_log(vm: dict, log_path: str = "") -> bool:
             available = [remote]
 
     if not available:
-        print(">>> No build logs found on VM (/mnt/rom or /mnt/recovery).")
+        print(">>> No build logs found on VM (/mnt/rom, /mnt/recovery, or /mnt/kernel).")
         local_logs = sorted(DOWNLOAD_DIR.glob("build_*.log"), key=lambda p: p.stat().st_mtime, reverse=True)
         if local_logs:
             print(f"\n>>> Found {len(local_logs)} previously downloaded log(s) in ~/Downloads:")
@@ -398,9 +413,13 @@ def download_artifacts(vm: dict, artifact_type: str = "rom", log_path: str = "",
         print(f">>> Unknown artifact type '{artifact_type}'.")
         return False
 
-    print(">>> Scanning workspace out/target/product folders for "
+    print(">>> Scanning build output folders for "
           f"{artifact_type} artifacts...")
-    files = _find_artifacts(vm, patterns)
+    files = _find_artifacts(
+        vm,
+        patterns,
+        include_kernel_out=(artifact_type == "kernel"),
+    )
     if artifact_type == "rom":
         # Recovery packages can share the same product directory; never treat
         # them as ROM zips.
@@ -410,8 +429,8 @@ def download_artifacts(vm: dict, artifact_type: str = "rom", log_path: str = "",
         ]
     if not files:
         print(">>> No "
-              f"{artifact_type} artifacts found in workspace out/target/product "
-              "folders on /mnt/rom or /mnt/recovery.")
+              f"{artifact_type} artifacts found in build output folders "
+              "on /mnt/rom, /mnt/recovery, or /mnt/kernel.")
         return False
 
     chosen = _choose_artifacts(files, artifact_type, selection)

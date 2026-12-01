@@ -71,15 +71,15 @@ def run_build_dashboard(vm: dict):
         print_divider()
 
         print_section("[BUILD TARGETS]")
-        print(f"   {GREEN}1){NC} Android 16 (ROMs & Kernel)")
-        print(f"   {GREEN}2){NC} Android 17 (ROMs & Kernel)")
-        print(f"   {GREEN}3){NC} Recovery")
-        print(f"   {GREEN}4){NC} Kernel")
+        print(f"   {GREEN}1){NC} Android 16 ROMs")
+        print(f"   {GREEN}2){NC} Android 17 ROMs")
+        print(f"   {GREEN}3){NC} Recovery (/mnt/recovery)")
+        print(f"   {GREEN}4){NC} Kernel (Standalone AnyKernel3, /mnt/kernel)")
         print()
         print_section("[DOWNLOADS TO MAC]")
         print(f"   {GREEN}5){NC} Download ROM (.zip)")
         print(f"   {GREEN}6){NC} Download Recovery (.img/.zip)")
-        print(f"   {GREEN}7){NC} Download Kernel (.img)")
+        print(f"   {GREEN}7){NC} Download Kernel (.zip/.img)")
         print(f"   {GREEN}8){NC} Download Build Log (.log)")
         print()
         print_section("[MONITOR]")
@@ -220,6 +220,8 @@ def _cli_build(vm: dict):
     parser.add_argument("--ver", "--version", default="16", help="Android version")
     parser.add_argument("--dev", "--device", default="RMX2170", help="Device code or 'all'")
     parser.add_argument("--type", "--variant", default=None, help="Build variant")
+    parser.add_argument("--kernel-only", action="store_true",
+                        help="Build only bootimage + dtboimage from the selected ROM source")
     _add_upload_args(parser)
     args = parser.parse_args(sys.argv[2:])
 
@@ -231,7 +233,8 @@ def _cli_build(vm: dict):
         variant = args.type or "userdebug"
         dispatch_build(
             vm=vm, target_type="rom", name=str(args.rom), version=version,
-            device=args.dev, variant=variant, **_dispatch_options(args),
+            device=args.dev, variant=variant,
+            rom_kernel_only=bool(args.kernel_only), **_dispatch_options(args),
         )
         return
 
@@ -245,7 +248,8 @@ def _cli_build(vm: dict):
 
     dispatch_build(
         vm=vm, target_type="rom", name=rom_name, version=version,
-        device=args.dev, variant=variant, **_dispatch_options(args),
+        device=args.dev, variant=variant,
+        rom_kernel_only=bool(args.kernel_only), **_dispatch_options(args),
     )
 
 
@@ -277,8 +281,10 @@ def _cli_recovery(vm: dict):
 def _cli_kernel(vm: dict):
     parser = argparse.ArgumentParser(prog="./gcp_menu.sh kernel")
     parser.add_argument("--ver", "--version", default="16", help="Android version (16 or 17)")
-    parser.add_argument("--dev", "--device", default="RMX2170", help="Device code")
-    parser.add_argument("--type", "--variant", default="userdebug", help="Build variant")
+    parser.add_argument("--dev", "--device", default="sm7125", help="Device tag (sm7125, RMX2170, RMX2061, RMX3081)")
+    parser.add_argument("--flavor", "--kernel-flavor", default="custom",
+                        help="Kernel flavor: ksu, sukisu, custom (both), stock, all")
+    parser.add_argument("--type", "--variant", default="release", help="Build label (unused for standalone kernel)")
     _add_upload_args(parser)
     args = parser.parse_args(sys.argv[2:])
 
@@ -288,11 +294,12 @@ def _cli_kernel(vm: dict):
     version = str(args.ver)
     if version not in versions:
         sys.exit(f"Unknown kernel version '{version}'. Choose from: {', '.join(versions)}")
-    variant = args.type or kernel_cfg.get("default_variant", "userdebug")
+    variant = args.type or kernel_cfg.get("default_variant", "release")
 
     dispatch_build(
         vm=vm, target_type="kernel", name="atoll", version=version,
-        device=args.dev, variant=variant, **_dispatch_options(args),
+        device=args.dev, variant=variant,
+        kernel_flavor=args.flavor, **_dispatch_options(args),
     )
 
 
@@ -301,7 +308,7 @@ def _print_help():
     print("  ./gcp_menu.sh                         Interactive dashboard")
     print("  ./gcp_menu.sh build                   Build a ROM (defaults: evox/16/RMX2170)")
     print("  ./gcp_menu.sh recovery                Build a recovery (defaults: ofrp/sm7125)")
-    print("  ./gcp_menu.sh kernel                  Build a kernel (defaults: A16/RMX2170)")
+    print("  ./gcp_menu.sh kernel                  Build standalone kernel zip (defaults: A16/sm7125)")
     print("  ./gcp_menu.sh start | stop | restart | status")
     print("  ./gcp_menu.sh ssh                     Open an SSH shell on the VM")
     print("  ./gcp_menu.sh tmux                    Attach to the live build session")

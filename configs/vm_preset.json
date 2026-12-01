@@ -54,6 +54,14 @@
       "default_mount": "/mnt/recovery",
       "role": "Dedicated Recovery Storage (/mnt/recovery)"
     },
+    "kernel": {
+      "name": "gcp-kernel-disk",
+      "size_gb": 100,
+      "type": "pd-balanced",
+      "device_name": "rom-kernel",
+      "default_mount": "/mnt/kernel",
+      "role": "Dedicated Standalone Kernel Storage (/mnt/kernel)"
+    },
     "boot": {
       "size_gb": 30,
       "type": "pd-standard",

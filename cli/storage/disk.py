@@ -26,33 +26,36 @@ def submenu_disk_manager(vm: dict):
         print()
         general = DISK_PRESETS["general"]
         rec = DISK_PRESETS["recovery"]
+        kern = DISK_PRESETS["kernel"]
 
         print(f" {BOLD}[CREATE & LINK]{NC}")
-        print(f"  {GREEN}1){NC} Create ROM & Kernel Disk "
+        print(f"  {GREEN}1){NC} Create ROM Disk "
               f"({general['size_gb']}GB - default /mnt/rom)")
         print(f"  {GREEN}2){NC} Create Recovery Disk "
               f"({rec['size_gb']}GB - default /mnt/recovery)")
-        print(f"  {GREEN}3){NC} Create Custom Disk "
+        print(f"  {GREEN}3){NC} Create Kernel Disk "
+              f"({kern['size_gb']}GB - default /mnt/kernel)")
+        print(f"  {GREEN}4){NC} Create Custom Disk "
               f"(Any size & name)")
         print()
         print(f" {BOLD}[ATTACH / DETACH / MOUNT / FORMAT]{NC}")
-        print(f"  {GREEN}4){NC} Attach Disk")
-        print(f"  {GREEN}5){NC} Detach Disk")
-        print(f"  {GREEN}6){NC} Mount Disk")
-        print(f"  {GREEN}7){NC} Format Disk (Clean ext4 wipe)")
+        print(f"  {GREEN}5){NC} Attach Disk")
+        print(f"  {GREEN}6){NC} Detach Disk")
+        print(f"  {GREEN}7){NC} Mount Disk")
+        print(f"  {GREEN}8){NC} Format Disk (Clean ext4 wipe)")
         print()
         print(f" {BOLD}[DELETE - STOP BILLING]{NC}")
-        print(f"  {GREEN}8){NC} Delete Disk Permanently")
+        print(f"  {GREEN}9){NC} Delete Disk Permanently")
         print()
         print(f" {BOLD}[INFO]{NC}")
-        print(f"  {GREEN}9){NC} Check Disk Space & Mounts")
+        print(f"  {GREEN}10){NC} Check Disk Space & Mounts")
         print()
         print(f"   {CYAN}0){NC} Back")
         print(f"   {YELLOW}r){NC} Reload")
         print(f"   {RED}q){NC} Quit")
         print_divider()
 
-        choice = read_input(" Select option [0-9, r, q, default: 0]: ").strip().lower() or "0"
+        choice = read_input(" Select option [0-10, r, q, default: 0]: ").strip().lower() or "0"
         if choice == "0":
             return
         if choice in ("r", "reload", "refresh"):
@@ -61,11 +64,13 @@ def submenu_disk_manager(vm: dict):
             invalidate_vm_cache(vm)
             invalidate_disk_cache(vm)
             continue
-        if choice in ("1", "2"):
-            is_rom = (choice == "1")
-            preset = general if is_rom else rec
-            role_title = "ROM & Kernel Disk" if is_rom else "Recovery Disk"
-            target_mp = "/mnt/rom" if is_rom else "/mnt/recovery"
+        if choice in ("1", "2", "3"):
+            preset_map = {
+                "1": (general, "ROM Disk", "/mnt/rom"),
+                "2": (rec, "Recovery Disk", "/mnt/recovery"),
+                "3": (kern, "Kernel Disk", "/mnt/kernel"),
+            }
+            preset, role_title, target_mp = preset_map[choice]
             default_dname = preset["name"]
             default_dsize = preset["size_gb"]
             desc = preset.get("description", f"Dedicated {default_dsize}GB storage for {role_title} ({target_mp})")
@@ -103,7 +108,7 @@ def submenu_disk_manager(vm: dict):
 
             create_and_attach_disk(vm, target_dname, target_dsize, desc)
             pause()
-        elif choice == "3":
+        elif choice == "4":
             print(f"\n{BOLD}--- Create & Link Custom Disk ---{NC}")
             print("Create a disk with any custom name, size, and mount point.\n")
             in_dname = read_input("Enter disk name [default: gcp-custom-disk, q=quit]: ").strip()
@@ -134,29 +139,29 @@ def submenu_disk_manager(vm: dict):
             else:
                 print(">>> Disk creation cancelled.")
             pause()
-        elif choice == "4":
+        elif choice == "5":
             attach_disk_action(vm)
             pause()
-        elif choice == "5":
+        elif choice == "6":
             detach_disk_action(vm)
             pause()
-        elif choice == "6":
+        elif choice == "7":
             mount_disk_action(vm)
             pause()
-        elif choice == "7":
+        elif choice == "8":
             format_disk_action(vm)
             pause()
-        elif choice == "8":
+        elif choice == "9":
             delete_disk_action(vm)
             pause()
-        elif choice == "9":
+        elif choice == "10":
             if not is_vm_running(vm):
                 print(">>> VM is powered OFF. Start it to inspect live disk space and mounts.")
                 pause()
                 continue
             res = vm_exec(
                 vm,
-                "df -h / /mnt/rom /mnt/recovery 2>/dev/null; echo ''; "
+                "df -h / /mnt/rom /mnt/recovery /mnt/kernel 2>/dev/null; echo ''; "
                 "lsblk -o NAME,SIZE,FSTYPE,MOUNTPOINT /dev/sd* 2>/dev/null || true; "
                 "echo ''; free -h; swapon --show 2>/dev/null",
                 check=False,

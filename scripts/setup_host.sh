@@ -130,10 +130,31 @@ chmod 700 "$HOME/.ssh"
 echo "============================================================"
 echo " [4/5] Checking Secondary ROM Storage Disk (Optional)..."
 echo "============================================================"
-# Mount ROM disk to /mnt/rom and Recovery disk to /mnt/recovery.
+# Mount ROM disk to /mnt/rom, Recovery disk to /mnt/recovery, and Kernel disk to /mnt/kernel.
 FOUND_SECONDARY=0
 
-# 1. Recovery Disk -> /mnt/recovery
+# 1. Kernel Disk -> /mnt/kernel
+for kern_id in google-kernel-disk google-rom-kernel; do
+    KERN_DEV="/dev/disk/by-id/$kern_id"
+    if [ -b "$KERN_DEV" ]; then
+        FOUND_SECONDARY=1
+        echo "Detected Kernel disk: $KERN_DEV -> /mnt/kernel"
+        if ! blkid "$KERN_DEV" 2>/dev/null | grep -q 'TYPE="ext4"'; then
+            echo "Formatting $KERN_DEV with ext4..."
+            sudo mkfs.ext4 -m 1 -F "$KERN_DEV"
+        fi
+        sudo mkdir -p /mnt/kernel
+        if ! mountpoint -q /mnt/kernel; then
+            sudo mount -o discard,defaults,noatime,nofail "$KERN_DEV" /mnt/kernel
+        fi
+        sudo resize2fs "$KERN_DEV" 2>/dev/null || true
+        sudo chown "$USER:$USER" /mnt/kernel
+        echo "Kernel storage mounted successfully at /mnt/kernel."
+        break
+    fi
+done
+
+# 2. Recovery Disk -> /mnt/recovery
 for rec_id in google-recovery-disk google-rom-recovery; do
     REC_DEV="/dev/disk/by-id/$rec_id"
     if [ -b "$REC_DEV" ]; then
@@ -426,7 +447,7 @@ fi
 echo "============================================================"
 echo " Verification:"
 echo "============================================================"
-df -h / /mnt/rom /mnt/recovery 2>/dev/null || true
+df -h / /mnt/rom /mnt/recovery /mnt/kernel 2>/dev/null || true
 swapon --show
 ccache -s
 

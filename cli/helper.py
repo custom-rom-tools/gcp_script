@@ -70,8 +70,14 @@ def _device_label(code: str, info: dict) -> str:
     return code
 
 
-def prompt_rom_device(rom_label: str, rom_key: str, version: str) -> str:
-    """Prompt for a ROM target device; returns a code, ``all`` or ````."""
+def prompt_rom_device(
+    rom_label: str,
+    rom_key: str,
+    version: str,
+    *,
+    allow_kernel_option: bool = True,
+) -> str:
+    """Prompt for a ROM target device; returns a code, ``all``, ``rom_kernel``, or ````."""
     devices = load_rom_devices(rom_key, version)
     entries = _ordered_devices(devices)
 
@@ -85,12 +91,21 @@ def prompt_rom_device(rom_label: str, rom_key: str, version: str) -> str:
     print(f"   {GREEN}{all_idx}){NC} All Devices Batch "
           f"({', '.join(code for code, _ in entries)})")
     index[all_idx] = "all"
+
+    max_opt = all_idx
+    show_kernel = allow_kernel_option and rom_key and rom_key.lower() != "all" and "," not in rom_key
+    if show_kernel:
+        kern_idx = str(len(entries) + 2)
+        print(f"\n   {YELLOW}{kern_idx}){NC} Build Kernel Only (boot.img + dtbo.img from {rom_label} source)")
+        index[kern_idx] = "rom_kernel"
+        max_opt = kern_idx
+
     print(f"\n   {CYAN}0){NC} Back")
     print(f"   {RED}q){NC} Quit")
     print(f"{CYAN}{'-' * 65}{NC}")
 
     def_code = entries[0][0] if entries else ""
-    choice = read_input(f" Select device [0-{all_idx}, q, default: 1 ({def_code})]: ").strip().lower()
+    choice = read_input(f" Select device [0-{max_opt}, q, default: 1 ({def_code})]: ").strip().lower()
     if not choice:
         choice = "1"
     if choice == "0":
@@ -134,23 +149,69 @@ def prompt_recovery_device(recovery_label: str, recovery_key: str) -> str:
     return index.get(choice, "")
 
 
-def prompt_kernel_device(version: str, kernel_key: str = "atoll") -> str:
-    """Prompt for a kernel target device."""
-    devices = load_kernel_devices(kernel_key, version)
-    entries = _ordered_devices(devices)
+def load_kernel_flavors(kernel_key: str, version: str) -> dict:
+    """Load standalone kernel flavors from configs/kernel.json for a version."""
+    data = _load_json("kernel.json")
+    return data.get(kernel_key, {}).get("versions", {}).get(str(version), {}).get("flavors", {})
 
-    print(f"\n{BOLD}  Realme Atoll Kernel (Android {version}) - Select Target Device{NC}")
+
+def prompt_kernel_flavor(version: str, kernel_key: str = "atoll") -> str:
+    """Prompt for which standalone kernel branch/flavor to build."""
+    flavors = load_kernel_flavors(kernel_key, version)
+    print(f"\n{BOLD}  Realme Atoll Kernel (Android {version}) - Select Branch / Flavor{NC}")
+    print(f"{CYAN}{'-' * 65}{NC}")
+    ksu_branch = flavors.get("ksu", {}).get("kernel_branch", f"ksu/{version}")
+    sukisu_branch = flavors.get("sukisu", {}).get("kernel_branch", f"sukisu/{version}")
+    stock_branch = flavors.get("stock", {}).get("kernel_branch", f"android/{version}")
+
+    print(f"   {GREEN}1){NC} Atoll-KSU    (KernelSU-Next)   [{ksu_branch}]")
+    print(f"   {GREEN}2){NC} Atoll-SukiSU (SukiSU-Ultra)    [{sukisu_branch}]")
+    print(f"   {GREEN}3){NC} Both Custom  (KSU + SukiSU)    [{ksu_branch}, {sukisu_branch}] (Recommended)")
+    print(f"   {GREEN}4){NC} Stock / Non-KSU                [{stock_branch}]")
+    print(f"   {GREEN}5){NC} Build All 3 Variants           (KSU + SukiSU + Stock)")
+    print(f"\n   {CYAN}0){NC} Back")
+    print(f"   {RED}q){NC} Quit")
+    print(f"{CYAN}{'-' * 65}{NC}")
+
+    choice = read_input(" Select flavor [0-5, q, default: 3 (Both Custom)]: ").strip().lower()
+    if not choice:
+        choice = "3"
+    if choice == "0":
+        return ""
+    return {
+        "1": "ksu",
+        "2": "sukisu",
+        "3": "custom",
+        "4": "stock",
+        "5": "all",
+    }.get(choice, "")
+
+
+def prompt_kernel_device(version: str, kernel_key: str = "atoll") -> str:
+    """Prompt for a kernel upload/target tag (unified sm7125 first)."""
+    devices = load_kernel_devices(kernel_key, version)
+    entries: list[tuple[str, dict]] = []
+    if "sm7125" in devices:
+        entries.append(("sm7125", devices["sm7125"]))
+    for code, info in _ordered_devices(devices):
+        if code != "sm7125":
+            entries.append((code, info))
+
+    print(f"\n{BOLD}  Realme Atoll Kernel (Android {version} Standalone AnyKernel3) - Select Target{NC}")
     print(f"{CYAN}{'-' * 65}{NC}")
     index: dict[str, str] = {}
     for idx, (code, info) in enumerate(entries, 1):
-        print(f"   {GREEN}{idx}){NC} {_device_label(code, info)}")
+        label = _device_label(code, info)
+        if code == "sm7125":
+            label = f"Unified sm7125 ({', '.join(PREFERRED_DEVICE_ORDER)}) - Recommended"
+        print(f"   {GREEN}{idx}){NC} {label}")
         index[str(idx)] = code
     print(f"\n   {CYAN}0){NC} Back")
     print(f"   {RED}q){NC} Quit")
     print(f"{CYAN}{'-' * 65}{NC}")
 
-    def_kern = entries[0][0] if entries else ""
-    choice = read_input(f" Select device [0-{len(entries)}, q, default: 1 ({def_kern})]: ").strip().lower()
+    def_kern = entries[0][0] if entries else "sm7125"
+    choice = read_input(f" Select target [0-{len(entries)}, q, default: 1 ({def_kern})]: ").strip().lower()
     if not choice:
         choice = "1"
     if choice == "0":

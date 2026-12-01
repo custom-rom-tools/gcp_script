@@ -33,6 +33,8 @@ DISK_ROLES = {
     "a17": ("gcp-rom-a17-disk", "rom-a17", "/mnt/rom", 500),
     "recovery": ("gcp-recovery-disk", "rom-recovery", "/mnt/recovery", 300),
     "rec": ("gcp-recovery-disk", "rom-recovery", "/mnt/recovery", 300),
+    "kernel": ("gcp-kernel-disk", "rom-kernel", "/mnt/kernel", 100),
+    "kern": ("gcp-kernel-disk", "rom-kernel", "/mnt/kernel", 100),
     "general": (GENERAL_DISK, GENERAL_DEV_NAME, "/mnt/rom", 500),
     "shared": (GENERAL_DISK, GENERAL_DEV_NAME, "/mnt/rom", 500),
 }
@@ -51,6 +53,8 @@ def load_disk_presets() -> dict:
                 "device_name": "rom-a17", "default_mount": "/mnt/rom", "is_general": False},
         "recovery": {"name": "gcp-recovery-disk", "size_gb": 300, "type": "pd-balanced",
                      "device_name": "rom-recovery", "default_mount": "/mnt/recovery", "is_general": False},
+        "kernel": {"name": "gcp-kernel-disk", "size_gb": 100, "type": "pd-balanced",
+                   "device_name": "rom-kernel", "default_mount": "/mnt/kernel", "is_general": False},
     }
     try:
         data = json.loads(PRESET_CONFIG.read_text(encoding="utf-8"))
@@ -62,6 +66,7 @@ def load_disk_presets() -> dict:
             ("a16", "rom_a16", "rom-a16", "/mnt/rom", 500),
             ("a17", "rom_a17", "rom-a17", "/mnt/rom", 500),
             ("recovery", "recovery", "rom-recovery", "/mnt/recovery", 300),
+            ("kernel", "kernel", "rom-kernel", "/mnt/kernel", 100),
         ):
             cfg = disks.get(role_key, {})
             presets[key] = {
@@ -90,16 +95,32 @@ def normalize_disk_name(target_disk: str, vm: dict | None = None) -> str:
         return DISK_PRESETS["a17"]["name"]
     if lower in ("recovery", "rec", "ofrp", "twrp"):
         return DISK_PRESETS["recovery"]["name"]
+    if lower in ("kernel", "kern", "atoll"):
+        return DISK_PRESETS["kernel"]["name"]
     if lower in ("general", "shared", "gcp-general"):
         return (vm or {}).get("general_disk") or GENERAL_DISK
     return target
 
 
 def get_disk_meta(target_disk: str, vm: dict | None = None) -> dict:
-    """Return normalized metadata for a ROM & Kernel or Recovery disk."""
+    """Return normalized metadata for a ROM, Recovery, or Kernel disk."""
     disk_name = normalize_disk_name(target_disk, vm)
     general_name = (vm or {}).get("general_disk") or GENERAL_DISK
     lower = disk_name.lower()
+
+    # Kernel disk detection (must run before ROM detection)
+    kern_preset = DISK_PRESETS.get("kernel", {})
+    if lower == kern_preset.get("name", "gcp-kernel-disk").lower() or "kernel" in lower or lower in ("kern", "atoll"):
+        return {
+            "name": disk_name,
+            "device_name": kern_preset.get("device_name", "rom-kernel"),
+            "default_mount": "/mnt/kernel",
+            "size_gb": kern_preset.get("size_gb", 100),
+            "disk_type": kern_preset.get("type", "pd-balanced"),
+            "description": "Dedicated 100GB storage for Standalone Kernel builds (/mnt/kernel)",
+            "is_general": False,
+            "role": "kernel",
+        }
 
     # Recovery disk detection
     rec_preset = DISK_PRESETS.get("recovery", {})
@@ -115,16 +136,16 @@ def get_disk_meta(target_disk: str, vm: dict | None = None) -> dict:
             "role": "recovery",
         }
 
-    # ROM & Kernel storage detection (all Android ROMs & kernels use /mnt/rom)
+    # ROM storage detection (all Android ROMs use /mnt/rom)
     gen_preset = DISK_PRESETS.get("general", {})
-    if lower in ("gcp-general-disk", "gcp-rom-disk", "general", "rom", "shared", "kernel", general_name.lower()) or "rom" in lower or "kernel" in lower:
+    if lower in ("gcp-general-disk", "gcp-rom-disk", "general", "rom", "shared", general_name.lower()) or "rom" in lower:
         return {
             "name": disk_name,
             "device_name": gen_preset.get("device_name", GENERAL_DEV_NAME),
             "default_mount": "/mnt/rom",
             "size_gb": gen_preset.get("size_gb", 500),
             "disk_type": gen_preset.get("type", "pd-balanced"),
-            "description": "Dedicated 500GB storage for ROM & Kernel builds (/mnt/rom)",
+            "description": "Dedicated 500GB storage for ROM builds (/mnt/rom)",
             "is_general": True,
             "role": "rom",
         }
@@ -146,10 +167,12 @@ def get_disk_meta(target_disk: str, vm: dict | None = None) -> dict:
 def get_disk_role_label(target_disk: str, vm: dict | None = None) -> str:
     meta = get_disk_meta(target_disk, vm)
     role = meta.get("role")
+    if role == "kernel" or meta.get("default_mount") == "/mnt/kernel":
+        return "Kernel Storage -> /mnt/kernel"
     if role == "recovery" or meta.get("default_mount") == "/mnt/recovery":
         return "Recovery Storage -> /mnt/recovery"
     if role == "rom" or meta.get("default_mount") == "/mnt/rom":
-        return "ROM & Kernel Storage -> /mnt/rom"
+        return "ROM Storage -> /mnt/rom"
     return "Custom Secondary Disk"
 
 
@@ -264,9 +287,11 @@ def _secondary_disks(vm: dict) -> list[str]:
 # Build disk resolution
 # ---------------------------------------------------------------------------
 def resolve_build_disk(vm: dict, target_category: str) -> dict:
-    """Resolve which disk a ROM/recovery build should use."""
+    """Resolve which disk a ROM, recovery, or standalone kernel build should use."""
     cat = (target_category or "").lower()
-    if cat in ("recovery", "rec", "ofrp", "twrp"):
+    if cat in ("kernel", "kern", "atoll", "standalone-kernel"):
+        specific, mount_point, mode = DISK_PRESETS["kernel"]["name"], "/mnt/kernel", "specific"
+    elif cat in ("recovery", "rec", "ofrp", "twrp"):
         specific, mount_point, mode = DISK_PRESETS["recovery"]["name"], "/mnt/recovery", "specific"
     else:
         mount_point = "/mnt/rom"
@@ -283,6 +308,12 @@ def resolve_build_disk(vm: dict, target_category: str) -> dict:
     for r_name in ("gcp-rom-disk", "gcp-rom-a16-disk", "gcp-rom-a17-disk"):
         if r_name in existing:
             return {"disk": r_name, "mount_point": mount_point, "mode": "rom"}
+
+    if cat in ("kernel", "kern", "atoll", "standalone-kernel"):
+        attached = [d["name"] for d in _secondary_disks(vm)]
+        for r_name in ("gcp-rom-disk", "gcp-general-disk", "gcp-rom-a16-disk", "gcp-rom-a17-disk"):
+            if r_name in attached:
+                return {"disk": r_name, "mount_point": "/mnt/kernel", "mode": "shared-kernel"}
 
     if cat in ("recovery", "rec", "ofrp", "twrp"):
         attached = [d["name"] for d in _secondary_disks(vm)]

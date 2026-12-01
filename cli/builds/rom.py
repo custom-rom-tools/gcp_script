@@ -11,9 +11,19 @@ from cli.services.runner import dispatch_build
 def _run_rom_build(vm: dict, rom_key: str, label: str, version: str) -> None:
     clear_screen()
     print_header(f"{label} - Android {version}")
-    device = prompt_rom_device(label, rom_key, version)
-    if not device:
+    selection = prompt_rom_device(label, rom_key, version)
+    if not selection:
         return
+
+    rom_kernel_only = (selection == "rom_kernel")
+    if rom_kernel_only:
+        clear_screen()
+        print_header(f"{label} Kernel (boot.img + dtbo.img) - Android {version}")
+        device = prompt_rom_device(f"{label} Kernel", rom_key, version, allow_kernel_option=False)
+        if not device:
+            return
+    else:
+        device = selection
 
     variant = prompt_build_variant("userdebug")
     if not variant:
@@ -34,6 +44,7 @@ def _run_rom_build(vm: dict, rom_key: str, label: str, version: str) -> None:
         device=device,
         variant=variant,
         attach_live=True,
+        rom_kernel_only=rom_kernel_only,
         **options,
     )
     if not started:
@@ -157,11 +168,10 @@ def _run_batch_rom_build(vm: dict, version: str, available_roms: list[tuple[str,
 
 
 def submenu_android_builds(vm: dict, version: str = "16"):
-    """Unified submenu for Android ROMs and Kernel of a specific version."""
+    """Unified submenu for Android ROMs of a specific version."""
     import json
     from pathlib import Path
     from cli.base import print_divider, read_input, GREEN, CYAN, YELLOW, MAGENTA, RED, BOLD, NC
-    from cli.builds import kernel
 
     cfg_path = Path(__file__).resolve().parent.parent.parent / "configs" / "rom.json"
     rom_configs = {}
@@ -180,7 +190,7 @@ def submenu_android_builds(vm: dict, version: str = "16"):
 
     while True:
         clear_screen()
-        print_header(f"ANDROID {version} BUILDS (ROMS & KERNEL)")
+        print_header(f"ANDROID {version} ROM BUILDS")
 
         print(f" {BOLD}[ROMS]{NC}")
         idx = 1
@@ -193,13 +203,6 @@ def submenu_android_builds(vm: dict, version: str = "16"):
         batch_rom_idx = idx
         print(f"   {GREEN}{batch_rom_idx}){NC} Multi-ROM Batch (Choose ROMs to Build)")
         actions[str(batch_rom_idx)] = ("batch_rom", "all", f"Multi-ROM Batch")
-        idx += 1
-
-        kernel_idx = idx
-        print()
-        print(f" {BOLD}[KERNEL]{NC}")
-        print(f"   {GREEN}{kernel_idx}){NC} Android {version} Kernel (boot.img)")
-        actions[str(kernel_idx)] = ("kernel", "atoll", f"Android {version} Kernel")
 
         print()
         print(f"   {CYAN}0){NC} Back")
@@ -207,8 +210,8 @@ def submenu_android_builds(vm: dict, version: str = "16"):
         print(f"   {RED}q){NC} Quit")
         print_divider()
 
-        max_idx = kernel_idx
-        prompt_str = f" Select Android {version} target [1-{max_idx}, r, q, default: 0]: "
+        max_idx = batch_rom_idx
+        prompt_str = f" Select Android {version} ROM [1-{max_idx}, r, q, default: 0]: "
         choice = read_input(prompt_str).strip().lower() or "0"
         if choice == "0":
             return
@@ -221,8 +224,6 @@ def submenu_android_builds(vm: dict, version: str = "16"):
                 _run_rom_build(vm, target_key, target_label, version)
             elif kind == "batch_rom":
                 _run_batch_rom_build(vm, version, available_roms)
-            elif kind == "kernel":
-                kernel.submenu_atoll_kernel(vm, version)
         else:
             print(f"{RED}Invalid choice.{NC}")
             pause()

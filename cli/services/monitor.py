@@ -16,14 +16,16 @@ from cli.services.vm import vm_exec, vm_exec_tty, is_vm_running
 STATUS_PATHS = (
     "/mnt/rom/build.status",
     "/mnt/recovery/build.status",
+    "/mnt/kernel/build.status",
 )
 LOG_PATHS = (
     "/mnt/rom/build.log",
     "/mnt/recovery/build.log",
+    "/mnt/kernel/build.log",
 )
 
 _STATUS_SCRIPT = r"""
-if ! mountpoint -q /mnt/rom && ! mountpoint -q /mnt/recovery; then
+if ! mountpoint -q /mnt/rom && ! mountpoint -q /mnt/recovery && ! mountpoint -q /mnt/kernel; then
   for d in /dev/disk/by-id/google-rom-disk /dev/disk/by-id/google-rom-general /dev/disk/by-id/google-rom-* /dev/sdb; do
     if [ -b "$d" ]; then
       mkdir -p /mnt/rom
@@ -35,7 +37,7 @@ fi
 
 ST=""
 STATUS_FILE=""
-for f in $(ls -t /mnt/rom/build.status /mnt/recovery/build.status 2>/dev/null); do
+for f in $(ls -t /mnt/rom/build.status /mnt/recovery/build.status /mnt/kernel/build.status 2>/dev/null); do
   [ -f "$f" ] && STATUS_FILE="$f" && break
 done
 BUILD_DIR=""
@@ -51,7 +53,7 @@ if [ -n "$STATUS_FILE" ]; then
     LOG="$BUILD_DIR/build.log.prev"
   fi
 else
-  LOG=$(ls -t /mnt/rom/build.log /mnt/rom/build.log.failed /mnt/recovery/build.log /mnt/recovery/build.log.failed 2>/dev/null | head -n 1)
+  LOG=$(ls -t /mnt/rom/build.log /mnt/rom/build.log.failed /mnt/recovery/build.log /mnt/recovery/build.log.failed /mnt/kernel/build.log /mnt/kernel/build.log.failed 2>/dev/null | head -n 1)
   [ -n "$LOG" ] && BUILD_DIR=$(dirname "$LOG")
   ST="NO_BUILD_RECORDED"
 fi
@@ -197,17 +199,17 @@ def collect_build_status(vm: dict) -> dict:
 def get_active_log_path(vm: dict) -> str:
     """Return the log belonging to the newest build status file or latest log file."""
     script = (
-        'if ! mountpoint -q /mnt/rom && ! mountpoint -q /mnt/recovery; then '
+        'if ! mountpoint -q /mnt/rom && ! mountpoint -q /mnt/recovery && ! mountpoint -q /mnt/kernel; then '
         'for d in /dev/disk/by-id/google-rom-disk /dev/disk/by-id/google-rom-general /dev/disk/by-id/google-rom-* /dev/sdb; do '
         'if [ -b "$d" ]; then mkdir -p /mnt/rom; sudo mount -o discard,defaults,noatime,nofail "$d" /mnt/rom 2>/dev/null || true; '
         'break; fi; done; fi; '
-        'for f in $(ls -t /mnt/rom/build.status /mnt/recovery/build.status 2>/dev/null); do '
+        'for f in $(ls -t /mnt/rom/build.status /mnt/recovery/build.status /mnt/kernel/build.status 2>/dev/null); do '
         'd=$(dirname "$f"); '
         'if [ -s "$d/build.log" ]; then echo "$d/build.log"; exit 0; '
         'elif [ -s "$d/build.log.failed" ]; then echo "$d/build.log.failed"; exit 0; '
         'elif [ -s "$d/build.log.prev" ]; then echo "$d/build.log.prev"; exit 0; '
         'fi; done; '
-        'ls -t /mnt/rom/build.log /mnt/rom/build.log.failed /mnt/recovery/build.log 2>/dev/null | head -n 1'
+        'ls -t /mnt/rom/build.log /mnt/rom/build.log.failed /mnt/recovery/build.log /mnt/recovery/build.log.failed /mnt/kernel/build.log /mnt/kernel/build.log.failed 2>/dev/null | head -n 1'
     )
     res = vm_exec(vm, script, check=False, timeout=20)
     lines = (res.stdout or "").replace("\r", "").strip().splitlines()
@@ -217,12 +219,13 @@ def get_active_log_path(vm: dict) -> str:
 def list_available_build_logs(vm: dict) -> list[str]:
     """Return a list of all existing build logs across VM mounts."""
     script = (
-        'if ! mountpoint -q /mnt/rom && ! mountpoint -q /mnt/recovery; then '
+        'if ! mountpoint -q /mnt/rom && ! mountpoint -q /mnt/recovery && ! mountpoint -q /mnt/kernel; then '
         'for d in /dev/disk/by-id/google-rom-disk /dev/disk/by-id/google-rom-general /dev/disk/by-id/google-rom-* /dev/sdb; do '
         'if [ -b "$d" ]; then mkdir -p /mnt/rom; sudo mount -o discard,defaults,noatime,nofail "$d" /mnt/rom 2>/dev/null || true; '
         'break; fi; done; fi; '
         'ls -t /mnt/rom/build.log /mnt/rom/build.log.failed /mnt/rom/build.log.prev /mnt/rom/logs/build*.log '
-        '/mnt/recovery/build.log /mnt/recovery/build.log.failed /mnt/recovery/build.log.prev /mnt/recovery/logs/build*.log 2>/dev/null || true'
+        '/mnt/recovery/build.log /mnt/recovery/build.log.failed /mnt/recovery/build.log.prev /mnt/recovery/logs/build*.log '
+        '/mnt/kernel/build.log /mnt/kernel/build.log.failed /mnt/kernel/build.log.prev /mnt/kernel/logs/build*.log 2>/dev/null || true'
     )
     res = vm_exec(vm, script, check=False, timeout=20)
     return [
@@ -380,7 +383,7 @@ def stop_active_build(vm: dict) -> bool:
         "pkill -SIGINT -f '([n]inja|[s]oong|[r]epo|[p]ython3.*upload)' 2>/dev/null || true; "
         "sleep 1; "
         "pkill -9 -f '([n]inja|[s]oong|[r]epo)' 2>/dev/null || true; "
-        "for f in /mnt/rom/build.status /mnt/recovery/build.status; do "
+        "for f in /mnt/rom/build.status /mnt/recovery/build.status /mnt/kernel/build.status; do "
         "[ -f \"$f\" ] && echo \"BUILD_STATUS: CANCELLED by user - $(date)\" > \"$f\"; done; "
         "rm -f /run/gcp-build-active 2>/dev/null || true; true"
     )

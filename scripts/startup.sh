@@ -5,7 +5,20 @@
 # Runs automatically by google-startup-scripts.service at every instance boot.
 # ==============================================================================
 
-# 1. Mount Recovery disk to /mnt/recovery if attached
+# 1. Mount Kernel disk to /mnt/kernel if attached
+for kern_id in google-kernel-disk google-rom-kernel; do
+    dev="/dev/disk/by-id/$kern_id"
+    if [ -b "$dev" ]; then
+        mkdir -p /mnt/kernel
+        if ! mountpoint -q /mnt/kernel; then
+            mount -o discard,defaults,noatime,nofail "$dev" /mnt/kernel 2>/dev/null || true
+        fi
+        resize2fs "$dev" 2>/dev/null || true
+        break
+    fi
+done
+
+# 2. Mount Recovery disk to /mnt/recovery if attached
 for rec_id in google-recovery-disk google-rom-recovery; do
     dev="/dev/disk/by-id/$rec_id"
     if [ -b "$dev" ]; then
@@ -18,7 +31,7 @@ for rec_id in google-recovery-disk google-rom-recovery; do
     fi
 done
 
-# 2. Mount ROM disk to /mnt/rom if attached
+# 3. Mount ROM disk to /mnt/rom if attached
 for rom_id in google-rom-disk google-rom-general google-rom-a16 google-rom-a17; do
     dev="/dev/disk/by-id/$rom_id"
     if [ -b "$dev" ]; then
@@ -31,8 +44,8 @@ for rom_id in google-rom-disk google-rom-general google-rom-a16 google-rom-a17; 
     fi
 done
 
-# Fallback: if secondary disk /dev/sdb is attached and neither /mnt/rom nor /mnt/recovery is mounted
-if ! mountpoint -q /mnt/rom && ! mountpoint -q /mnt/recovery; then
+# Fallback: if secondary disk /dev/sdb is attached and none of /mnt/rom, /mnt/recovery, or /mnt/kernel is mounted
+if ! mountpoint -q /mnt/rom && ! mountpoint -q /mnt/recovery && ! mountpoint -q /mnt/kernel; then
     for gen_dev in /dev/disk/by-id/google-rom-* /dev/sdb; do
         if [ -b "$gen_dev" ]; then
             mkdir -p /mnt/rom

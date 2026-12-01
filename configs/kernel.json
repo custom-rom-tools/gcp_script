@@ -5,64 +5,96 @@
       "kernel",
       "atoll"
     ],
-    "default_variant": "userdebug",
-    "build_target": "bootimage dtboimage",
+    "build_mode": "standalone_anykernel3",
+    "default_flavor": "custom",
+    "default_variant": "release",
+    "kernel_repo_url": "https://github.com/realme-atoll/android_kernel_realme_sm7125.git",
+    "defconfig": "atoll_defconfig",
+    "page_size": 4096,
+    "clang_url": "https://github.com/LineageOS/android_prebuilts_clang_kernel_linux-x86_clang-r416183b.git",
+    "clang_branch": "lineage-20.0",
+    "gcc_url": "https://github.com/LineageOS/android_prebuilts_gcc_linux-x86_aarch64_aarch64-linux-gnu-9.3.git",
+    "gcc_branch": "lineage-23.0",
+    "libufdt_url": "https://github.com/LineageOS/android_system_libufdt.git",
+    "libufdt_branch": "lineage-23.2",
+    "anykernel_url": "https://github.com/theshaenix/AnyKernel3.git",
+    "anykernel_branch": "master",
     "versions": {
       "16": {
         "name": "Android 16",
-        "work_dir": "/mnt/rom/evox",
-        "disk_mount": "/mnt/rom",
-        "disk_name": "gcp-rom-disk",
-        "rom_manifest_url": "https://github.com/Evolution-X/manifest",
-        "rom_manifest_branch": "bka",
-        "lunch_prefix": "lineage",
-        "lunch_suffix": "bp4a",
-        "fallback_lunch_without_suffix": true,
+        "work_dir": "/mnt/kernel/atoll",
+        "disk_mount": "/mnt/kernel",
+        "disk_name": "gcp-kernel-disk",
+        "kernel_branch": "android/16",
         "upload_subdir": "Kernel/16",
+        "flavors": {
+          "ksu": {
+            "name": "Atoll-KSU (KernelSU-Next)",
+            "kernel_branch": "ksu/16",
+            "zip_prefix": "Atoll-KSU"
+          },
+          "sukisu": {
+            "name": "Atoll-SukiSU (SukiSU-Ultra)",
+            "kernel_branch": "sukisu/16",
+            "zip_prefix": "Atoll-SukiSU"
+          },
+          "stock": {
+            "name": "Atoll Stock (Non-KSU)",
+            "kernel_branch": "android/16",
+            "zip_prefix": "Atoll-Kernel"
+          }
+        },
         "devices": {
-          "RMX2061": {
-            "name": "Realme 6 Pro",
-            "manifest_url": "https://github.com/realme-atoll/RMX2061-manifest",
-            "manifest_branch": "evolution/bka"
+          "sm7125": {
+            "name": "Realme Atoll Unified (RMX2061/RMX2170/RMX3081)"
           },
           "RMX2170": {
-            "name": "Realme 7 Pro",
-            "manifest_url": "https://github.com/realme-atoll/RMX2170-manifest",
-            "manifest_branch": "evolution/bka"
+            "name": "Realme 7 Pro"
+          },
+          "RMX2061": {
+            "name": "Realme 6 Pro"
           },
           "RMX3081": {
-            "name": "Realme 8 Pro",
-            "manifest_url": "https://github.com/realme-atoll/RMX3081-manifest",
-            "manifest_branch": "evolution/bka"
+            "name": "Realme 8 Pro"
           }
         }
       },
       "17": {
         "name": "Android 17",
-        "work_dir": "/mnt/rom/evox",
-        "disk_mount": "/mnt/rom",
-        "disk_name": "gcp-rom-disk",
-        "rom_manifest_url": "https://github.com/Evolution-X/manifest",
-        "rom_manifest_branch": "cnb",
-        "lunch_prefix": "lineage",
-        "lunch_suffix": "cp2a",
-        "fallback_lunch_without_suffix": true,
+        "work_dir": "/mnt/kernel/atoll",
+        "disk_mount": "/mnt/kernel",
+        "disk_name": "gcp-kernel-disk",
+        "kernel_branch": "android/17",
         "upload_subdir": "Kernel/17",
+        "flavors": {
+          "ksu": {
+            "name": "Atoll-KSU (KernelSU-Next)",
+            "kernel_branch": "ksu/17",
+            "zip_prefix": "Atoll-KSU"
+          },
+          "sukisu": {
+            "name": "Atoll-SukiSU (SukiSU-Ultra)",
+            "kernel_branch": "sukisu/17",
+            "zip_prefix": "Atoll-SukiSU"
+          },
+          "stock": {
+            "name": "Atoll Stock (Non-KSU)",
+            "kernel_branch": "android/17",
+            "zip_prefix": "Atoll-Kernel"
+          }
+        },
         "devices": {
-          "RMX2061": {
-            "name": "Realme 6 Pro",
-            "manifest_url": "https://github.com/realme-atoll/RMX2061-manifest",
-            "manifest_branch": "evolution/cnb"
+          "sm7125": {
+            "name": "Realme Atoll Unified (RMX2061/RMX2170/RMX3081)"
           },
           "RMX2170": {
-            "name": "Realme 7 Pro",
-            "manifest_url": "https://github.com/realme-atoll/RMX2170-manifest",
-            "manifest_branch": "evolution/cnb"
+            "name": "Realme 7 Pro"
+          },
+          "RMX2061": {
+            "name": "Realme 6 Pro"
           },
           "RMX3081": {
-            "name": "Realme 8 Pro",
-            "manifest_url": "https://github.com/realme-atoll/RMX3081-manifest",
-            "manifest_branch": "evolution/cnb"
+            "name": "Realme 8 Pro"
           }
         }
       }

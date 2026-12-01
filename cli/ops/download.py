@@ -51,8 +51,8 @@ def submenu_download_recovery(vm: dict):
 
 
 def submenu_download_kernel(vm: dict):
-    """Download compiled kernel boot images."""
-    _download(vm, "kernel", "Kernel (boot.img)")
+    """Download compiled kernel AnyKernel3 packages."""
+    _download(vm, "kernel", "Kernel (AnyKernel3 .zip)")
 
 
 def submenu_download_log(vm: dict):

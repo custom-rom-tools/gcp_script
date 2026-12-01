@@ -1,26 +1,24 @@
 """
 Kernel Build Menu (cli/builds/kernel.py)
-Builds the Realme Atoll (sm7125) boot image through the Evolution X ROM
-workspace (``m bootimage``) for Android 16 and 17.
+Builds the Realme Atoll (sm7125) standalone kernel packaged as a flashable
+AnyKernel3 .zip for Android 16 and 17 (no full ROM source sync required).
 """
 
 from cli.base import clear_screen, print_header, pause, CYAN
-from cli.helper import prompt_kernel_device, prompt_build_variant, prompt_build_options
+from cli.helper import prompt_kernel_flavor, prompt_kernel_device, prompt_build_options
 from cli.services.runner import dispatch_build
 
 
 def submenu_atoll_kernel(vm: dict, version: str = "16"):
-    """Submenu for compiling the Realme Atoll kernel."""
+    """Submenu for compiling the standalone Realme Atoll AnyKernel3 zip."""
     clear_screen()
-    print_header(f"Realme Atoll Kernel - Android {version}")
-    device = prompt_kernel_device(version, "atoll")
-    if not device:
+    print_header(f"Realme Atoll Kernel - Android {version} (Standalone AnyKernel3)")
+    flavor = prompt_kernel_flavor(version, "atoll")
+    if not flavor:
         return
 
-    variant = prompt_build_variant("userdebug")
-    if not variant:
-        print(">>> Build cancelled.")
-        pause()
+    device = prompt_kernel_device(version, "atoll")
+    if not device:
         return
 
     options = prompt_build_options()
@@ -34,7 +32,8 @@ def submenu_atoll_kernel(vm: dict, version: str = "16"):
         name="atoll",
         version=version,
         device=device,
-        variant=variant,
+        variant="release",
+        kernel_flavor=flavor,
         attach_live=True,
         **options,
     )
@@ -44,14 +43,14 @@ def submenu_atoll_kernel(vm: dict, version: str = "16"):
 
 def submenu_kernel_builds(vm: dict) -> None:
     """Unified submenu for Realme Atoll Kernel builds (Android 16 or 17)."""
-    from cli.base import print_divider, read_input, MAGENTA, YELLOW, RED, BOLD, NC
+    from cli.base import print_divider, read_input, YELLOW, RED, BOLD, GREEN, NC
 
     while True:
         clear_screen()
-        print_header("REALME ATOLL KERNEL BUILDS (boot.img)")
+        print_header("REALME ATOLL KERNEL BUILDS (Standalone AnyKernel3 .zip)")
         print(f" {BOLD}[VERSIONS]{NC}")
-        print(f"   {GREEN}1){NC} Android 16 Kernel (boot.img)")
-        print(f"   {GREEN}2){NC} Android 17 Kernel (boot.img)")
+        print(f"   {GREEN}1){NC} Android 16 Kernel (AnyKernel3 .zip)")
+        print(f"   {GREEN}2){NC} Android 17 Kernel (AnyKernel3 .zip)")
         print()
         print(f"   {CYAN}0){NC} Back")
         print(f"   {YELLOW}r){NC} Reload")
