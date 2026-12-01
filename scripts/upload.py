@@ -27,28 +27,87 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 CONFIG_DIR = SCRIPT_DIR.parent / "configs"
 
 
+def _load_config_json(filename: str) -> dict:
+    """Load a JSON file from any active config root."""
+    for cfg_root in (
+        CONFIG_DIR,
+        Path.home() / ".gcp_farm" / "configs",
+        Path("/tmp/configs"),
+        Path("/configs"),
+    ):
+        cand = cfg_root / filename
+        if cand.is_file():
+            try:
+                return json.loads(cand.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                pass
+    return {}
+
+
+def get_configured_workspaces() -> list[Path]:
+    """Discover build workspace directories dynamically from configs and active mounts."""
+    paths: list[Path] = []
+    seen: set[Path] = set()
+
+    def add(p: Path) -> None:
+        if p not in seen:
+            seen.add(p)
+            paths.append(p)
+
+    for fname in ("kernel.json", "rom.json", "recovery.json"):
+        data = _load_config_json(fname)
+        for cfg in data.values():
+            if isinstance(cfg, dict):
+                if cfg.get("work_dir"):
+                    add(Path(cfg["work_dir"]))
+                for ver_cfg in (cfg.get("versions") or {}).values():
+                    if isinstance(ver_cfg, dict) and ver_cfg.get("work_dir"):
+                        add(Path(ver_cfg["work_dir"]))
+
+    for mount_root in (Path("/mnt/kernel"), Path("/mnt/rom"), Path("/mnt/recovery")):
+        if mount_root.is_dir():
+            try:
+                for sub in sorted(mount_root.iterdir()):
+                    if sub.is_dir() and sub.name not in ("lost+found", "logs"):
+                        add(sub)
+            except OSError:
+                pass
+        add(mount_root)
+
+    return paths
+
+
+def load_rom_flavor_names() -> list[str]:
+    """Load all ROM keys, names, and aliases from rom.json."""
+    names: list[str] = []
+    data = _load_config_json("rom.json")
+    for r_key, cfg in data.items():
+        for tok in [r_key, cfg.get("name", ""), *(cfg.get("aliases") or [])]:
+            low = str(tok).strip().lower().replace(" ", "")
+            if low and low not in names:
+                names.append(low)
+    return names
+
+
 def load_config_devices() -> tuple[list[str], str]:
     """Load device codes and default recovery device from JSON configuration."""
     devices: list[str] = []
     default_recovery = ""
     for filename in ("rom.json", "recovery.json"):
-        try:
-            data = json.loads((CONFIG_DIR / filename).read_text(encoding="utf-8"))
-            if filename == "rom.json":
-                for rom_cfg in data.values():
-                    for ver_cfg in rom_cfg.get("versions", {}).values():
-                        for code in ver_cfg.get("devices", {}):
-                            if code not in devices:
-                                devices.append(code)
-            else:
-                for rec_cfg in data.values():
-                    for code in rec_cfg.get("devices", {}):
+        data = _load_config_json(filename)
+        if filename == "rom.json":
+            for rom_cfg in data.values():
+                for ver_cfg in rom_cfg.get("versions", {}).values():
+                    for code in ver_cfg.get("devices", {}):
                         if code not in devices:
                             devices.append(code)
-                        if not default_recovery:
-                            default_recovery = code
-        except (OSError, json.JSONDecodeError):
-            pass
+        else:
+            for rec_cfg in data.values():
+                for code in rec_cfg.get("devices", {}):
+                    if code not in devices:
+                        devices.append(code)
+                    if not default_recovery:
+                        default_recovery = code
     return devices, default_recovery
 
 
@@ -180,18 +239,8 @@ def resolve_target_path(item: str) -> Path:
             return cand
         cur = cur.parent
 
-    # Check common VM build mount paths
-    for mnt_base in [
-        Path("/mnt/kernel/atoll"),
-        Path("/mnt/kernel"),
-        Path("/mnt/rom/kernel"),
-        Path("/mnt/rom/evox"),
-        Path("/mnt/rom/los"),
-        Path("/mnt/rom/lunaris"),
-        Path("/mnt/rom"),
-        Path("/mnt/recovery/ofrp"),
-        Path("/mnt/recovery/twrp"),
-    ]:
+    # Check configured and mounted workspace paths dynamically
+    for mnt_base in get_configured_workspaces():
         for cand in (mnt_base / "out" / "kernel", mnt_base / "out" / "target" / "product" / item):
             if cand.is_dir():
                 return cand
@@ -306,7 +355,7 @@ def discover_candidates(search_dir: Path, build_type: str, remote_subdir: str = 
             zips = [z for z in all_zips if is_rom_zip(z)]
 
             rom_flavor = ""
-            for r in ["evolution", "lineage", "lunaris"]:
+            for r in load_rom_flavor_names():
                 if r in sub_lower:
                     rom_flavor = r
                     break
@@ -382,12 +431,7 @@ def generate_md5sum(file_path: Path) -> Path | None:
 
 def detect_twrp_version() -> str:
     """Detect TWRP version dynamically from recovery source or compiled ramdisk props."""
-    search_dirs = [
-        Path("."),
-        Path("/mnt/recovery/twrp"),
-        Path("/mnt/recovery"),
-        Path.home() / "twrp",
-    ]
+    search_dirs = [Path(".")] + get_configured_workspaces() + [Path.home() / "twrp"]
     for base in search_dirs:
         for vh in [
             base / "bootable" / "recovery" / "variables.h",

@@ -159,16 +159,17 @@ set -g status-right "#[fg=colour245]Detach #[fg=colour82,bold]Ctrl+b d #[fg=colo
 def _format_display_name(name: str) -> str:
     n = name.strip()
     low = n.lower()
-    if low in ("evolution", "evolutionx", "evox"):
-        return "Evolution X"
-    if low in ("lineage", "lineageos", "los"):
-        return "LineageOS"
-    if low in ("crdroid", "cr"):
-        return "crDroid"
-    if low in ("pixel", "pixelos"):
-        return "PixelOS"
-    if low in ("aosp", "arrow", "derp", "paranoid"):
-        return n.title()
+    for fname in ("rom.json", "recovery.json", "kernel.json"):
+        try:
+            data = json.loads((REPO_ROOT / "configs" / fname).read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        for key, cfg in data.items():
+            if not isinstance(cfg, dict):
+                continue
+            aliases = [str(a).lower() for a in cfg.get("aliases", [])]
+            if low == key.lower() or low in aliases or low == str(cfg.get("name", "")).lower():
+                return cfg.get("name", n)
     return n.title() if n.islower() else n
 
 
@@ -595,66 +596,35 @@ def _watch_failed_build_log(vm: dict, mount_point: str) -> None:
 
 
 def _target_work_folder(target_type: str, name: str, version: str = "") -> str:
-    """Return the expected workspace directory basename (e.g. 'evox', 'los', 'ofrp')."""
+    """Return the expected workspace directory basename resolved from configs/*.json."""
     target_type = (target_type or "rom").lower()
     name = (name or "").lower()
     ver = str(version or "").lower()
-    if target_type == "recovery":
-        try:
-            cfg_path = REPO_ROOT / "configs" / "recovery.json"
-            if cfg_path.exists():
-                rec_cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
-                if name in rec_cfg and "work_dir" in rec_cfg[name]:
-                    return Path(rec_cfg[name]["work_dir"]).name
-                for rname, rinfo in rec_cfg.items():
-                    if name in rinfo.get("aliases", []):
-                        if "work_dir" in rinfo:
-                            return Path(rinfo["work_dir"]).name
-        except Exception:
-            pass
-        if "fox" in name or "orange" in name or name == "ofrp":
-            return "ofrp"
-        if "twrp" in name or "teamwin" in name:
-            return "twrp"
-        return name
-    elif target_type == "kernel":
-        try:
-            cfg_path = REPO_ROOT / "configs" / "kernel.json"
-            if cfg_path.exists():
-                kern_cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
-                if name in kern_cfg:
-                    ver_cfg = kern_cfg[name].get("versions", {}).get(ver, {})
-                    if "work_dir" in ver_cfg:
-                        return Path(ver_cfg["work_dir"]).name
-                for kname, kinfo in kern_cfg.items():
-                    if name in kinfo.get("aliases", []):
-                        ver_cfg = kinfo.get("versions", {}).get(ver, {})
-                        if "work_dir" in ver_cfg:
-                            return Path(ver_cfg["work_dir"]).name
-        except Exception:
-            pass
-        return "atoll"
-    else:  # rom
-        try:
-            cfg_path = REPO_ROOT / "configs" / "rom.json"
-            if cfg_path.exists():
-                rom_cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
-                if name in rom_cfg:
-                    ver_cfg = rom_cfg[name].get("versions", {}).get(ver, {})
-                    if "work_dir" in ver_cfg:
-                        return Path(ver_cfg["work_dir"]).name
-                for rname, rinfo in rom_cfg.items():
-                    if name in rinfo.get("aliases", []):
-                        ver_cfg = rinfo.get("versions", {}).get(ver, {})
-                        if "work_dir" in ver_cfg:
-                            return Path(ver_cfg["work_dir"]).name
-        except Exception:
-            pass
-        if "evo" in name:
-            return "evox"
-        if "lineage" in name or name == "los":
-            return "los"
-        return name
+    cfg_file = {
+        "recovery": "recovery.json",
+        "kernel": "kernel.json",
+    }.get(target_type, "rom.json")
+    try:
+        cfg_path = REPO_ROOT / "configs" / cfg_file
+        if cfg_path.exists():
+            data = json.loads(cfg_path.read_text(encoding="utf-8"))
+            matched = data.get(name)
+            if not matched:
+                for cfg in data.values():
+                    aliases = [str(a).lower() for a in cfg.get("aliases", [])]
+                    if name in aliases:
+                        matched = cfg
+                        break
+            if isinstance(matched, dict):
+                if "work_dir" in matched:
+                    return Path(matched["work_dir"]).name
+                versions = matched.get("versions") or {}
+                ver_cfg = versions.get(ver) or next(iter(versions.values()), {})
+                if isinstance(ver_cfg, dict) and ver_cfg.get("work_dir"):
+                    return Path(ver_cfg["work_dir"]).name
+    except Exception:
+        pass
+    return name
 
 
 def _is_same_build_source(

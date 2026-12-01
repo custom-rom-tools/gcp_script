@@ -51,19 +51,22 @@ def _run_rom_build(vm: dict, rom_key: str, label: str, version: str) -> None:
         pause()
 
 
-def submenu_evolution(vm: dict, version: str = "16"):
-    """Submenu for compiling Evolution X (Android 16 or 17)."""
-    _run_rom_build(vm, "evolution", "Evolution X", version)
-
-
-def submenu_lineage(vm: dict, version: str = "16"):
-    """Submenu for compiling LineageOS (Android 16 or 17)."""
-    _run_rom_build(vm, "lineage", "LineageOS", version)
-
-
-def submenu_lunaris(vm: dict, version: str = "16"):
-    """Submenu for compiling Lunaris AOSP (Android 16 or 17)."""
-    _run_rom_build(vm, "lunaris", "Lunaris AOSP", version)
+def _rom_alias_map() -> dict[str, str]:
+    """Build ROM alias lookup dynamically from configs/rom.json."""
+    import json
+    from pathlib import Path
+    aliases: dict[str, str] = {}
+    cfg_path = Path(__file__).resolve().parent.parent.parent / "configs" / "rom.json"
+    if cfg_path.is_file():
+        try:
+            data = json.loads(cfg_path.read_text(encoding="utf-8"))
+            for r_key, info in data.items():
+                aliases[r_key.lower()] = r_key
+                for a in info.get("aliases", []):
+                    aliases[str(a).lower()] = r_key
+        except Exception:
+            pass
+    return aliases
 
 
 def parse_rom_selection(user_input: str, available_roms: list[tuple[str, str]]) -> list[tuple[str, str]]:
@@ -76,7 +79,7 @@ def parse_rom_selection(user_input: str, available_roms: list[tuple[str, str]]) 
     selected_indices: list[int] = []
 
     tokens = [t.strip() for t in raw.replace(" ", ",").split(",") if t.strip()]
-    alias_map = {"evox": "evolution", "los": "lineage", "lunar": "lunaris", "cr": "crdroid", "pos": "pixelos"}
+    alias_map = _rom_alias_map()
     for token in tokens:
         if "-" in token:
             parts = token.split("-", 1)

@@ -226,7 +226,11 @@ def _cli_build(vm: dict):
     args = parser.parse_args(sys.argv[2:])
 
     rom_data = _load_config("rom.json")
-    alias = {"evox": "evolution", "los": "lineage", "lunar": "lunaris"}
+    alias = {}
+    for r_key, r_info in rom_data.items():
+        alias[r_key.lower()] = r_key
+        for a in r_info.get("aliases", []):
+            alias[str(a).lower()] = r_key
     rom_name = alias.get(str(args.rom).lower(), str(args.rom).lower())
     if rom_name == "all" or "," in str(args.rom):
         version = str(args.ver)
@@ -254,20 +258,26 @@ def _cli_build(vm: dict):
 
 
 def _cli_recovery(vm: dict):
+    recovery_data = _load_config("recovery.json")
+    default_flavor = next(iter(recovery_data), "ofrp")
+
     parser = argparse.ArgumentParser(prog="./gcp_menu.sh recovery")
-    parser.add_argument("--flavor", "--recovery", default="ofrp",
-                        help="Recovery flavor: ofrp, twrp or all")
+    parser.add_argument("--flavor", "--recovery", default=default_flavor,
+                        help=f"Recovery flavor: {', '.join(recovery_data)}, all")
     parser.add_argument("--dev", "--device", default="sm7125", help="Device code or 'all'")
     parser.add_argument("--type", "--variant", default=None, help="Build variant")
     _add_upload_args(parser)
     args = parser.parse_args(sys.argv[2:])
 
-    recovery_data = _load_config("recovery.json")
-    flavor = str(args.flavor).lower()
-    flavor = {"orangefox": "ofrp", "fox": "ofrp", "teamwin": "twrp"}.get(flavor, flavor)
-    if flavor not in ("ofrp", "twrp", "all"):
-        sys.exit(f"Unknown recovery flavor '{args.flavor}'. Choose from: ofrp, twrp, all")
-    cfg = recovery_data.get(flavor, recovery_data.get("ofrp", {}))
+    alias = {}
+    for r_key, r_info in recovery_data.items():
+        alias[r_key.lower()] = r_key
+        for a in r_info.get("aliases", []):
+            alias[str(a).lower()] = r_key
+    flavor = alias.get(str(args.flavor).lower(), str(args.flavor).lower())
+    if flavor != "all" and flavor not in recovery_data:
+        sys.exit(f"Unknown recovery flavor '{args.flavor}'. Choose from: {', '.join(recovery_data)}, all")
+    cfg = recovery_data.get(flavor, recovery_data.get(default_flavor, {}))
     if not cfg:
         sys.exit("No recovery configuration found.")
     variant = args.type or cfg.get("default_variant", "eng")
@@ -279,7 +289,11 @@ def _cli_recovery(vm: dict):
 
 
 def _cli_kernel(vm: dict):
+    kernel_data = _load_config("kernel.json")
+    default_kernel = next(iter(kernel_data), "atoll")
+
     parser = argparse.ArgumentParser(prog="./gcp_menu.sh kernel")
+    parser.add_argument("--kernel", default=default_kernel, help="Kernel key from configs/kernel.json")
     parser.add_argument("--ver", "--version", default="16", help="Android version (16 or 17)")
     parser.add_argument("--dev", "--device", default="sm7125", help="Device tag (sm7125, RMX2170, RMX2061, RMX3081)")
     parser.add_argument("--flavor", "--kernel-flavor", default="custom",
@@ -288,8 +302,13 @@ def _cli_kernel(vm: dict):
     _add_upload_args(parser)
     args = parser.parse_args(sys.argv[2:])
 
-    kernel_data = _load_config("kernel.json")
-    kernel_cfg = kernel_data.get("atoll", {})
+    kernel_key = str(args.kernel).lower()
+    if kernel_key not in kernel_data:
+        for k_key, k_info in kernel_data.items():
+            if kernel_key in [str(a).lower() for a in k_info.get("aliases", [])]:
+                kernel_key = k_key
+                break
+    kernel_cfg = kernel_data.get(kernel_key, {})
     versions = kernel_cfg.get("versions", {})
     version = str(args.ver)
     if version not in versions:
@@ -297,7 +316,7 @@ def _cli_kernel(vm: dict):
     variant = args.type or kernel_cfg.get("default_variant", "release")
 
     dispatch_build(
-        vm=vm, target_type="kernel", name="atoll", version=version,
+        vm=vm, target_type="kernel", name=kernel_key, version=version,
         device=args.dev, variant=variant,
         kernel_flavor=args.flavor, **_dispatch_options(args),
     )

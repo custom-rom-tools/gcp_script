@@ -755,7 +755,7 @@ def build_standalone_kernel(
 
     _ensure_kernel_host_tools()
 
-    # Sync toolchains & templates (cached on /mnt/rom/kernel/toolchains)
+    # Sync toolchains & templates (cached on /mnt/kernel/atoll/toolchains)
     _sync_git_repo(
         clang_dir, kern_cfg["clang_url"], kern_cfg["clang_branch"],
         label=f">>> Syncing Clang toolchain [{kern_cfg['clang_branch']}]",
@@ -1557,7 +1557,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.recovery:
             rec_data = load_json_config("recovery.json")
             if args.recovery.lower() == "all":
-                flavors = ["ofrp", "twrp"]
+                flavors = list(rec_data.keys())
             else:
                 flavors = [resolve_entry(rec_data, args.recovery, "recovery flavor")]
 

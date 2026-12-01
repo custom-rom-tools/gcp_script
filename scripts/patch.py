@@ -198,6 +198,39 @@ def fallback_text_interpolator_fix(work_dir: Path) -> bool:
     return patched
 
 
+def _rom_patch_candidates(rom: str) -> list[str]:
+    """Resolve candidate patch subdirectory names dynamically from configs/rom.json."""
+    clean_rom = rom.lower().replace(" ", "").replace("-", "")
+    candidates: list[str] = [rom.lower(), clean_rom]
+    for cfg_root in (
+        Path(__file__).resolve().parent.parent / "configs",
+        Path.home() / ".gcp_farm" / "configs",
+        Path("/tmp/configs"),
+        Path("/configs"),
+    ):
+        rom_json = cfg_root / "rom.json"
+        if rom_json.is_file():
+            try:
+                import json
+                data = json.loads(rom_json.read_text(encoding="utf-8"))
+                for r_key, info in data.items():
+                    tokens = [r_key, info.get("name", ""), *(info.get("aliases") or [])]
+                    norm_tokens = [str(t).lower().replace(" ", "").replace("-", "") for t in tokens if t]
+                    if clean_rom in norm_tokens or rom.lower() in [str(t).lower() for t in tokens]:
+                        for tok in tokens:
+                            if tok:
+                                candidates.append(str(tok).lower())
+                                candidates.append(str(tok).lower().replace(" ", "").replace("-", ""))
+                break
+            except Exception:
+                pass
+    deduped: list[str] = []
+    for c in candidates:
+        if c and c not in deduped:
+            deduped.append(c)
+    return deduped
+
+
 def collect_patch_files(patches_root: Path, target: str, rom: str = "", flavor: str = "") -> list[Path]:
     """Collect all relevant .patch and .diff files for the target build."""
     files: list[Path] = []
@@ -233,11 +266,8 @@ def collect_patch_files(patches_root: Path, target: str, rom: str = "", flavor: 
         add_file(patches_root / f"{t_name}.patch")
 
         if rom:
-            # Handle e.g. "Evolution X" -> "evox" or "evolution x"
-            clean_rom = rom.lower().replace(" ", "").replace("-", "")
-            for candidate in [rom.lower(), clean_rom, "evox" if "evox" in clean_rom or "evolution" in clean_rom else ""]:
-                if candidate:
-                    add_from_dir(patches_root / t_name / candidate)
+            for candidate in _rom_patch_candidates(rom):
+                add_from_dir(patches_root / t_name / candidate)
         if flavor:
             add_from_dir(patches_root / t_name / flavor.lower())
 
