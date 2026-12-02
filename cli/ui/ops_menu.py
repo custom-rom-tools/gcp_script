@@ -1,0 +1,472 @@
+"""Monitoring, Downloads, Upload Links, Auth, and SSH Console Menus."""
+
+from __future__ import annotations
+
+import os
+import re
+import subprocess
+from pathlib import Path
+
+from cli.infra.download import (
+    ARTIFACT_NAMES,
+    download_log_smart,
+    download_single_log,
+    find_remote_artifacts,
+    parse_selection,
+    pull_one_artifact,
+)
+from cli.infra.gcloud import REPO_ROOT, check_gcloud_auth, login_gcloud
+from cli.infra.link import sync_links_from_vm
+from cli.infra.monitor import (
+    collect_build_status,
+    follow_live_logs,
+    get_running_build_processes,
+    list_available_build_logs,
+    read_metadata_state,
+    scan_log_for_errors,
+    stop_active_build,
+    view_log_snapshot,
+)
+from cli.infra.runner import attach_tmux_session, net_speed_setup_cmd
+from cli.infra.ssh import is_vm_running, vm_exec_tty
+from cli.infra.vm import get_vm_info, get_vm_ip, start_vm
+from cli.ui.prompts import (
+    BOLD, CYAN, GREEN, NC, RED, YELLOW,
+    clear_screen, pause, print_divider, print_header, print_kv, print_thin_divider, read_input,
+)
+
+
+def require_vm_running(vm: dict, action: str = "continue") -> bool:
+    if is_vm_running(vm):
+        return True
+    print(f"\n>>> VM '{vm['instance']}' is currently powered OFF.")
+    print(f">>> Please start the VM first to {action}.")
+    return False
+
+
+def _ensure_vm_online(vm: dict, action: str) -> bool:
+    if is_vm_running(vm):
+        return True
+    clear_screen()
+    print_header("VM OFFLINE")
+    print(f" {YELLOW}>>> VM '{vm['instance']}' is currently powered OFF.{NC}")
+    answer = read_input(f"\n Power on VM now to {action}? [Y/n, default: Y, e=abort]: ").strip().lower()
+    if answer in ("n", "no", "q", "quit", "exit"):
+        return False
+    print(f"\n>>> Powering on VM '{vm['instance']}'...")
+    return start_vm(vm) and is_vm_running(vm)
+
+
+def download_artifacts(vm: dict, artifact_type: str, target_path: str = "", selection: str | None = None) -> bool:
+    if not require_vm_running(vm, f"download {ARTIFACT_NAMES.get(artifact_type, artifact_type)}"):
+        return False
+
+    local_dir = REPO_ROOT / "downloads" / artifact_type
+    if artifact_type == "log":
+        return download_log_smart(vm, target_path, local_dir)
+
+    artifacts = find_remote_artifacts(vm, artifact_type)
+    if not artifacts:
+        print(f">>> No {ARTIFACT_NAMES.get(artifact_type, artifact_type)} found on {vm['instance']}.")
+        return False
+
+    if selection is None:
+        print(f"\nAvailable {ARTIFACT_NAMES.get(artifact_type, artifact_type)} on VM:")
+        for idx, (size, path) in enumerate(artifacts, 1):
+            print(f"  {idx}) [{size}] {path}")
+        print("\n  0) Back   a) All   q) Quit")
+        selection = read_input(f"\nSelect files [1-{len(artifacts)}, comma-separated, or 'a' for ALL, default: 1]: ").strip() or "1"
+        if selection == "0":
+            return False
+
+    indices = parse_selection(selection, len(artifacts))
+    if not indices:
+        print(">>> No matching selection.")
+        return False
+
+    ok = True
+    for idx in indices:
+        _sz, path = artifacts[idx]
+        if not pull_one_artifact(vm, path, local_dir, label=ARTIFACT_NAMES.get(artifact_type, "Artifact")):
+            ok = False
+    return ok
+
+
+def _download_with_pause(vm: dict, artifact_type: str, label: str) -> None:
+    if _ensure_vm_online(vm, f"download {label}"):
+        download_artifacts(vm, artifact_type)
+    pause()
+
+
+def submenu_download_rom(vm: dict) -> None:
+    _download_with_pause(vm, "rom", "cooked ROMs")
+
+
+def submenu_download_recovery(vm: dict) -> None:
+    _download_with_pause(vm, "recovery", "recovery builds")
+
+
+def submenu_download_kernel(vm: dict) -> None:
+    _download_with_pause(vm, "kernel", "kernel builds")
+
+
+def submenu_download_log(vm: dict) -> None:
+    _download_with_pause(vm, "log", "build logs")
+
+
+def submenu_live_tmux(vm: dict) -> None:
+    if not require_vm_running(vm, "attach to the build session"):
+        pause()
+        return
+    clear_screen()
+    print_header("Live Build Session (tmux)")
+    print(">>> Attaching to 'rom-build'... (Detach: Ctrl+B then D)\n")
+    if attach_tmux_session(vm) != 0:
+        pause()
+
+
+def run_downloads_menu(vm: dict) -> None:
+    while True:
+        clear_screen()
+        print_header("DOWNLOAD ARTIFACTS & LOGS TO LOCAL")
+        print(" Download built ROMs, recoveries, kernels, or build logs from VM:\n")
+        print(f"   {GREEN}1){NC} Download Cooked ROMs (.zip)")
+        print(f"   {GREEN}2){NC} Download Recoveries (OrangeFox / TWRP .zip/.img)")
+        print(f"   {GREEN}3){NC} Download Standalone Kernels (AnyKernel3 / boot / dtbo)")
+        print(f"   {GREEN}4){NC} Download Build Logs (.log)")
+        print(f"\n   {CYAN}0){NC} Back   {RED}q){NC} Quit")
+        print_divider()
+
+        choice = read_input(" Select option [0-4, q, default: 0]: ").strip().lower() or "0"
+        if choice == "0":
+            return
+        if choice == "1" and _ensure_vm_online(vm, "download cooked ROMs"):
+            download_artifacts(vm, "rom")
+            pause()
+        elif choice == "2" and _ensure_vm_online(vm, "download recovery builds"):
+            download_artifacts(vm, "recovery")
+            pause()
+        elif choice == "3" and _ensure_vm_online(vm, "download kernel builds"):
+            download_artifacts(vm, "kernel")
+            pause()
+        elif choice == "4" and _ensure_vm_online(vm, "download build logs"):
+            logs = list_available_build_logs(vm)
+            if not logs:
+                download_artifacts(vm, "log")
+                pause()
+                continue
+            print("\nAvailable build logs on VM:")
+            for idx, entry in enumerate(logs, 1):
+                sz = f"{entry['size'] / 1024:.1f}KB" if entry["size"] < 1024 * 1024 else f"{entry['size'] / (1024 * 1024):.1f}MB"
+                print(f"  {idx}) [{sz}] {entry['path']}")
+            print("\n  0) Back   a) All   q) Quit")
+            sel = read_input(f"\nSelect logs [1-{len(logs)}, comma-separated, 'a' for ALL, default: 1]: ").strip() or "1"
+            if sel != "0":
+                for i in parse_selection(sel, len(logs)):
+                    download_single_log(vm, logs[i]["path"])
+            pause()
+        elif choice not in ("1", "2", "3", "4"):
+            print(f"{RED}Invalid choice.{NC}")
+            pause()
+
+
+def submenu_upload_links(vm: dict) -> None:
+    while True:
+        clear_screen()
+        print_header("BUILD UPLOAD LINKS (GOFILE / SOURCEFORGE / FILEBIN)", vm["instance"])
+        print(" Syncing history from VM, GCP metadata & local cache...\n")
+        links = sync_links_from_vm(vm)
+        if not links:
+            print(f" {YELLOW}No upload links recorded yet.{NC}")
+        else:
+            for idx, line in enumerate(links, 1):
+                url_m = re.search(r"(https?://\S+)", line)
+                if url_m:
+                    prefix = line[: url_m.start()].strip()
+                    print(f" {GREEN}{idx:2d}){NC} {prefix}")
+                    print(f"     {CYAN}{url_m.group(1)}{NC}")
+                else:
+                    print(f" {GREEN}{idx:2d}){NC} {line}")
+        print(f"\n   {CYAN}0){NC} Back   {YELLOW}r){NC} Reload   {RED}q){NC} Quit")
+        print_divider()
+        choice = read_input(" Select [r, 0/q, default: 0]: ").strip().lower() or "0"
+        if choice == "0":
+            return
+
+
+def show_farm_specs(vm: dict) -> None:
+    info = get_vm_info(vm)
+    machine = ((info.get("machineType", "") or "").rstrip("/").split("/")[-1]) if info else "unknown"
+    match = re.search(r"-(\d+)$", machine)
+    vcpus = int(match.group(1)) if match else None
+    memory_gb = vcpus * 4 if vcpus else None
+    print_divider()
+    print(f"{BOLD} GCP Build Farm Specifications & Architecture{NC}")
+    print_divider()
+    print(f" Instance          : {BOLD}{vm['instance']}{NC}")
+    print(f" Zone              : {vm.get('zone', 'unknown')}")
+    print(f" Machine Type      : {BOLD}{machine}{NC}")
+    print(f" Allocated CPU     : {GREEN}{f'{vcpus} vCPU' if vcpus else 'Unavailable'}{NC}")
+    print(f" Allocated Memory  : {GREEN}{f'{memory_gb} GB RAM' if memory_gb else 'Unavailable'}{NC}")
+    print(" Boot Disk         : 30 GB (OS + ccache)")
+    print(f" General Disk      : {vm.get('general_disk') or 'not configured'} -> /mnt/rom, /mnt/recovery, /mnt/kernel")
+    print_divider()
+
+
+def _print_build_dashboard(vm: dict) -> dict:
+    clear_screen()
+    print_header("VM BUILD STATUS & TELEMETRY DASHBOARD", vm["instance"])
+    print(f" {CYAN}Querying remote build status & progress...{NC}", flush=True)
+    data = collect_build_status(vm)
+    clear_screen()
+    print_header("VM BUILD STATUS & TELEMETRY DASHBOARD", vm["instance"])
+
+    status = data.get("status", "UNKNOWN")
+    is_active = ("RUNNING" in status.upper() and data.get("proc_count", 0) > 0) or ("RUNNING" in status.upper() and "ACTIVE" in data.get("watchdog", "").upper())
+    data["active"] = is_active
+    st_color = GREEN if "SUCCESS" in status.upper() else (RED if ("FAIL" in status.upper() or "STOPPED" in status.upper()) else (YELLOW if "RUNNING" in status.upper() else CYAN))
+    print_kv("Build Status", status, st_color, width=16)
+    if data.get("target"):
+        print_kv("Target Build", data["target"], BOLD, width=16)
+    print_kv("Watchdog", data.get("watchdog", "INACTIVE"), GREEN if "BUSY" in data.get("watchdog", "") else YELLOW, width=16)
+    print_kv("Net Speed", data.get("net_speed", "N/A"), CYAN, width=16)
+    print_kv("Log Path", f"{data.get('log_path') or 'none'} ({data.get('log_size', 'N/A')})", WHITE if False else CYAN, width=16)
+    if data.get("progress") and data["progress"] != "N/A":
+        print_kv("Progress", data["progress"], GREEN, width=16)
+
+    if data.get("errors"):
+        print(f"\n {RED}{BOLD}>>> Detected Errors:{NC}")
+        for err in data["errors"]:
+            print(f"   {err}")
+
+    if data.get("tail"):
+        print(f"\n {BOLD}Recent Log Lines:{NC}")
+        print_thin_divider()
+        for line in data["tail"][-12:]:
+            print(f"   {line}")
+        print_thin_divider()
+    return data
+
+
+def _submenu_alternate_logs(vm: dict) -> None:
+    logs = [entry["path"] for entry in list_available_build_logs(vm)]
+    if not logs:
+        clear_screen()
+        print_header("CHOOSE ALTERNATE BUILD LOG")
+        print(">>> No build logs found on VM.")
+        pause()
+        return
+
+    while True:
+        clear_screen()
+        print_header("CHOOSE ALTERNATE BUILD LOG")
+        for idx, p in enumerate(logs, 1):
+            name = os.path.basename(p)
+            tag = ""
+            if name == "build.log":
+                tag = f" {GREEN}[Current / Active]{NC}"
+            elif name == "build.log.failed":
+                tag = f" {RED}[Last Failed Build Log]{NC}"
+            elif name == "build.log.prev":
+                tag = f" {YELLOW}[Previous Run Before Restart]{NC}"
+            elif "failed" in name:
+                tag = f" {RED}[Archived Failure]{NC}"
+            print(f"  {GREEN}{idx}){NC} {p}{tag}")
+        print(f"\n   {CYAN}0){NC} Back   {RED}q){NC} Quit")
+        print_divider()
+        choice = read_input(f"Select log [1-{len(logs)}, 0/q]: ").strip().lower()
+        if choice == "0":
+            return
+        if not choice.isdigit() or not (1 <= int(choice) <= len(logs)):
+            continue
+        chosen = logs[int(choice) - 1]
+        print(f"\n Actions for: {chosen}")
+        print(f"  {GREEN}1){NC} View in Pager (less)   {GREEN}2){NC} Scan for Errors   {GREEN}3){NC} Download (.log)")
+        sub = read_input(" Select action [0-3, default: 1]: ").strip() or "1"
+        if sub == "1":
+            view_log_snapshot(vm, chosen)
+            return
+        if sub == "2":
+            clear_screen()
+            print_header("SCANNING BUILD LOG FOR COMPILATION ERRORS")
+            scan_log_for_errors(vm, chosen)
+            pause()
+            return
+        if sub == "3":
+            download_artifacts(vm, "log", chosen)
+            pause()
+            return
+
+
+def submenu_build_status(vm: dict) -> None:
+    if not is_vm_running(vm):
+        clear_screen()
+        print_header("BUILD STATUS & ERROR LOGS (OFFLINE)")
+        print(f" {YELLOW}>>> VM '{vm['instance']}' is currently powered OFF (Compute billing paused).{NC}\n")
+        meta = read_metadata_state(vm)
+        status = meta.get("last-build-status") or "NO_BUILD_RECORDED"
+        stamp = meta.get("last-build-timestamp") or ""
+        error = meta.get("last-build-error") or ""
+        st_col = RED if "FAIL" in status.upper() else (GREEN if "SUCCESS" in status.upper() else YELLOW)
+        print(f" {BOLD}LAST RECORDED STATUS :{NC} {st_col}{status}{NC}")
+        if stamp:
+            print(f" {BOLD}TIMESTAMP            :{NC} {CYAN}{stamp}{NC}")
+        if error:
+            print(f"\n {RED}{BOLD}>>> LAST DETECTED COMPILATION ERROR:{NC}")
+            print_thin_divider()
+            for line in error.splitlines():
+                print(f"   {line}")
+            print_thin_divider()
+
+        local_logs = sorted(Path.home().glob("Downloads/build_*.log"), key=lambda p: p.stat().st_mtime, reverse=True)
+        print(f"\n {GREEN}1){NC} Power on VM to view full interactive dashboard & live logs")
+        if local_logs:
+            print(f" {GREEN}2){NC} View most recent local build log ({local_logs[0].name})")
+        print(f"\n   {CYAN}0){NC} Back   {RED}q){NC} Quit")
+        print_divider()
+        choice = read_input(" Select option [default: 1]: ").strip().lower()
+        if choice == "0":
+            return
+        if choice == "2" and local_logs:
+            subprocess.run(["less", "-R", str(local_logs[0])])
+            return
+        if choice in ("1", ""):
+            if not start_vm(vm) or not is_vm_running(vm):
+                pause()
+                return
+        else:
+            return
+
+    while True:
+        data = _print_build_dashboard(vm)
+        active = data.get("active", False)
+        print()
+        print(f" {GREEN}1){NC} {'Follow Live Build Log (Ctrl+C to stop)' if active else 'View Full Build Log (less)'}")
+        print(f" {GREEN}2){NC} Download Build Log (.log)")
+        print(f" {GREEN}3){NC} Scan Log for Errors (grep FAILED)")
+        print(f" {GREEN}4){NC} Choose / View Alternate Build Log")
+        print(f" {GREEN}5){NC} Stop Active Build")
+        print(f"\n   {CYAN}0){NC} Back   {YELLOW}r){NC} Reload   {RED}q){NC} Quit")
+        print_divider()
+
+        choice = read_input(" Select option [0-5, r, q, default: r]: ").strip().lower() or "r"
+        if choice == "0":
+            return
+        if choice in ("r", "reload", "refresh"):
+            continue
+        if choice == "1":
+            follow_live_logs(vm, 400, data.get("log_path", "")) if active else view_log_snapshot(vm, data.get("log_path", ""))
+        elif choice == "2":
+            download_artifacts(vm, "log", data.get("log_path", ""))
+            pause()
+        elif choice == "3":
+            clear_screen()
+            print_header("SCANNING BUILD LOG FOR COMPILATION ERRORS")
+            scan_log_for_errors(vm, data.get("log_path", ""))
+            pause()
+        elif choice == "4":
+            _submenu_alternate_logs(vm)
+        elif choice == "5":
+            submenu_stop_build(vm)
+
+
+def _net_speed_cmd() -> str:
+    return (
+        net_speed_setup_cmd()
+        + "\nwhile true; do clear; "
+        "echo '====================================================='; "
+        "echo '       LIVE VM NETWORK SPEED (1s refresh)            '; "
+        "echo '====================================================='; "
+        "printf '  Speed : %s\\n' \"$(/usr/local/bin/vm_net_speed.sh 2>/dev/null || echo 'DL -- | UL --')\"; "
+        "awk '/:/ { gsub(/:/, \" \"); if ($1 != \"lo\" && $1 !~ /^(veth|docker|br-|virbr)/) "
+        "{ printf \"  %-8s RX: %.2f GB | TX: %.2f GB\\n\", $1, $2/1073741824, $10/1073741824 } }' /proc/net/dev; "
+        "echo '-----------------------------------------------------'; echo 'Press Ctrl+C to return...'; sleep 1; done"
+    )
+
+
+def submenu_live_monitor(vm: dict) -> None:
+    while True:
+        clear_screen()
+        print_header("LIVE SYSTEM MONITOR")
+        print(f" {GREEN}1){NC} {GREEN}htop{NC}      - Interactive colour CPU & RAM monitor")
+        print(f" {GREEN}2){NC} {CYAN}top{NC}       - Standard UNIX process monitor")
+        print(f" {GREEN}3){NC} {YELLOW}net speed{NC} - Live VM Download / Upload speed (MB/s)")
+        print(f"\n   {CYAN}0){NC} Back   {YELLOW}r){NC} Reload   {RED}q){NC} Quit")
+        print_divider()
+
+        choice = read_input(" Select monitor [0-3, r, q, default: 0]: ").strip().lower() or "0"
+        if choice == "0":
+            return
+        if choice in ("r", "reload", "refresh"):
+            continue
+        if choice in ("1", "2", "3") and require_vm_running(vm, "monitor processes"):
+            if choice == "1":
+                vm_exec_tty(vm, "htop")
+            elif choice == "2":
+                vm_exec_tty(vm, "top")
+            else:
+                vm_exec_tty(vm, _net_speed_cmd())
+        elif choice in ("1", "2", "3"):
+            pause()
+
+
+def submenu_stop_build(vm: dict) -> None:
+    clear_screen()
+    print_header("STOP / CANCEL RUNNING BUILD", vm["instance"])
+    if not require_vm_running(vm, "stop build"):
+        pause()
+        return
+    print(f"{YELLOW}>>> Active build & compilation processes:{NC}")
+    print("\n".join(get_running_build_processes(vm)) or "None (No active compiler processes).")
+    if read_input("\nAre you sure you want to STOP and cancel the current build? [y/N, default: N, e=abort]: ").strip().lower() not in ("y", "yes"):
+        print(">>> Aborted. Build continues running.")
+        pause()
+        return
+    if stop_active_build(vm):
+        print(f"{GREEN}>>> Build has been terminated.{NC}")
+    pause()
+
+
+def submenu_vm_info(vm: dict) -> None:
+    while True:
+        clear_screen()
+        print_header("VM STATUS & INFO", vm["instance"])
+        info = get_vm_info(vm, refresh=True)
+        ip = get_vm_ip(vm)
+        if info:
+            machine = (info.get("machineType", "") or "").rstrip("/").split("/")[-1]
+            zone = (info.get("zone", "") or "").rstrip("/").split("/")[-1]
+            print_kv("Name", info.get("name", vm["instance"]))
+            print_kv("Status", info.get("status", "UNKNOWN"), GREEN if info.get("status") == "RUNNING" else RED)
+            print_kv("External IP", ip or "none")
+            print_kv("Machine Type", machine)
+            print_kv("Zone", zone)
+            print_kv("CPU Platform", info.get("cpuPlatform", "Unknown"))
+        else:
+            print(" Unable to retrieve instance information from GCP.")
+        print()
+        show_farm_specs(vm)
+        print(f"\n   {CYAN}0){NC} Back   {YELLOW}r){NC} Reload   {RED}q){NC} Quit")
+        print_divider()
+        if (read_input(" Select [r, 0/q, default: 0]: ").strip().lower() or "0") == "0":
+            return
+
+
+def submenu_gcloud_auth() -> None:
+    clear_screen()
+    print_header("GOOGLE CLOUD ACCOUNT AUTHENTICATION")
+    current = check_gcloud_auth()
+    print(f" Currently signed in as: {GREEN if current else YELLOW}{current or '(none)'}{NC}\n")
+    login_gcloud()
+    pause()
+
+
+def submenu_ssh_console(vm: dict) -> None:
+    clear_screen()
+    print_header("INTERACTIVE SSH CONSOLE", vm["instance"])
+    if not require_vm_running(vm, "open an SSH console"):
+        pause()
+        return
+    print(">>> Connecting via interactive SSH... (Type 'exit' or Ctrl+D to return)\n")
+    vm_exec_tty(vm, "bash -l")
+    pause()

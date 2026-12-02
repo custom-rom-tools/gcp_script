@@ -1,0 +1,218 @@
+"""Shared JSON config discovery and lookup helpers for host CLI and VM scripts."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+DEVICE_ORDER = ["RMX2170", "RMX2061", "RMX3081"]
+
+_CONFIG_CACHE: dict[str, tuple[Path, dict]] = {}
+
+
+def find_repo_root() -> Path:
+    """Resolve repository root whether running locally, from ~/.gcp_farm, or /tmp."""
+    here = Path(__file__).resolve()
+    root = here.parent.parent
+    if (root / "configs").is_dir():
+        return root
+    farm = Path.home() / ".gcp_farm"
+    if (farm / "configs").is_dir():
+        return farm
+    if Path("/tmp/configs").is_dir():
+        return Path("/tmp")
+    return root
+
+
+def _candidate_config_dirs() -> list[Path]:
+    root = Path(__file__).resolve().parent.parent
+    return [
+        root / "configs",
+        Path.home() / ".gcp_farm" / "configs",
+        Path("/tmp/configs"),
+        Path("/configs"),
+    ]
+
+
+def find_config_path(filename: str) -> Path:
+    """Return the first existing path for a config JSON file."""
+    fname = filename if filename.endswith(".json") else f"{filename}.json"
+    candidates = [d / fname for d in _candidate_config_dirs()]
+    for path in candidates:
+        if path.is_file():
+            return path
+    raise FileNotFoundError(
+        f"Configuration file not found: {fname} (searched: {[str(c) for c in candidates]})"
+    )
+
+
+def load_config(name: str, use_cache: bool = True) -> dict:
+    """Load a JSON config file (e.g. 'rom', 'recovery', 'kernel', 'vm_preset')."""
+    fname = name if name.endswith(".json") else f"{name}.json"
+    if use_cache and fname in _CONFIG_CACHE:
+        cached_path, cached_data = _CONFIG_CACHE[fname]
+        if cached_path.is_file():
+            return cached_data
+
+    path = find_config_path(fname)
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if use_cache:
+        _CONFIG_CACHE[fname] = (path, data)
+    return data
+
+
+def resolve_entry(data: dict, key: str, kind: str = "entry") -> str:
+    """Resolve an alias, display name, or key (case-insensitive) to canonical key."""
+    wanted = (key or "").strip().lower()
+    for canonical, cfg in data.items():
+        if not isinstance(cfg, dict):
+            continue
+        aliases = [str(a).strip().lower() for a in cfg.get("aliases", [])]
+        display = str(cfg.get("name", "")).strip().lower()
+        if wanted == canonical.lower() or wanted == display or wanted in aliases:
+            return canonical
+    raise KeyError(f"Unknown {kind} '{key}'. Available: {', '.join(data.keys())}")
+
+
+def resolve_device(devices: dict, device: str) -> str:
+    """Resolve a device code case-insensitively."""
+    wanted = (device or "").strip().lower()
+    for code in devices:
+        if code.lower() == wanted:
+            return code
+    raise KeyError(f"Unknown device '{device}'. Available: {', '.join(devices.keys())}")
+
+
+def ordered_devices(devices: dict) -> list[str]:
+    """Return device keys in preferred build order, preserving any extras after."""
+    known = [code for code in DEVICE_ORDER if code in devices]
+    extras = [code for code in devices if code not in known]
+    return known + extras
+
+
+def get_display_name(cfg_name: str, key: str, default: str | None = None) -> str:
+    """Return human-readable display name from a config JSON file."""
+    if not key:
+        return default or ""
+    try:
+        data = load_config(cfg_name)
+        canonical = resolve_entry(data, key, kind=cfg_name)
+        return str(data[canonical].get("name", canonical))
+    except Exception:
+        return default or key.upper()
+
+
+def get_work_folder(cfg_name: str, key: str, version: str | None = None) -> str | None:
+    """Return configured work_dir for a ROM, recovery, or kernel entry."""
+    if not key:
+        return None
+    try:
+        data = load_config(cfg_name)
+        canonical = resolve_entry(data, key, kind=cfg_name)
+        entry = data[canonical]
+    except Exception:
+        return None
+
+    if version and isinstance(entry.get("versions"), dict):
+        ver_cfg = entry["versions"].get(str(version))
+        if isinstance(ver_cfg, dict) and ver_cfg.get("work_dir"):
+            return str(ver_cfg["work_dir"]).rstrip("/")
+    if entry.get("work_dir"):
+        return str(entry["work_dir"]).rstrip("/")
+    return None
+
+
+def get_configured_workspaces() -> set[str]:
+    """Return every configured work_dir across rom.json, recovery.json, and kernel.json."""
+    workspaces: set[str] = set()
+    for cfg_name in ("rom.json", "recovery.json", "kernel.json"):
+        try:
+            data = load_config(cfg_name)
+        except Exception:
+            continue
+        for entry in data.values():
+            if not isinstance(entry, dict):
+                continue
+            if entry.get("work_dir"):
+                workspaces.add(str(entry["work_dir"]).rstrip("/"))
+            versions = entry.get("versions")
+            if isinstance(versions, dict):
+                for ver_cfg in versions.values():
+                    if isinstance(ver_cfg, dict) and ver_cfg.get("work_dir"):
+                        workspaces.add(str(ver_cfg["work_dir"]).rstrip("/"))
+    return workspaces
+
+
+def load_rom_flavor_names() -> list[str]:
+    """Return lowercased ROM keys, display names, and aliases from rom.json."""
+    names: list[str] = []
+    try:
+        data = load_config("rom.json")
+    except Exception:
+        return []
+    for canonical, cfg in data.items():
+        if not isinstance(cfg, dict):
+            continue
+        for candidate in [canonical, cfg.get("name", ""), *(cfg.get("aliases") or [])]:
+            val = str(candidate).strip().lower()
+            if val and val not in names:
+                names.append(val)
+    return names
+
+
+def build_alias_map(cfg_name: str, extra_map: dict[str, str] | None = None) -> dict[str, str]:
+    """Build {alias/key/name_lower -> canonical_key} from a config file."""
+    mapping: dict[str, str] = {}
+    if extra_map:
+        mapping.update(extra_map)
+    try:
+        data = load_config(cfg_name)
+    except Exception:
+        return mapping
+    for canonical, cfg in data.items():
+        if not isinstance(cfg, dict):
+            continue
+        mapping[canonical.lower()] = canonical
+        if cfg.get("name"):
+            mapping[str(cfg["name"]).strip().lower()] = canonical
+        for alias in cfg.get("aliases", []):
+            mapping[str(alias).strip().lower()] = canonical
+    return mapping
+
+
+def get_device_label_map() -> dict[str, str]:
+    """Collect {device_code: codename} from rom.json and recovery.json."""
+    labels: dict[str, str] = {}
+    try:
+        for entry in load_config("rom.json").values():
+            for ver_cfg in (entry.get("versions") or {}).values():
+                for dev, dcfg in (ver_cfg.get("devices") or {}).items():
+                    if dev not in labels and isinstance(dcfg, dict) and dcfg.get("codename"):
+                        labels[dev] = str(dcfg["codename"])
+    except Exception:
+        pass
+    try:
+        for entry in load_config("recovery.json").values():
+            for dev, dcfg in (entry.get("devices") or {}).items():
+                if dev not in labels and isinstance(dcfg, dict) and dcfg.get("codename"):
+                    labels[dev] = str(dcfg["codename"])
+    except Exception:
+        pass
+    return labels
+
+
+def load_rom_options() -> list[tuple[str, str, dict]]:
+    """Return sorted ROM (key, display_name, config) tuples from rom.json."""
+    data = load_config("rom.json")
+    return sorted(
+        [(k, v.get("name", k), v) for k, v in data.items()],
+        key=lambda item: item[1].lower(),
+    )
+
+
+def load_kernel_config() -> dict:
+    """Return kernel config, or {} if kernel.json is absent."""
+    try:
+        return load_config("kernel.json")
+    except Exception:
+        return {}

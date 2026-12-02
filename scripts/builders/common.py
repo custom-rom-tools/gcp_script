@@ -1,0 +1,358 @@
+"""Shared build helpers: shell execution, repo sync, upload dispatch, and workspace cleanup."""
+
+from __future__ import annotations
+
+import os
+import shlex
+import shutil
+import subprocess
+import time
+from concurrent.futures import Future, ThreadPoolExecutor
+from pathlib import Path
+
+from shared.config import find_repo_root
+
+REPO_ROOT = find_repo_root()
+SCRIPT_DIR = REPO_ROOT / "scripts"
+
+
+class UploadQueue:
+    """Run artifact uploads in the background, serialized to protect link metadata."""
+
+    def __init__(self) -> None:
+        self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="artifact-upload")
+        self._jobs: list[tuple[str, Future[bool]]] = []
+
+    def submit(self, device: str, *args, **kwargs) -> None:
+        print(f">>> Upload for {device} started in background; continuing with the next device.", flush=True)
+        self._jobs.append((device, self._executor.submit(upload_artifacts, *args, **kwargs)))
+
+    def finish(self) -> list[str]:
+        failures = []
+        for device, future in self._jobs:
+            try:
+                if not future.result():
+                    failures.append(f"{device} (upload failed)")
+            except Exception as exc:
+                failures.append(f"{device} (upload failed: {exc})")
+        self._jobs.clear()
+        return failures
+
+    def close(self) -> None:
+        self._executor.shutdown(wait=True)
+
+
+def load_env() -> None:
+    """Load persistent variables from ~/.build_env or local .env files."""
+    for path in (Path.home() / ".build_env", REPO_ROOT / ".env", Path.cwd() / ".env"):
+        if not path.is_file():
+            continue
+        try:
+            for line in path.read_text(encoding="utf-8").splitlines():
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                key, value = line.split("=", 1)
+                key = key.strip()
+                value = value.strip().strip("'\"")
+                if key and key not in os.environ:
+                    os.environ[key] = value
+        except OSError:
+            pass
+
+
+def env_truthy(name: str, default: bool = False) -> bool:
+    value = os.environ.get(name)
+    if value is None:
+        return default
+    return value.strip().lower() in ("1", "true", "yes", "on")
+
+
+def banner(title: str, char: str = "=") -> None:
+    line = char * 60
+    print(f"\n{line}\n {title}\n{line}", flush=True)
+
+
+def step(number: int, total: int, title: str) -> None:
+    print(f"\n[{number}/{total}] {title}", flush=True)
+
+
+def shell_join(parts: list[str]) -> str:
+    return " && ".join(parts)
+
+
+def run_command(
+    command: str,
+    cwd: Path | str | None = None,
+    *,
+    label: str | None = None,
+    check: bool = True,
+    pty: bool = False,
+    env: dict | None = None,
+) -> int:
+    """Run a shell command, streaming output in real time."""
+    merged_env = os.environ.copy()
+    if env:
+        merged_env.update(env)
+
+    if label:
+        print(f"\n>>> {label}", flush=True)
+    elif len(command) <= 240:
+        print(f"\n>>> [EXEC] {command}", flush=True)
+
+    if pty and not os.isatty(2) and shutil.which("script"):
+        result = subprocess.run(["script", "-qefc", command, "/dev/null"], cwd=cwd, env=merged_env)
+    else:
+        result = subprocess.run(command, shell=True, cwd=cwd, env=merged_env, executable="/bin/bash")
+
+    if check and result.returncode != 0:
+        raise subprocess.CalledProcessError(result.returncode, command)
+    return result.returncode
+
+
+def invoke_helper(script_name: str, args: list[str], cwd: Path) -> int:
+    candidates = [
+        SCRIPT_DIR / script_name,
+        Path.home() / ".gcp_farm" / "scripts" / script_name,
+        Path.home() / script_name,
+        Path("/tmp/scripts") / script_name,
+        Path("/tmp") / script_name,
+    ]
+    script = next((c for c in candidates if c.is_file()), None)
+    if not script:
+        print(f">>> [WARN] Helper {script_name} not found; skipping.", flush=True)
+        return 0
+    command = " ".join(["python3", shlex.quote(str(script)), *(shlex.quote(str(a)) for a in args)])
+    return run_command(command, cwd=cwd, check=False)
+
+
+def clean_sources(work_dir: Path) -> None:
+    invoke_helper("clean.py", [], work_dir)
+
+
+def sync_sources(work_dir: Path) -> None:
+    """Run repo sync with adaptive parallelism and backoff on rate limits."""
+    initial_jobs = max(1, os.cpu_count() or 1)
+    retry_jobs = [initial_jobs]
+    while retry_jobs[-1] > 1:
+        retry_jobs.append(max(1, retry_jobs[-1] // 2))
+    retry_delays = [45, 60, 90, 120]
+
+    for attempt, jobs in enumerate(retry_jobs, start=1):
+        sync_cmd = f"repo sync -c -j{jobs} --force-sync --no-clone-bundle --no-tags --retry-fetches=3"
+        print(f"\n>>> [SYNC] Running repo sync with -j{jobs} (attempt {attempt}/{len(retry_jobs)})...", flush=True)
+        if run_command(sync_cmd, cwd=work_dir, check=False, pty=True) == 0:
+            print(">>> [SYNC] Repository synchronization completed successfully.", flush=True)
+            return
+
+        if attempt < len(retry_jobs):
+            delay = retry_delays[min(attempt - 1, len(retry_delays) - 1)]
+            next_jobs = retry_jobs[attempt]
+            print(
+                f"\n>>> [WARN] repo sync failed (attempt {attempt}/{len(retry_jobs)}, possible HTTP 429 rate limit).\n"
+                f">>> Adaptive backoff: Cleaning locks, waiting {delay}s, and lowering concurrency to -j{next_jobs}...",
+                flush=True,
+            )
+            time.sleep(delay)
+            clean_sources(work_dir)
+
+    raise RuntimeError(f"repo sync failed after {len(retry_jobs)} attempts.")
+
+
+def clone_local_manifest(work_dir: Path, url: str, branch: str) -> None:
+    manifest_dir = work_dir / ".repo" / "local_manifests"
+    if manifest_dir.exists():
+        shutil.rmtree(manifest_dir, ignore_errors=True)
+    run_command(
+        f"git clone --progress -b {shlex.quote(branch)} {shlex.quote(url)} .repo/local_manifests",
+        cwd=work_dir,
+        label=f">>> Cloning local manifest {url} [{branch}]",
+    )
+
+
+def repo_init(work_dir: Path, url: str, branch: str, *, git_lfs: bool = False) -> None:
+    lfs = " --git-lfs" if git_lfs else ""
+    run_command(
+        f"repo init -q -u {shlex.quote(url)} -b {shlex.quote(branch)}{lfs}",
+        cwd=work_dir,
+        label=f">>> Initializing repo {url} [{branch}]",
+    )
+
+
+def upload_artifacts(
+    work_dir: Path,
+    remote_subdir: str,
+    device: str,
+    build_type: str,
+    *,
+    sf_upload: bool,
+    gofile_upload: bool,
+    artifact_path: Path | None = None,
+) -> bool:
+    candidates = [
+        SCRIPT_DIR / "upload.py",
+        Path.home() / ".gcp_farm" / "scripts" / "upload.py",
+        Path.home() / "upload.py",
+        Path("/tmp/scripts") / "upload.py",
+        Path("/tmp/upload.py"),
+    ]
+    uploader = next((c for c in candidates if c.is_file()), None)
+    if not uploader:
+        print(">>> [WARN] upload.py is missing; artifacts were not uploaded.", flush=True)
+        return False
+
+    target_arg = str(artifact_path) if artifact_path else device
+    uploader_cmd = [
+        "python3",
+        shlex.quote(str(uploader)),
+        shlex.quote(remote_subdir),
+        shlex.quote(target_arg),
+        shlex.quote(build_type),
+        "--sf" if sf_upload else "--no-sf",
+        "--gofile" if gofile_upload else "--no-gofile",
+    ]
+    env = {
+        "SF_UPLOAD": "true" if sf_upload else "false",
+        "SKIP_GOFILE": "false" if gofile_upload else "true",
+    }
+    print(f"\n>>> Uploading artifacts to {remote_subdir}...", flush=True)
+    rc = run_command(" ".join(uploader_cmd), cwd=work_dir, check=False, env=env)
+    if rc != 0:
+        print(f">>> [ERROR] Upload failed for {device} ({remote_subdir}).", flush=True)
+    return rc == 0
+
+
+def get_recorded_upload_links() -> list[str]:
+    candidate_paths = (
+        Path.home() / ".upload_links.log",
+        Path("/mnt/rom/.upload_links.log"),
+        Path("/mnt/recovery/.upload_links.log"),
+        Path("/mnt/kernel/.upload_links.log"),
+        Path("/tmp/.upload_links.log"),
+    )
+    all_lines: list[str] = []
+    seen: set[str] = set()
+    for path in candidate_paths:
+        if path.is_file():
+            try:
+                for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+                    cleaned = line.strip()
+                    if cleaned and cleaned not in seen:
+                        seen.add(cleaned)
+                        all_lines.append(cleaned)
+            except Exception:
+                pass
+    return all_lines
+
+
+def get_new_upload_links(initial_links: list[str]) -> list[str]:
+    current_links = get_recorded_upload_links()
+    if len(current_links) >= len(initial_links) and current_links[: len(initial_links)] == initial_links:
+        raw_new = current_links[len(initial_links) :]
+    else:
+        initial_set = set(initial_links)
+        raw_new = [l for l in current_links if l not in initial_set]
+
+    seen: set[str] = set()
+    deduped: list[str] = []
+    for link in raw_new:
+        if link not in seen:
+            seen.add(link)
+            deduped.append(link)
+    return deduped
+
+
+def archive_failure_log(
+    disk_mount: str | Path,
+    rom_key: str,
+    version: str,
+    work_dir: Path | None = None,
+) -> Path | None:
+    """Preserve failure logs before disk wipe."""
+    ts = time.strftime("%Y%m%d_%H%M%S")
+    mount_path = Path(disk_mount)
+    logs_dir = mount_path / "logs" if mount_path.is_dir() else Path("/tmp/logs")
+    logs_dir.mkdir(parents=True, exist_ok=True)
+    dest_log = logs_dir / f"build_failed_{rom_key}_a{version}_{ts}.log"
+
+    candidate_logs = [mount_path / "build.log", Path("/tmp/build.log")]
+    if work_dir:
+        candidate_logs.extend([work_dir / "out" / "error.log", work_dir / "build.log"])
+
+    copied = False
+    for src in candidate_logs:
+        if src.is_file() and src.stat().st_size > 0:
+            try:
+                shutil.copy2(src, dest_log)
+                copied = True
+                break
+            except Exception:
+                pass
+
+    if not copied:
+        try:
+            dest_log.write_text(f"Build failed for {rom_key} Android {version} at {ts}.\n", encoding="utf-8")
+            copied = True
+        except Exception:
+            pass
+
+    if not copied:
+        return None
+
+    print(f"\n>>> [FAILURE LOG ARCHIVED] Preserved build log to: {dest_log}", flush=True)
+    try:
+        lines = dest_log.read_text(encoding="utf-8", errors="replace").splitlines()[-100:]
+        err_lines = [l for l in lines if any(k in l.lower() for k in ("failed:", "ninja: build stopped", "error:"))]
+        if err_lines:
+            print(">>> [DETECTED COMPILATION ERRORS]:", flush=True)
+            for el in err_lines[-5:]:
+                print(f"    {el}", flush=True)
+    except Exception:
+        pass
+
+    try:
+        shutil.copy2(dest_log, Path(f"/tmp/build_failed_{rom_key}_a{version}_{ts}.log"))
+    except Exception:
+        pass
+    return dest_log
+
+
+def wipe_rom_workspace(disk_mount: str | Path, work_dir: Path | None = None) -> None:
+    """Delete ROM workspace folder to reclaim disk space while preserving swapfile and logs."""
+    print("\n>>> [CLEANUP] Removing ROM workspace folder to free disk space (strictly preserving swapfile)...", flush=True)
+    try:
+        os.chdir(Path.home())
+    except Exception:
+        pass
+
+    if work_dir and work_dir.exists():
+        print(f"    Removing workspace folder: {work_dir}...", flush=True)
+        subprocess.run(["rm", "-rf", str(work_dir)], check=False)
+
+    mount_path = Path(disk_mount)
+    protected = {
+        "swapfile",
+        ".upload_links.log",
+        "logs",
+        "build.log",
+        "build.status",
+        "build.log.failed",
+        "build.log.prev",
+        ".last_mount",
+        ".gcp_build_target",
+        "lost+found",
+    }
+    if mount_path.is_dir():
+        for item in mount_path.iterdir():
+            if item.name in protected:
+                continue
+            try:
+                if item.is_dir() and not item.is_symlink():
+                    subprocess.run(["rm", "-rf", str(item)], check=False)
+                else:
+                    item.unlink(missing_ok=True)
+            except Exception as exc:
+                print(f"    Warning: could not remove {item.name}: {exc}", flush=True)
+
+    subprocess.run(["sync"], check=False)
+    print(">>> [CLEANUP] Workspace folder removed. Disk space reclaimed (swapfile preserved).", flush=True)
