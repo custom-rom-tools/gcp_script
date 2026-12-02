@@ -1,0 +1,336 @@
+"""Live Build Monitoring, Remote Status Collection & Log Scanning."""
+
+from __future__ import annotations
+
+import json
+import shlex
+import tempfile
+import time
+from pathlib import Path
+
+from cli.infra.gcloud import run_gcloud
+from cli.infra.ssh import is_vm_running, vm_exec, vm_exec_tty
+
+STATUS_PATHS = "/mnt/rom/build.status /mnt/recovery/build.status /mnt/kernel/build.status /tmp/build.status"
+LOG_PATHS = "/mnt/rom/build.log /mnt/recovery/build.log /mnt/kernel/build.log /tmp/build.log"
+
+_STATUS_SCRIPT = r"""
+_newest_file() {
+  ls -t "$@" 2>/dev/null | head -n 1
+}
+
+STATUS_FILE=$(_newest_file """ + STATUS_PATHS + r""")
+ST="NO ACTIVE BUILD (Wait or Launch)"
+BUILD_DIR=""
+if [ -n "$STATUS_FILE" ] && [ -f "$STATUS_FILE" ]; then
+  ST=$(cat "$STATUS_FILE")
+  BUILD_DIR=$(dirname "$STATUS_FILE")
+fi
+
+if [ -n "$BUILD_DIR" ] && [ -f "$BUILD_DIR/build.log" ]; then
+  LOG="$BUILD_DIR/build.log"
+else
+  LOG=$(_newest_file """ + LOG_PATHS + r""")
+fi
+
+PROCS_COUNT=$(pgrep -f '[s]oong_ui|[s]oong_build|[n]inja|[c]kati|repo/main\.py|[m]kfs\.|[c]lang|[c]cache|[r]sync|[c]url' 2>/dev/null | wc -l)
+if echo "$ST" | grep -qi "RUNNING" && [ "$PROCS_COUNT" -eq 0 ] && ! tmux has-session -t rom-build 2>/dev/null; then
+  ST="STOPPED / KILLED (Interrupted - check logs)"
+fi
+
+WD="INACTIVE"
+[ -f /run/idle_watchdog.status ] && WD=$(cat /run/idle_watchdog.status)
+
+_sum_net() {
+  rx=0; tx=0
+  while IFS=: read -r iface line; do
+    [ -z "$line" ] && continue
+    iface=$(printf "%s" "$iface" | tr -d " ")
+    case "$iface" in
+      ""|lo|veth*|docker*|br-*|virbr*) continue ;;
+    esac
+    set -- $line
+    rx=$((rx + ${1:-0}))
+    tx=$((tx + ${9:-0}))
+  done < /proc/net/dev
+  echo "$rx $tx"
+}
+read -r R1 T1 <<EOF_N1
+$(_sum_net)
+EOF_N1
+sleep 1
+read -r R2 T2 <<EOF_N2
+$(_sum_net)
+EOF_N2
+NET_SPEED=$(awk -v dr="$((R2 - R1))" -v dt="$((T2 - T1))" "function fmt(b){if(b>=1048576)return sprintf(\"%.1f MB/s\",b/1048576);if(b>=1024)return sprintf(\"%.0f KB/s\",b/1024);return sprintf(\"%.0f B/s\",b)}BEGIN{if(dr<0)dr=0;if(dt<0)dt=0;printf \"DL %s | UL %s\",fmt(dr),fmt(dt)}" 2>/dev/null || echo "N/A")
+
+LOG_SIZE="N/A"
+PROGRESS="N/A"
+LAST_LINES=""
+ROOT_ERR=""
+if [ -n "$LOG" ] && [ -f "$LOG" ]; then
+  LOG_SIZE=$(du -h "$LOG" 2>/dev/null | cut -f1)
+  PROGRESS=$(tr "\r" "\n" < "$LOG" 2>/dev/null | sed -E "s/\x1b\[[0-9;?]*[A-Za-z]//g" | grep -E "^\[ *[0-9]+%|^Syncing:|Fetching:|Checking out:|Checking for bloat:" | tail -n 1 | sed -E "s/ +[0-9]+:[0-9]{2} .*//" | cut -c1-220)
+  LAST_LINES=$(tr "\r" "\n" < "$LOG" 2>/dev/null | sed -E "s/\x1b\[[0-9;?]*[A-Za-z]//g" | grep -v "^$" | tail -n 20 | cut -c1-300)
+  ROOT_ERR=$(tr "\r" "\n" < "$LOG" 2>/dev/null | sed -E "s/\x1b\[[0-9;?]*[A-Za-z]//g" | grep -iE "FAILED:|ninja: build stopped|error:" | tail -n 3 | cut -c1-300)
+fi
+
+TARGET_LABEL=""
+if [ -n "$BUILD_DIR" ] && [ -f "$BUILD_DIR/.gcp_build_target" ]; then
+  TARGET_LABEL=$(cat "$BUILD_DIR/.gcp_build_target" 2>/dev/null)
+fi
+
+echo "===META_START==="
+echo "STATUS: $ST"
+echo "STATUS_FILE: $STATUS_FILE"
+echo "BUILD_DIR: $BUILD_DIR"
+echo "TARGET: $TARGET_LABEL"
+echo "PROCS_COUNT: $PROCS_COUNT"
+echo "WATCHDOG: $WD"
+echo "NET_SPEED: $NET_SPEED"
+echo "PROGRESS: $PROGRESS"
+echo "LOG_PATH: $LOG"
+echo "LOG_SIZE: $LOG_SIZE"
+echo "===META_END==="
+echo "===ERROR_START==="
+echo "$ROOT_ERR"
+echo "===ERROR_END==="
+echo "===LOG_START==="
+echo "$LAST_LINES"
+echo "===LOG_END==="
+"""
+
+
+def _parse_sections(raw: str) -> dict:
+    data: dict = {
+        "status": "UNKNOWN", "status_file": "", "build_dir": "", "target": "",
+        "procs": "0", "watchdog": "UNKNOWN", "net_speed": "N/A",
+        "progress": "N/A", "log_path": "", "log_size": "N/A",
+        "errors": [], "tail": [], "proc_count": 0,
+    }
+    meta: dict[str, str] = {}
+    errors: list[str] = []
+    tail: list[str] = []
+    section = ""
+    for raw_line in (raw or "").splitlines():
+        line = raw_line.rstrip("\r\n")
+        if line in ("===META_START===", "===ERROR_START===", "===LOG_START==="):
+            section = line.strip("=").split("_")[0].lower()
+            if section == "log":
+                section = "tail"
+            elif section == "error":
+                section = "errors"
+            continue
+        if line in ("===META_END===", "===ERROR_END===", "===LOG_END==="):
+            section = ""
+            continue
+        if section == "meta" and ": " in line:
+            k, v = line.split(": ", 1)
+            meta[k.strip()] = v.strip()
+        elif section == "errors" and line.strip():
+            errors.append(line)
+        elif section == "tail":
+            tail.append(line)
+
+    data.update({
+        "status": meta.get("STATUS", "UNKNOWN") or "UNKNOWN",
+        "status_file": meta.get("STATUS_FILE", ""),
+        "build_dir": meta.get("BUILD_DIR", ""),
+        "target": meta.get("TARGET", ""),
+        "procs": meta.get("PROCS_COUNT", "0") or "0",
+        "watchdog": meta.get("WATCHDOG", "INACTIVE") or "INACTIVE",
+        "net_speed": meta.get("NET_SPEED", "N/A") or "N/A",
+        "progress": meta.get("PROGRESS", "N/A") or "N/A",
+        "log_path": meta.get("LOG_PATH", ""),
+        "log_size": meta.get("LOG_SIZE", "N/A") or "N/A",
+        "errors": errors,
+        "tail": tail,
+    })
+    try:
+        data["proc_count"] = int(str(data["procs"]).strip() or 0)
+    except ValueError:
+        data["proc_count"] = 0
+    return data
+
+
+def collect_build_status(vm: dict) -> dict:
+    if not is_vm_running(vm):
+        return _parse_sections("")
+    res = vm_exec(vm, _STATUS_SCRIPT, check=False, timeout=60)
+    return _parse_sections(res.stdout or "")
+
+
+def get_active_log_path(vm: dict) -> str:
+    script = (
+        'if ! mountpoint -q /mnt/rom && ! mountpoint -q /mnt/recovery && ! mountpoint -q /mnt/kernel; then '
+        'for d in /dev/disk/by-id/google-rom-disk /dev/disk/by-id/google-rom-general /dev/disk/by-id/google-rom-* /dev/sdb; do '
+        'if [ -b "$d" ]; then mkdir -p /mnt/rom; sudo mount -o discard,defaults,noatime,nofail "$d" /mnt/rom 2>/dev/null || true; '
+        'break; fi; done; fi; '
+        f"S=$(ls -t {STATUS_PATHS} 2>/dev/null | head -n 1); "
+        '[ -n "$S" ] && [ -f "$(dirname "$S")/build.log" ] && { echo "$(dirname "$S")/build.log"; exit 0; }; '
+        f"ls -t {LOG_PATHS} /mnt/*/build.log* /mnt/*/logs/*.log /mnt/*/*/logs/*.log /tmp/build_failed_*.log 2>/dev/null | head -n 1"
+    )
+    res = vm_exec(vm, script, check=False, timeout=25)
+    lines = [l.strip() for l in (res.stdout or "").replace("\r", "").splitlines() if l.strip()]
+    return lines[0] if lines else ""
+
+
+def list_available_build_logs(vm: dict) -> list[dict]:
+    if not is_vm_running(vm):
+        return []
+    script = (
+        'if ! mountpoint -q /mnt/rom && ! mountpoint -q /mnt/recovery && ! mountpoint -q /mnt/kernel; then '
+        'for d in /dev/disk/by-id/google-rom-disk /dev/disk/by-id/google-rom-general /dev/disk/by-id/google-rom-* /dev/sdb; do '
+        'if [ -b "$d" ]; then mkdir -p /mnt/rom; sudo mount -o discard,defaults,noatime,nofail "$d" /mnt/rom 2>/dev/null || true; '
+        'break; fi; done; fi; '
+        'for p in /mnt/rom/build.log /mnt/rom/build.log.failed /mnt/rom/build.log.prev '
+        '/mnt/recovery/build.log /mnt/recovery/build.log.failed '
+        '/mnt/kernel/build.log /mnt/kernel/build.log.failed '
+        '/tmp/build.log /mnt/*/logs/*.log /mnt/*/*/logs/*.log /tmp/build_failed_*.log; do '
+        '[ -f "$p" ] && stat -c "%Y|%s|%n" "$p" 2>/dev/null; '
+        'done | sort -rn -t"|" -k1,1 | awk -F"|" \'!seen[$3]++ {printf "%s|%s|%s\\n", $1, $2, $3}\' | head -n 25'
+    )
+    res = vm_exec(vm, script, check=False, timeout=25)
+    logs: list[dict] = []
+    for line in (res.stdout or "").replace("\r", "").splitlines():
+        parts = line.strip().split("|")
+        if len(parts) == 3:
+            try:
+                logs.append({"mtime": int(parts[0]), "size": int(parts[1]), "path": parts[2]})
+            except ValueError:
+                pass
+    return logs
+
+
+def read_metadata_state(vm: dict) -> dict:
+    if not vm or not vm.get("instance") or not vm.get("zone"):
+        return {}
+    args = ["compute", "instances", "describe", vm["instance"], f"--zone={vm['zone']}", "--format=json"]
+    if vm.get("project"):
+        args.append(f"--project={vm['project']}")
+    res = run_gcloud(args, check=False, timeout=15)
+    if res.returncode != 0 or not res.stdout:
+        return {}
+    try:
+        info = json.loads(res.stdout)
+    except Exception:
+        return {}
+    keys = {"last-build-status", "last-build-error", "last-build-timestamp", "upload-links"}
+    return {it["key"]: it.get("value") or "" for it in (info.get("metadata", {}).get("items") or []) if it.get("key") in keys}
+
+
+def write_metadata_build_status(vm: dict, status: str, error: str = "") -> bool:
+    if not vm or not vm.get("instance") or not vm.get("zone") or not status:
+        return False
+    stamp = time.strftime("%Y-%m-%d %H:%M:%S %Z")
+    args = [
+        "compute", "instances", "add-metadata", vm["instance"], f"--zone={vm['zone']}",
+        f"--metadata=last-build-status={status.strip()},last-build-timestamp={stamp}",
+    ]
+    if vm.get("project"):
+        args.append(f"--project={vm['project']}")
+    tf_path = None
+    try:
+        if error:
+            with tempfile.NamedTemporaryFile("w", delete=False, encoding="utf-8") as tf:
+                tf.write(error.strip() + "\n")
+                tf_path = tf.name
+            args.append(f"--metadata-from-file=last-build-error={tf_path}")
+        return run_gcloud(args, check=False, timeout=20).returncode == 0
+    except Exception:
+        return False
+    finally:
+        if tf_path:
+            Path(tf_path).unlink(missing_ok=True)
+
+
+def follow_live_logs(vm: dict, lines: int = 400, log_path: str = "") -> int:
+    if not is_vm_running(vm):
+        print(">>> VM is offline.")
+        return 1
+    path = log_path or get_active_log_path(vm)
+    if not path:
+        print(">>> No build log found.")
+        return 1
+    print(f">>> Following {path} in realtime (last {lines} lines, Ctrl+C to stop)\n")
+    return vm_exec_tty(vm, f"tail -n {int(lines)} -F -- {shlex.quote(path)}")
+
+
+def view_log_snapshot(vm: dict, log_path: str = "") -> int:
+    if not is_vm_running(vm):
+        print(">>> VM is offline.")
+        return 1
+    path = log_path or get_active_log_path(vm)
+    if not path:
+        print(">>> No build log found.")
+        return 1
+    quoted = shlex.quote(path)
+    return vm_exec_tty(vm, f"if [ -f {quoted} ]; then tr '\\r' '\\n' < {quoted} | sed -E 's/\\x1b\\[[0-9;?]*[A-Za-z]//g' | less -R --mouse +G; else echo 'No log file found.'; fi")
+
+
+def scan_log_for_errors(vm: dict, log_path: str = "") -> str:
+    if not is_vm_running(vm):
+        print(">>> VM is offline.")
+        return ""
+    path = log_path or get_active_log_path(vm)
+    if not path:
+        print(">>> No build log found.")
+        return ""
+    quoted = shlex.quote(path)
+    cmd = f"""
+LOG={quoted}
+[ -f "$LOG" ] || {{ echo "Error: log file not found: $LOG"; exit 1; }}
+CLEAN=$(mktemp)
+trap 'rm -f "$CLEAN"' EXIT
+tr '\\r' '\\n' < "$LOG" | sed -E 's/\\x1b\\[[0-9;?]*[A-Za-z]//g' > "$CLEAN"
+FAILED_N=$(grep -acE 'FAILED:' "$CLEAN" || true)
+ERROR_N=$(grep -acE '(^|: )error:|^ERROR|^ninja: build stopped' "$CLEAN" || true)
+echo ">>> 1. TARGET FAILURES (FAILED: with 12 lines of context) [$FAILED_N matches]"
+echo '-----------------------------------------------------------------'
+if [ "${{FAILED_N:-0}}" -gt 0 ]; then
+    grep -anE -B 1 -A 12 'FAILED:' "$CLEAN" | tail -n 140
+else
+    echo 'No FAILED targets found in this log.'
+fi
+echo ''
+echo ">>> 2. COMPILER / NINJA ROOT CAUSES [$ERROR_N matches]"
+echo '-----------------------------------------------------------------'
+if [ "${{ERROR_N:-0}}" -gt 0 ]; then
+    grep -anE -B 1 -A 6 '(^|: )error:|^ERROR|^ninja: build stopped' "$CLEAN" | tail -n 100
+else
+    echo 'No explicit compiler errors found.'
+fi
+echo '-----------------------------------------------------------------'
+"""
+    output = (vm_exec(vm, cmd, check=False, timeout=90).stdout or "").strip()
+    if output:
+        print(output)
+    return output
+
+
+def stop_active_build(vm: dict) -> bool:
+    if not is_vm_running(vm):
+        print(">>> VM is offline.")
+        return False
+    cmd = (
+        "tmux kill-session -t rom-build 2>/dev/null || true; "
+        "sudo rm -f /run/gcp-build-active 2>/dev/null || true; "
+        "pkill -9 -f 'gcp_build_script\\.py|soong_ui|soong_build|ninja|ckati|repo/main\\.py|repo/repo' 2>/dev/null || true; "
+        f"for st in {STATUS_PATHS}; do "
+        "[ -f \"$st\" ] && echo \"BUILD_STATUS: CANCELLED ($(date))\" | sudo tee \"$st\" >/dev/null 2>&1 || true; "
+        "done"
+    )
+    vm_exec(vm, cmd, check=False, timeout=30)
+    print(">>> Active build processes and tmux session stopped.")
+    return True
+
+
+def get_running_build_processes(vm: dict) -> list[str]:
+    if not is_vm_running(vm):
+        return []
+    cmd = (
+        "pgrep -fa -E 'gcp_build_script\\.py|soong_ui|soong_build|ninja|ckati|repo/main\\.py|clang|rustc|mka' 2>/dev/null "
+        "| grep -v -E 'pgrep|bash -c' | head -n 15"
+    )
+    res = vm_exec(vm, cmd, check=False, timeout=15)
+    return [l.strip() for l in (res.stdout or "").splitlines() if l.strip()]

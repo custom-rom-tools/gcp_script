@@ -1,0 +1,331 @@
+"""Standalone SM7125 Kernel + AnyKernel3 zip builder."""
+
+from __future__ import annotations
+
+import os
+import shlex
+import shutil
+import subprocess
+import time
+from pathlib import Path
+
+from builders.common import banner, invoke_helper, run_command, shell_join, upload_artifacts
+
+KERNEL_FLAVOR_ALIASES = {
+    "kernelsu": "ksu",
+    "kernelsu-next": "ksu",
+    "ksu-next": "ksu",
+    "atoll-ksu": "ksu",
+    "sukisu-ultra": "sukisu",
+    "atoll-sukisu": "sukisu",
+    "nonksu": "stock",
+    "non-ksu": "stock",
+    "vanilla": "stock",
+    "aosp": "stock",
+}
+
+
+def _sync_git_repo(
+    repo_dir: Path,
+    url: str,
+    branch: str,
+    *,
+    label: str,
+    depth: int = 1,
+    clean_tree: bool = False,
+) -> None:
+    """Clone or shallow-update a git repository onto repo_dir."""
+    repo_dir.parent.mkdir(parents=True, exist_ok=True)
+    need_clone = not (repo_dir / ".git").is_dir()
+
+    if not need_clone:
+        res = subprocess.run(
+            ["git", "-C", str(repo_dir), "config", "--get", "remote.origin.url"],
+            capture_output=True, text=True, check=False,
+        )
+        current_url = (res.stdout or "").strip().rstrip("/")
+        if current_url.rstrip(".git") != url.rstrip("/").rstrip(".git"):
+            print(f">>> [GIT] Origin changed for {repo_dir.name}; re-cloning...", flush=True)
+            shutil.rmtree(repo_dir, ignore_errors=True)
+            need_clone = True
+
+    if need_clone:
+        if repo_dir.exists():
+            shutil.rmtree(repo_dir, ignore_errors=True)
+        run_command(
+            f"git clone --progress --depth={depth} -b {shlex.quote(branch)} "
+            f"{shlex.quote(url)} {shlex.quote(str(repo_dir))}",
+            label=label,
+        )
+        return
+
+    cmds = [
+        f"git -C {shlex.quote(str(repo_dir))} fetch --depth={depth} origin {shlex.quote(branch)}",
+        f"git -C {shlex.quote(str(repo_dir))} checkout -B {shlex.quote(branch)} FETCH_HEAD",
+    ]
+    if clean_tree:
+        cmds.append(f"git -C {shlex.quote(str(repo_dir))} reset --hard FETCH_HEAD")
+        cmds.append(f"git -C {shlex.quote(str(repo_dir))} clean -fdx")
+    run_command(shell_join(cmds), label=label)
+
+
+def _ensure_kernel_host_tools() -> None:
+    """Install lightweight host tools required for standalone kernel compilation."""
+    required_pkgs = ["bc", "bison", "flex", "libssl-dev", "libelf-dev", "ccache", "zip", "device-tree-compiler"]
+    res = subprocess.run(
+        ["dpkg-query", "-W", "-f=${Package}\n", *required_pkgs],
+        capture_output=True, text=True, check=False,
+    )
+    if res.returncode == 0:
+        return
+    print(">>> [SETUP] Installing missing kernel host build dependencies...", flush=True)
+    run_command(
+        f"sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq {' '.join(required_pkgs)}",
+        label=">>> Installing kernel build packages",
+    )
+
+
+def _write_anykernel_script(
+    stage_dir: Path,
+    *,
+    flavor_name: str,
+    version: str,
+    short_sha: str,
+) -> None:
+    """Write a unified AnyKernel3 installer script for SM7125 (RMX2061/RMX2170/RMX3081)."""
+    script = f"""### AnyKernel3 Ramdisk Mod Script
+## Realme Atoll Unified Kernel (RMX2061 / RMX2170 / RMX3081)
+## Based on osm0sis @ xda-developers
+
+### AnyKernel setup
+properties() {{ '
+kernel.string={flavor_name} (Android {version}) - {short_sha}
+do.devicecheck=1
+do.modules=0
+do.systemless=1
+do.cleanup=1
+do.cleanuponabort=0
+device.name1=RMX2061
+device.name2=RMX2170
+device.name3=RMX3081
+device.name4=atoll
+device.name5=reatoll
+device.name6=realme6pro
+device.name7=realme7pro
+device.name8=realme8pro
+device.name9=rmx2061
+device.name10=rmx2170
+device.name11=rmx3081
+supported.versions=12-17
+supported.patchlevels=
+supported.vendorpatchlevels=
+'; }}
+
+### AnyKernel install
+BLOCK=/dev/block/bootdevice/by-name/boot;
+IS_SLOT_DEVICE=0;
+RAMDISK_COMPRESSION=auto;
+PATCH_VBMETA_FLAG=auto;
+
+. tools/ak3-core.sh;
+
+split_boot;
+flash_boot;
+flash_dtbo;
+"""
+    ak_sh = stage_dir / "anykernel.sh"
+    ak_sh.write_text(script, encoding="utf-8")
+    ak_sh.chmod(0o755)
+
+
+def resolve_kernel_flavors(ver_cfg: dict, kern_cfg: dict, raw_flavor: str | None) -> list[tuple[str, dict]]:
+    """Resolve kernel flavor selector (ksu, sukisu, stock, custom, all) into ordered entries."""
+    flavors_cfg = ver_cfg.get("flavors") or {}
+    if not flavors_cfg:
+        return [(
+            "stock",
+            {
+                "name": kern_cfg.get("name", "Realme Atoll Kernel"),
+                "kernel_branch": ver_cfg["kernel_branch"],
+                "zip_prefix": "Atoll-Kernel",
+            },
+        )]
+
+    wanted = (raw_flavor or kern_cfg.get("default_flavor") or "custom").strip().lower()
+    if wanted == "all":
+        keys = list(flavors_cfg.keys())
+    elif wanted in ("custom", "both"):
+        keys = [k for k in ("ksu", "sukisu") if k in flavors_cfg] or list(flavors_cfg.keys())
+    else:
+        keys = []
+        for tok in (t.strip() for t in wanted.replace(" ", ",").split(",") if t.strip()):
+            canon = KERNEL_FLAVOR_ALIASES.get(tok, tok)
+            if canon not in flavors_cfg:
+                raise KeyError(
+                    f"Unknown kernel flavor '{tok}'. Available: {', '.join(flavors_cfg)}, custom, all"
+                )
+            if canon not in keys:
+                keys.append(canon)
+    return [(k, flavors_cfg[k]) for k in keys]
+
+
+def build_standalone_kernel(
+    work_dir: Path,
+    kern_cfg: dict,
+    ver_cfg: dict,
+    version: str,
+    device: str,
+    *,
+    flavor_key: str = "stock",
+    flavor_cfg: dict | None = None,
+    sf_upload: bool,
+    gofile_upload: bool,
+) -> Path:
+    """Compile the SM7125 kernel standalone and package a flashable AnyKernel3 .zip."""
+    work_dir.mkdir(parents=True, exist_ok=True)
+    toolchains_dir = work_dir / "toolchains"
+    clang_dir = toolchains_dir / "clang"
+    gcc_dir = toolchains_dir / "gcc"
+    libufdt_dir = toolchains_dir / "libufdt"
+    ak3_dir = toolchains_dir / "AnyKernel3"
+    src_dir = work_dir / "src"
+    kout_dir = work_dir / "out" / "kbuild"
+    zips_dir = work_dir / "out" / "kernel"
+    stage_dir = work_dir / "out" / "ak3_stage"
+
+    kernel_url = kern_cfg["kernel_repo_url"]
+    f_cfg = flavor_cfg or {}
+    kernel_branch = f_cfg.get("kernel_branch") or ver_cfg["kernel_branch"]
+    flavor_name = f_cfg.get("name") or kern_cfg["name"]
+    zip_prefix = f_cfg.get("zip_prefix") or "Atoll-Kernel"
+    defconfig = kern_cfg.get("defconfig", "atoll_defconfig")
+    page_size = int(kern_cfg.get("page_size", 4096))
+
+    banner(
+        f"Building {flavor_name} (Android {version}) - Standalone AnyKernel3\n"
+        f" Flavor    : {flavor_key}\n"
+        f" Target    : {device}\n"
+        f" Kernel    : {kernel_url} [{kernel_branch}]\n"
+        f" Defconfig : {defconfig}\n"
+        f" Workspace : {work_dir}"
+    )
+
+    _ensure_kernel_host_tools()
+
+    _sync_git_repo(clang_dir, kern_cfg["clang_url"], kern_cfg["clang_branch"],
+                   label=f">>> Syncing Clang toolchain [{kern_cfg['clang_branch']}]")
+    _sync_git_repo(gcc_dir, kern_cfg["gcc_url"], kern_cfg["gcc_branch"],
+                   label=f">>> Syncing GCC aarch64 toolchain [{kern_cfg['gcc_branch']}]")
+    _sync_git_repo(libufdt_dir, kern_cfg["libufdt_url"], kern_cfg["libufdt_branch"],
+                   label=f">>> Syncing libufdt (mkdtboimg) [{kern_cfg['libufdt_branch']}]")
+    _sync_git_repo(ak3_dir, kern_cfg["anykernel_url"], kern_cfg["anykernel_branch"],
+                   label=f">>> Syncing AnyKernel3 template [{kern_cfg['anykernel_branch']}]", clean_tree=True)
+    _sync_git_repo(src_dir, kernel_url, kernel_branch,
+                   label=f">>> Syncing kernel source [{kernel_branch}]", clean_tree=True)
+
+    invoke_helper("patch.py", ["--target", "kernel", "--rom", "atoll", "--dev", device], src_dir)
+
+    sha_res = subprocess.run(
+        ["git", "-C", str(src_dir), "rev-parse", "--short=7", "HEAD"],
+        capture_output=True, text=True, check=False,
+    )
+    short_sha = (sha_res.stdout or "").strip() or "unknown"
+
+    shutil.rmtree(kout_dir, ignore_errors=True)
+    kout_dir.mkdir(parents=True, exist_ok=True)
+    zips_dir.mkdir(parents=True, exist_ok=True)
+
+    nproc = os.cpu_count() or 16
+    cc_cmd = "ccache clang" if shutil.which("ccache") else "clang"
+    build_env = {
+        "PATH": f"{clang_dir / 'bin'}:{gcc_dir / 'bin'}:{os.environ.get('PATH', '')}",
+        "ARCH": "arm64",
+        "SUBARCH": "arm64",
+        "CLANG_TRIPLE": "aarch64-linux-gnu-",
+        "CROSS_COMPILE": "aarch64-linux-gnu-",
+        "USE_CCACHE": "1",
+        "CCACHE_DIR": str(Path.home() / ".ccache"),
+    }
+
+    make_common = f"O={shlex.quote(str(kout_dir))} ARCH=arm64 LLVM=1 LLVM_IAS=1"
+    run_command(
+        f"ccache -M 15G >/dev/null 2>&1 || true; clang --version | head -n 1 && make {make_common} {shlex.quote(defconfig)}",
+        cwd=src_dir,
+        env=build_env,
+        label=f">>> Configuring {defconfig}",
+    )
+
+    compile_cmd = (
+        f"make -j{nproc} {make_common} CC={shlex.quote(cc_cmd)} "
+        "LD=ld.lld AR=llvm-ar NM=llvm-nm OBJCOPY=llvm-objcopy "
+        "OBJDUMP=llvm-objdump STRIP=llvm-strip "
+        "CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu-"
+    )
+    run_command(
+        compile_cmd, cwd=src_dir, env=build_env,
+        label=f">>> Compiling kernel ({kernel_branch}, -j{nproc})", pty=True,
+    )
+
+    boot_out = kout_dir / "arch" / "arm64" / "boot"
+    image_gz = boot_out / "Image.gz"
+    image_gz_dtb = boot_out / "Image.gz-dtb"
+    if not image_gz.is_file() and not image_gz_dtb.is_file():
+        raise FileNotFoundError(f"Kernel compile produced neither {image_gz} nor {image_gz_dtb}")
+
+    shutil.rmtree(stage_dir, ignore_errors=True)
+    shutil.copytree(
+        ak3_dir, stage_dir,
+        ignore=shutil.ignore_patterns(".git", ".github", "*.zip", "README.md", "zImage*"),
+    )
+
+    dts_out = boot_out / "dts"
+    dtb_files = sorted(dts_out.rglob("*.dtb")) if dts_out.is_dir() else []
+    dtbo_files = sorted(dts_out.rglob("*.dtbo")) if dts_out.is_dir() else []
+
+    if image_gz.is_file() and dtb_files:
+        shutil.copy2(image_gz, stage_dir / "Image.gz")
+        with (stage_dir / "dtb").open("wb") as dtb_out:
+            for dtb in dtb_files:
+                dtb_out.write(dtb.read_bytes())
+        print(f">>> [PACKAGE] Packed Image.gz + {len(dtb_files)} DTB(s) into AnyKernel3.", flush=True)
+    else:
+        src_img = image_gz_dtb if image_gz_dtb.is_file() else image_gz
+        shutil.copy2(src_img, stage_dir / src_img.name)
+        print(f">>> [PACKAGE] Packed {src_img.name} into AnyKernel3.", flush=True)
+
+    mkdtboimg = libufdt_dir / "utils" / "src" / "mkdtboimg.py"
+    if dtbo_files and mkdtboimg.is_file():
+        dtbo_img = stage_dir / "dtbo.img"
+        dtbo_args = " ".join(shlex.quote(str(p)) for p in dtbo_files)
+        run_command(
+            f"python3 {shlex.quote(str(mkdtboimg))} create {shlex.quote(str(dtbo_img))} "
+            f"--page_size={page_size} {dtbo_args}",
+            label=f">>> Building dtbo.img from {len(dtbo_files)} DTBO(s)",
+        )
+
+    _write_anykernel_script(stage_dir, flavor_name=flavor_name, version=version, short_sha=short_sha)
+
+    stamp = time.strftime("%Y%m%d-%H%M")
+    dev_tag = device.lower() if device.lower() == "sm7125" else device.upper()
+    zip_name = f"{zip_prefix}-A{version}-{dev_tag}-{stamp}-{short_sha}.zip"
+    zip_path = zips_dir / zip_name
+    zip_path.unlink(missing_ok=True)
+
+    run_command(
+        f"zip -r9 {shlex.quote(str(zip_path))} . -x '*.git*'",
+        cwd=stage_dir,
+        label=f">>> Creating AnyKernel3 zip ({zip_name})",
+    )
+    if not zip_path.is_file() or zip_path.stat().st_size == 0:
+        raise RuntimeError(f"Failed to create AnyKernel3 zip: {zip_path}")
+
+    print(f">>> [READY] Flashable AnyKernel3 zip: {zip_path} ({zip_path.stat().st_size / (1024 * 1024):.2f} MB)", flush=True)
+
+    remote_subdir = f"{device.upper()}/{ver_cfg['upload_subdir']}"
+    if not upload_artifacts(
+        work_dir, remote_subdir, device, "kernel",
+        sf_upload=sf_upload, gofile_upload=gofile_upload, artifact_path=zip_path,
+    ):
+        raise RuntimeError(f"Upload failed for {zip_name}")
+
+    return zip_path

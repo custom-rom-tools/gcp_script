@@ -202,28 +202,20 @@ def _rom_patch_candidates(rom: str) -> list[str]:
     """Resolve candidate patch subdirectory names dynamically from configs/rom.json."""
     clean_rom = rom.lower().replace(" ", "").replace("-", "")
     candidates: list[str] = [rom.lower(), clean_rom]
-    for cfg_root in (
-        Path(__file__).resolve().parent.parent / "configs",
-        Path.home() / ".gcp_farm" / "configs",
-        Path("/tmp/configs"),
-        Path("/configs"),
-    ):
-        rom_json = cfg_root / "rom.json"
-        if rom_json.is_file():
-            try:
-                import json
-                data = json.loads(rom_json.read_text(encoding="utf-8"))
-                for r_key, info in data.items():
-                    tokens = [r_key, info.get("name", ""), *(info.get("aliases") or [])]
-                    norm_tokens = [str(t).lower().replace(" ", "").replace("-", "") for t in tokens if t]
-                    if clean_rom in norm_tokens or rom.lower() in [str(t).lower() for t in tokens]:
-                        for tok in tokens:
-                            if tok:
-                                candidates.append(str(tok).lower())
-                                candidates.append(str(tok).lower().replace(" ", "").replace("-", ""))
-                break
-            except Exception:
-                pass
+    for root in (Path(__file__).resolve().parent.parent, Path.home() / ".gcp_farm", Path("/tmp")):
+        if str(root) not in sys.path:
+            sys.path.append(str(root))
+    try:
+        from shared.config import load_config
+        for r_key, info in load_config("rom").items():
+            tokens = [r_key, info.get("name", ""), *(info.get("aliases") or [])]
+            norm_tokens = [str(t).lower().replace(" ", "").replace("-", "") for t in tokens if t]
+            if clean_rom in norm_tokens or rom.lower() in [str(t).lower() for t in tokens]:
+                for tok in tokens:
+                    if tok:
+                        candidates.extend([str(tok).lower(), str(tok).lower().replace(" ", "").replace("-", "")])
+    except Exception:
+        pass
     deduped: list[str] = []
     for c in candidates:
         if c and c not in deduped:
