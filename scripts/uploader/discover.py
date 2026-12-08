@@ -36,6 +36,13 @@ def _load_config_devices() -> tuple[list[str], str]:
                     default_recovery = code
     except Exception:
         pass
+    try:
+        for port_cfg in load_config("port").values():
+            for code in port_cfg.get("devices") or {}:
+                if code not in devices:
+                    devices.append(code)
+    except Exception:
+        pass
     return devices, default_recovery
 
 
@@ -205,6 +212,22 @@ def discover_candidates(search_dir: Path, build_type: str, remote_subdir: str = 
                 if dtbo_imgs:
                     dtbo_imgs.sort(key=get_build_sort_key, reverse=True)
                     candidates.append(dtbo_imgs[0])
+
+        case "port":
+            all_zips = _glob_product_files(search_dir, ".zip")
+            port_zips = [
+                z for z in all_zips
+                if any(k in z.name.lower() for k in ("ubuntutouch", "halium", "sailfish", "hybris"))
+                and not any(ign in z.name.lower() for ign in ("target_files", "target-files", "symbols", "ota_update"))
+            ]
+            if port_zips:
+                port_zips.sort(key=get_build_sort_key, reverse=True)
+                candidates.append(port_zips[0])
+            else:
+                for img_name in ("halium-boot.img", "hybris-boot.img", "boot.img", "dtbo.img"):
+                    img_path = search_dir / img_name
+                    if img_path.is_file() and img_path.stat().st_size > 0:
+                        candidates.append(img_path)
 
         case "rom" | _:
             all_zips = _glob_product_files(search_dir, ".zip")

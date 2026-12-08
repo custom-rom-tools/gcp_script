@@ -31,7 +31,7 @@ def _format_display_name(name: str) -> str:
     low = n.lower()
     if low == "all":
         return "All ROMs & Recovery"
-    for cfg in ("rom", "recovery", "kernel"):
+    for cfg in ("rom", "recovery", "kernel", "port"):
         disp = get_display_name(cfg, n, default="")
         if disp:
             return disp
@@ -76,7 +76,7 @@ def check_build_slot(vm: dict) -> bool:
         return False
 
     cmd = r"""
-active=$(ps -eo pid=,etime=,args= | grep -E "[g]cp_build_script|[s]oong_ui .*--build-mode|[/]build/soong/bin/m .*(recoveryimage|otapackage|bacon|droid|bootimage|dtboimage)|[r]epo sync|[n]inja|[c]kati" || true)
+active=$(ps -eo pid=,etime=,args= | grep -E "[g]cp_build_script|[s]oong_ui .*--build-mode|[/]build/soong/bin/m .*(recoveryimage|otapackage|bacon|droid|bootimage|dtboimage|halium-boot|hybris-boot|hybris-hal|systemimage|vendorimage|odmimage)|[r]epo sync|[n]inja|[c]kati" || true)
 if [ -e /run/gcp-build-active ]; then
     active="$active
 Build activity marker: /run/gcp-build-active"
@@ -84,7 +84,7 @@ fi
 if [ -n "$active" ]; then
     echo BUILD_ALREADY_RUNNING
     echo "$active"
-    for f in /mnt/rom/build.status /mnt/recovery/build.status /mnt/kernel/build.status; do
+    for f in /mnt/rom/build.status /mnt/recovery/build.status /mnt/kernel/build.status /mnt/port/build.status; do
         [ -f "$f" ] && echo "$f: $(cat "$f")"
     done
 else
@@ -244,6 +244,9 @@ if [ {shlex.quote(branch)} = 'recovery' ] && [ {q_mp} != '/mnt/recovery' ]; then
 fi
 if [ {shlex.quote(branch)} = 'kernel' ] && [ {q_mp} != '/mnt/kernel' ]; then
     sudo mkdir -p {q_mp}/kernel && sudo ln -sfn {q_mp}/kernel /mnt/kernel
+fi
+if [ {shlex.quote(branch)} = 'port' ] && [ {q_mp} != '/mnt/port' ]; then
+    sudo mkdir -p {q_mp}/port && sudo ln -sfn {q_mp}/port /mnt/port
 fi
 echo "BUILD_STATUS: RUNNING ($BUILD_VARIANT) - $(date)" | sudo tee {q_status} >/dev/null 2>&1 || true
 
@@ -447,7 +450,11 @@ def _is_same_build_source(
         p_type == "recovery" or any(r in p_clean for r in ("recovery", "ofrp", "fox", "twrp"))
     ):
         return True
-    if t_name and t_name in p_clean and (not t_ver or t_ver in p_clean or t_type == "recovery"):
+    if (t_type == "port" or mount_point == "/mnt/port") and (
+        p_type == "port" or any(p in p_clean for p in ("port", "ubuntu", "sailfish", "halium", "hybris"))
+    ):
+        return True
+    if t_name and t_name in p_clean and (not t_ver or t_ver in p_clean or t_type in ("recovery", "port")):
         return True
     if disk_mode not in ("general", "shared-recovery"):
         if not p_id or any(k in p_clean for k in (t_type, t_name, f"aosp-{t_ver}", f"rom a{t_ver}")):
@@ -572,6 +579,12 @@ def dispatch_build(
         target_label, build_label = f"{rom_display} A{version} Kernel ({flavor_tag})", f"KERNEL A{version}"
         win_label, detail_label = f"kernel-{name}-{version}-{flavor_tag}".lower(), f"{flavor_tag.upper()} • {device.strip().upper()}"
         target_id = f"kernel:{name.lower()}:{version}"
+    elif target_type == "port":
+        resolved, branch = resolve_build_disk(vm, "port"), "port"
+        port_display = _format_display_name(name)
+        target_label, build_label = f"{port_display}", "LINUX PORT"
+        win_label, detail_label = f"port-{name}-{device}".lower(), f"{name.upper()} • {device.strip().upper()}"
+        target_id = f"port:{name.lower()}:{version or name.lower()}"
     else:
         resolved, branch = resolve_build_disk(vm, version), target_type
         if name.lower() == "all" or "," in name:
@@ -616,6 +629,8 @@ def dispatch_build(
             args.extend(["--kernel-flavor", kernel_flavor])
     elif target_type == "recovery":
         args = ["--recovery", name, "--dev", device, "--variant", variant]
+    elif target_type == "port":
+        args = ["--port", name, "--dev", device, "--variant", variant]
     else:
         args = ["--rom", name, "--ver", str(version), "--dev", device, "--variant", variant]
         if rom_kernel_only:

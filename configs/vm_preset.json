@@ -62,6 +62,14 @@
       "default_mount": "/mnt/kernel",
       "role": "Dedicated Standalone Kernel Storage (/mnt/kernel)"
     },
+    "port": {
+      "name": "gcp-port-disk",
+      "size_gb": 350,
+      "type": "pd-balanced",
+      "device_name": "rom-port",
+      "default_mount": "/mnt/port",
+      "role": "Dedicated Linux Port Storage (/mnt/port)"
+    },
     "boot": {
       "size_gb": 30,
       "type": "pd-standard",

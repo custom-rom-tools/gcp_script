@@ -1,4 +1,4 @@
-"""Android ROM, Recovery, and Standalone Kernel Build Menus."""
+"""Android ROM, Recovery, Kernel, and Linux Port Build Menus."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ from cli.ui.prompts import (
     clear_screen, pause, print_divider, print_header,
     prompt_build_options, prompt_build_variant,
     prompt_kernel_device, prompt_kernel_flavor,
-    prompt_recovery_device, prompt_rom_device,
+    prompt_port_device, prompt_recovery_device, prompt_rom_device,
     read_input,
 )
 from shared.config import build_alias_map, load_config, load_kernel_config, load_rom_options
@@ -287,6 +287,73 @@ def submenu_kernel_builds(vm: dict) -> None:
             return
         if choice.isdigit() and 1 <= int(choice) <= len(versions):
             submenu_atoll_kernel(vm, version=versions[int(choice) - 1])
+        else:
+            print(f"{RED}Invalid choice.{NC}")
+            pause()
+
+
+def _run_port_build(vm: dict, port_key: str, label: str, device: str) -> None:
+    if not check_build_slot(vm):
+        pause()
+        return
+    port_data = load_config("port")
+    default_var = port_data.get(port_key, {}).get("default_variant", "userdebug")
+    variant = prompt_build_variant(default=default_var)
+    if not variant:
+        return
+    opts = prompt_build_options(default_shutdown=False)
+    if opts is None:
+        return
+
+    print(f"\n>>> Starting {label} Linux Port build on /mnt/port...", flush=True)
+    dispatch_build(
+        vm,
+        target_type="port",
+        name=port_key,
+        version="",
+        device=device,
+        variant=variant,
+        sf_upload=opts["sf_upload"],
+        gofile_upload=opts["gofile_upload"],
+        auto_shutdown=opts["auto_shutdown"],
+        format_disk=False,
+    )
+    pause()
+
+
+def submenu_port_builds(vm: dict) -> None:
+    port_data = load_config("port")
+    entries = list(port_data.items())
+    while True:
+        clear_screen()
+        print_header("LINUX MOBILE PORT BUILDS (/mnt/port)")
+        print(" Choose Linux OS Port Target:\n")
+        for idx, (_key, cfg) in enumerate(entries, 1):
+            branch = cfg.get("device_manifest_branch", "")
+            print(f"   {GREEN}{idx}){NC} {cfg['name']}  {CYAN}[{branch}]{NC}")
+        all_num = len(entries) + 1
+        if len(entries) > 1:
+            print(f"   {MAGENTA}{all_num}){NC} {YELLOW}Batch Sequential (Ubuntu Touch + Sailfish OS){NC}")
+        print(f"\n   {CYAN}0){NC} Back\n   {RED}q){NC} Quit")
+        print_divider()
+
+        max_opt = all_num if len(entries) > 1 else len(entries)
+        choice = read_input(f" Select option [0-{max_opt}, q, default: 1]: ").strip().lower() or "1"
+        if choice == "0":
+            return
+        if len(entries) > 1 and choice == str(all_num):
+            if check_build_slot(vm):
+                first_key = entries[0][0]
+                dev = prompt_port_device("Ubuntu Touch + Sailfish OS", first_key)
+                if dev:
+                    _run_port_build(vm, "all", f"All Linux Ports ({dev})", dev)
+            else:
+                pause()
+        elif choice.isdigit() and 1 <= int(choice) <= len(entries):
+            p_key, p_cfg = entries[int(choice) - 1]
+            dev = prompt_port_device(p_cfg["name"], p_key)
+            if dev:
+                _run_port_build(vm, p_key, f"{p_cfg['name']} ({dev})", dev)
         else:
             print(f"{RED}Invalid choice.{NC}")
             pause()

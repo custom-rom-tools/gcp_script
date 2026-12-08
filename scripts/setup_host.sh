@@ -130,8 +130,29 @@ chmod 700 "$HOME/.ssh"
 echo "============================================================"
 echo " [4/5] Checking Secondary ROM Storage Disk (Optional)..."
 echo "============================================================"
-# Mount ROM disk to /mnt/rom, Recovery disk to /mnt/recovery, and Kernel disk to /mnt/kernel.
+# Mount ROM disk to /mnt/rom, Recovery disk to /mnt/recovery, Kernel disk to /mnt/kernel, and Port disk to /mnt/port.
 FOUND_SECONDARY=0
+
+# 0. Port Disk -> /mnt/port
+for port_id in google-port-disk google-rom-port; do
+    PORT_DEV="/dev/disk/by-id/$port_id"
+    if [ -b "$PORT_DEV" ]; then
+        FOUND_SECONDARY=1
+        echo "Detected Linux Port disk: $PORT_DEV -> /mnt/port"
+        if ! blkid "$PORT_DEV" 2>/dev/null | grep -q 'TYPE="ext4"'; then
+            echo "Formatting $PORT_DEV with ext4..."
+            sudo mkfs.ext4 -m 1 -F "$PORT_DEV"
+        fi
+        sudo mkdir -p /mnt/port
+        if ! mountpoint -q /mnt/port; then
+            sudo mount -o discard,defaults,noatime,nofail "$PORT_DEV" /mnt/port
+        fi
+        sudo resize2fs "$PORT_DEV" 2>/dev/null || true
+        sudo chown "$USER:$USER" /mnt/port
+        echo "Port storage mounted successfully at /mnt/port."
+        break
+    fi
+done
 
 # 1. Kernel Disk -> /mnt/kernel
 for kern_id in google-kernel-disk google-rom-kernel; do
@@ -256,7 +277,7 @@ fi
 echo "============================================================"
 echo " Verification:"
 echo "============================================================"
-df -h / /mnt/rom /mnt/recovery /mnt/kernel 2>/dev/null || true
+df -h / /mnt/rom /mnt/recovery /mnt/kernel /mnt/port 2>/dev/null || true
 swapon --show
 ccache -s
 
