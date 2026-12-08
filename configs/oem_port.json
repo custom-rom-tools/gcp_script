@@ -1,0 +1,361 @@
+{
+  "oxygenos": {
+    "name": "OxygenOS (OOS A16)",
+    "aliases": ["oos", "oxygen", "oos16"],
+    "oem_family": "oplus",
+    "android_version": "16",
+    "default_variant": "userdebug",
+    "work_dir": "/mnt/port-rom/oxygenos",
+    "disk_mount": "/mnt/port-rom",
+    "disk_name": "gcp-port-rom-disk",
+    "upload_subdir": "Port-ROM/OxygenOS-16",
+    "archive_prefix": "OxygenOS-A16-Port",
+    "donor_partitions": ["system", "system_ext", "product", "my_product", "my_stock", "my_heytap", "my_region", "my_manifest", "my_engineering", "my_company", "my_carrier"],
+    "merge_extra_partitions": true,
+    "debloat_globs": ["my_preload/*", "product/app/YouTube*", "product/priv-app/*Feedback*"],
+    "donor_presets": [
+      {
+        "label": "OnePlus Nord CE4 (CPH2613 IN, Snapdragon 7 Gen 3, OOS 16)",
+        "source": "danielspringer://CPH2613"
+      },
+      {
+        "label": "OnePlus 11 (CPH2449 EU, Snapdragon 8 Gen 2, OOS 16)",
+        "source": "danielspringer://CPH2449"
+      }
+    ],
+    "devices": {
+      "RMX2170": {
+        "name": "Realme 7 Pro",
+        "codename": "RMX2170",
+        "default_base_rom": "evolution",
+        "default_base_ver": "16",
+        "super_size": 8476688384,
+        "group_name": "qti_dynamic_partitions",
+        "group_size": 8472494080,
+        "density": 440
+      }
+    }
+  },
+  "coloros": {
+    "name": "ColorOS (COS A16)",
+    "aliases": ["cos", "color", "cos16"],
+    "oem_family": "oplus",
+    "android_version": "16",
+    "default_variant": "userdebug",
+    "work_dir": "/mnt/port-rom/coloros",
+    "disk_mount": "/mnt/port-rom",
+    "disk_name": "gcp-port-rom-disk",
+    "upload_subdir": "Port-ROM/ColorOS-16",
+    "archive_prefix": "ColorOS-A16-Port",
+    "donor_partitions": ["system", "system_ext", "product", "my_product", "my_stock", "my_heytap", "my_region", "my_manifest", "my_engineering", "my_company", "my_carrier"],
+    "merge_extra_partitions": true,
+    "debloat_globs": ["my_preload/*", "product/app/HeyTap*"],
+    "donor_presets": [
+      {
+        "label": "OPPO Reno 16 5G (CPH2865 EU, Snapdragon 7 Gen 4, COS 16)",
+        "source": "danielspringer://CPH2865"
+      },
+      {
+        "label": "OPPO Reno 16 Pro (CPH2863 EU, ColorOS 16)",
+        "source": "danielspringer://CPH2863"
+      }
+    ],
+    "devices": {
+      "RMX2170": {
+        "name": "Realme 7 Pro",
+        "codename": "RMX2170",
+        "default_base_rom": "evolution",
+        "default_base_ver": "16",
+        "super_size": 8476688384,
+        "group_name": "qti_dynamic_partitions",
+        "group_size": 8472494080,
+        "density": 440
+      }
+    }
+  },
+  "realmeui": {
+    "name": "Realme UI (RUI A16)",
+    "aliases": ["rui", "realme", "rui7", "rui16"],
+    "oem_family": "oplus",
+    "android_version": "16",
+    "default_variant": "userdebug",
+    "work_dir": "/mnt/port-rom/realmeui",
+    "disk_mount": "/mnt/port-rom",
+    "disk_name": "gcp-port-rom-disk",
+    "upload_subdir": "Port-ROM/RealmeUI-16",
+    "archive_prefix": "RealmeUI-A16-Port",
+    "donor_partitions": ["system", "system_ext", "product", "my_product", "my_stock", "my_heytap", "my_region", "my_manifest", "my_engineering", "my_company", "my_carrier"],
+    "merge_extra_partitions": true,
+    "debloat_globs": ["my_preload/*"],
+    "donor_presets": [
+      {
+        "label": "Realme 16 Pro+ 5G (RMX5131 EU, Snapdragon 7 Gen 4, RUI 16)",
+        "source": "danielspringer://RMX5131"
+      },
+      {
+        "label": "Realme GT6 (RMX3800 CN, Snapdragon 8s Gen 3, RUI 16)",
+        "source": "danielspringer://RMX3800"
+      }
+    ],
+    "devices": {
+      "RMX2170": {
+        "name": "Realme 7 Pro",
+        "codename": "RMX2170",
+        "default_base_rom": "evolution",
+        "default_base_ver": "16",
+        "super_size": 8476688384,
+        "group_name": "qti_dynamic_partitions",
+        "group_size": 8472494080,
+        "density": 440
+      }
+    }
+  },
+  "hyperos": {
+    "name": "HyperOS (A16)",
+    "aliases": ["hos", "hyper", "miui", "hyperos3"],
+    "oem_family": "xiaomi",
+    "android_version": "16",
+    "default_variant": "userdebug",
+    "work_dir": "/mnt/port-rom/hyperos",
+    "disk_mount": "/mnt/port-rom",
+    "disk_name": "gcp-port-rom-disk",
+    "upload_subdir": "Port-ROM/HyperOS-16",
+    "archive_prefix": "HyperOS-A16-Port",
+    "donor_partitions": ["system", "system_ext", "product", "mi_ext"],
+    "merge_extra_partitions": true,
+    "debloat_globs": ["product/data-app/*", "product/app/MSA*"],
+    "donor_presets": [
+      {
+        "label": "Redmi Note 14 Pro+ 5G (amethyst_global, Snapdragon 7s Gen 3, HyperOS 3)",
+        "source": "xmfirmware://amethyst_global",
+        "fallback_url": "https://cdnorg.d.miui.com/OS3.0.307.0.WOPMIXM/amethyst_global-ota_full-OS3.0.307.0.WOPMIXM-user-16.0-d1217882c3.zip"
+      },
+      {
+        "label": "Redmi Note 13 Pro / POCO X6 (garnet_global, Snapdragon 7s Gen 2, HyperOS 3)",
+        "source": "xmfirmware://garnet_global",
+        "fallback_url": "https://cdnorg.d.miui.com/OS3.0.304.0.WNRMIXM/garnet_global-ota_full-OS3.0.304.0.WNRMIXM-user-16.0-95e753c09d.zip"
+      }
+    ],
+    "devices": {
+      "RMX2170": {
+        "name": "Realme 7 Pro",
+        "codename": "RMX2170",
+        "default_base_rom": "evolution",
+        "default_base_ver": "16",
+        "super_size": 8476688384,
+        "group_name": "qti_dynamic_partitions",
+        "group_size": 8472494080,
+        "density": 440
+      }
+    }
+  },
+  "oneui": {
+    "name": "OneUI (A16)",
+    "aliases": ["one", "samsung", "oneui8"],
+    "oem_family": "samsung",
+    "android_version": "16",
+    "default_variant": "userdebug",
+    "work_dir": "/mnt/port-rom/oneui",
+    "disk_mount": "/mnt/port-rom",
+    "disk_name": "gcp-port-rom-disk",
+    "upload_subdir": "Port-ROM/OneUI-16",
+    "archive_prefix": "OneUI-A16-Port",
+    "donor_partitions": ["system", "system_ext", "product", "prism", "optics"],
+    "merge_extra_partitions": true,
+    "debloat_globs": ["product/priv-app/Knox*", "system/priv-app/Knox*"],
+    "donor_presets": [
+      {
+        "label": "Samsung Galaxy S25 (pa1q, Snapdragon 8 Elite, One UI 8 A16 Dump)",
+        "source": "git+https://gitlab.com/Android-Dumps/samsung/pa1q.git#pa1qxxx-user-16-BP4A.251205.006-S931BXXUACZF1-release-keys"
+      }
+    ],
+    "devices": {
+      "RMX2170": {
+        "name": "Realme 7 Pro",
+        "codename": "RMX2170",
+        "default_base_rom": "evolution",
+        "default_base_ver": "16",
+        "super_size": 8476688384,
+        "group_name": "qti_dynamic_partitions",
+        "group_size": 8472494080,
+        "density": 440
+      }
+    }
+  },
+  "nothingos": {
+    "name": "Nothing OS (A16)",
+    "aliases": ["nos", "nothing", "nothingos3", "nothingos4"],
+    "oem_family": "nothing",
+    "android_version": "16",
+    "default_variant": "userdebug",
+    "work_dir": "/mnt/port-rom/nothingos",
+    "disk_mount": "/mnt/port-rom",
+    "disk_name": "gcp-port-rom-disk",
+    "upload_subdir": "Port-ROM/NothingOS-16",
+    "archive_prefix": "NothingOS-A16-Port",
+    "donor_partitions": ["system", "system_ext", "product"],
+    "merge_extra_partitions": true,
+    "debloat_globs": ["product/app/YouTube*"],
+    "donor_presets": [
+      {
+        "label": "Nothing Phone (3a) (Asteroids, Snapdragon 7s Gen 3, NOS 4.1 Full OTA)",
+        "source": "https://android.googleapis.com/packages/ota-api/package/95d1386ae1ae1877d072773fd85fc74624058b65.zip"
+      },
+      {
+        "label": "Nothing Phone (2) (Pong, Snapdragon 8+ Gen 1, NOS 4.1 Full OTA)",
+        "source": "https://archive.org/download/nothing-archive/spike0en/fullota/pong/Pong_B4.1-261014-1615.zip"
+      }
+    ],
+    "devices": {
+      "RMX2170": {
+        "name": "Realme 7 Pro",
+        "codename": "RMX2170",
+        "default_base_rom": "evolution",
+        "default_base_ver": "16",
+        "super_size": 8476688384,
+        "group_name": "qti_dynamic_partitions",
+        "group_size": 8472494080,
+        "density": 440
+      }
+    }
+  },
+  "originos": {
+    "name": "OriginOS / FuntouchOS (A16)",
+    "aliases": ["origin", "funtouch", "vivo", "iqoo"],
+    "oem_family": "vivo",
+    "android_version": "16",
+    "default_variant": "userdebug",
+    "work_dir": "/mnt/port-rom/originos",
+    "disk_mount": "/mnt/port-rom",
+    "disk_name": "gcp-port-rom-disk",
+    "upload_subdir": "Port-ROM/OriginOS-16",
+    "archive_prefix": "OriginOS-A16-Port",
+    "donor_partitions": ["system", "system_ext", "product", "vgc"],
+    "merge_extra_partitions": true,
+    "debloat_globs": ["product/data-app/*"],
+    "donor_presets": [
+      {
+        "label": "iQOO 13 (i2401, Snapdragon 8 Elite, Vivo/iQOO A16 Dump)",
+        "source": "git+https://dumps.tadiphone.dev/dumps/iqoo/i2401.git#qssi_64-user-16-BP2A.250124.003.A1-compiler250328151630-release-keys"
+      }
+    ],
+    "devices": {
+      "RMX2170": {
+        "name": "Realme 7 Pro",
+        "codename": "RMX2170",
+        "default_base_rom": "evolution",
+        "default_base_ver": "16",
+        "super_size": 8476688384,
+        "group_name": "qti_dynamic_partitions",
+        "group_size": 8472494080,
+        "density": 440
+      }
+    }
+  },
+  "pixel": {
+    "name": "Pixel UI Stock (A16)",
+    "aliases": ["pixelstock", "gpixel", "stockpixel"],
+    "oem_family": "pixel",
+    "android_version": "16",
+    "default_variant": "userdebug",
+    "work_dir": "/mnt/port-rom/pixel",
+    "disk_mount": "/mnt/port-rom",
+    "disk_name": "gcp-port-rom-disk",
+    "upload_subdir": "Port-ROM/PixelUI-16",
+    "archive_prefix": "PixelUI-A16-Port",
+    "donor_partitions": ["system", "system_ext", "product"],
+    "merge_extra_partitions": true,
+    "debloat_globs": [],
+    "donor_presets": [
+      {
+        "label": "Google Pixel 8 (shiba, ARM64 A16 QPR2 Full OTA)",
+        "source": "pixelota://shiba",
+        "fallback_url": "https://dl.google.com/dl/android/aosp/shiba-ota-bp4a.260205.001-3d2eff34.zip"
+      },
+      {
+        "label": "Google Pixel 8a (akita, ARM64 A16 QPR2 Full OTA)",
+        "source": "pixelota://akita",
+        "fallback_url": "https://dl.google.com/dl/android/aosp/akita-ota-bp4a.260205.001-cb9dc506.zip"
+      }
+    ],
+    "devices": {
+      "RMX2170": {
+        "name": "Realme 7 Pro",
+        "codename": "RMX2170",
+        "default_base_rom": "evolution",
+        "default_base_ver": "16",
+        "super_size": 8476688384,
+        "group_name": "qti_dynamic_partitions",
+        "group_size": 8472494080,
+        "density": 440
+      }
+    }
+  },
+  "helloui": {
+    "name": "Hello UI / Moto (A16)",
+    "aliases": ["moto", "myux", "hello"],
+    "oem_family": "motorola",
+    "android_version": "16",
+    "default_variant": "userdebug",
+    "work_dir": "/mnt/port-rom/helloui",
+    "disk_mount": "/mnt/port-rom",
+    "disk_name": "gcp-port-rom-disk",
+    "upload_subdir": "Port-ROM/HelloUI-16",
+    "archive_prefix": "HelloUI-A16-Port",
+    "donor_partitions": ["system", "system_ext", "product"],
+    "merge_extra_partitions": true,
+    "debloat_globs": [],
+    "donor_presets": [
+      {
+        "label": "Motorola Edge 50 Fusion (cuscoi25, Snapdragon 6 Gen 1, A16 Fastboot Zip)",
+        "source": "lolinet://2025/cuscoi25/official/RETAIL",
+        "fallback_url": "https://mirrors.lolinet.com/firmware/lenomola/2025/cuscoi25/official/RETAIL/CUSCOI_RETAIL_16_W1UUIS36H.110-53-3_subsidy-DEFAULT_regulatory-DEFAULT_cid50_CFC.xml.zip"
+      }
+    ],
+    "devices": {
+      "RMX2170": {
+        "name": "Realme 7 Pro",
+        "codename": "RMX2170",
+        "default_base_rom": "evolution",
+        "default_base_ver": "16",
+        "super_size": 8476688384,
+        "group_name": "qti_dynamic_partitions",
+        "group_size": 8472494080,
+        "density": 440
+      }
+    }
+  },
+  "magicos": {
+    "name": "MagicOS (A16)",
+    "aliases": ["magic", "honor"],
+    "oem_family": "honor",
+    "android_version": "16",
+    "default_variant": "userdebug",
+    "work_dir": "/mnt/port-rom/magicos",
+    "disk_mount": "/mnt/port-rom",
+    "disk_name": "gcp-port-rom-disk",
+    "upload_subdir": "Port-ROM/MagicOS-16",
+    "archive_prefix": "MagicOS-A16-Port",
+    "donor_partitions": ["system", "system_ext", "product", "cust"],
+    "merge_extra_partitions": true,
+    "debloat_globs": [],
+    "donor_presets": [
+      {
+        "label": "Honor (ser, MagicOS 10 A16 Dump)",
+        "source": "git+https://dumps.tadiphone.dev/dumps/honor/ser.git#magic-user-16-BP2A.250605.031.A2-eng.root-test-keys--SER-LGRP7-ENT-10.0.0.517"
+      }
+    ],
+    "devices": {
+      "RMX2170": {
+        "name": "Realme 7 Pro",
+        "codename": "RMX2170",
+        "default_base_rom": "evolution",
+        "default_base_ver": "16",
+        "super_size": 8476688384,
+        "group_name": "qti_dynamic_partitions",
+        "group_size": 8472494080,
+        "density": 440
+      }
+    }
+  }
+}

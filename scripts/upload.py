@@ -88,13 +88,14 @@ def main() -> None:
 
     explicit_type = ""
     extra_start = 2
-    if len(filtered_args) > 2 and filtered_args[2].lower() in ("rom", "recovery", "kernel", "port"):
+    if len(filtered_args) > 2 and filtered_args[2].lower() in ("rom", "recovery", "kernel", "port", "port-rom"):
         explicit_type = filtered_args[2].lower()
         extra_start = 3
 
     build_type = explicit_type or (
         "recovery" if any(k in remote_subdir.lower() for k in ("recovery", "twrp", "orangefox", "ofrp"))
-        else ("port" if any(k in remote_subdir.lower() for k in ("port", "ubuntu", "sailfish", "halium", "hybris")) else "rom")
+        else ("port-rom" if "port-rom" in remote_subdir.lower()
+              else ("port" if any(k in remote_subdir.lower() for k in ("port", "ubuntu", "sailfish", "halium", "hybris")) else "rom"))
     )
     raw_inputs = [target_arg] + filtered_args[extra_start:]
 

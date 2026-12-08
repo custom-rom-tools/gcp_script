@@ -68,7 +68,15 @@
       "type": "pd-balanced",
       "device_name": "rom-port",
       "default_mount": "/mnt/port",
-      "role": "Dedicated Linux Port Storage (/mnt/port)"
+      "role": "Dedicated Linux OS Storage (/mnt/port)"
+    },
+    "port_rom": {
+      "name": "gcp-port-rom-disk",
+      "size_gb": 350,
+      "type": "pd-balanced",
+      "device_name": "rom-port-rom",
+      "default_mount": "/mnt/port-rom",
+      "role": "Dedicated Port ROM Kitchen Storage (/mnt/port-rom)"
     },
     "boot": {
       "size_gb": 30,

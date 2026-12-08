@@ -123,9 +123,9 @@ def get_work_folder(cfg_name: str, key: str, version: str | None = None) -> str 
 
 
 def get_configured_workspaces() -> set[str]:
-    """Return every configured work_dir across rom.json, recovery.json, kernel.json, and port.json."""
+    """Return every configured work_dir across rom, recovery, kernel, port, and oem_port configs."""
     workspaces: set[str] = set()
-    for cfg_name in ("rom.json", "recovery.json", "kernel.json", "port.json"):
+    for cfg_name in ("rom.json", "recovery.json", "kernel.json", "port.json", "oem_port.json"):
         try:
             data = load_config(cfg_name)
         except Exception:
@@ -200,6 +200,13 @@ def get_device_label_map() -> dict[str, str]:
         pass
     try:
         for entry in load_config("port.json").values():
+            for dev, dcfg in (entry.get("devices") or {}).items():
+                if dev not in labels and isinstance(dcfg, dict) and dcfg.get("codename"):
+                    labels[dev] = str(dcfg["codename"])
+    except Exception:
+        pass
+    try:
+        for entry in load_config("oem_port.json").values():
             for dev, dcfg in (entry.get("devices") or {}).items():
                 if dev not in labels and isinstance(dcfg, dict) and dcfg.get("codename"):
                     labels[dev] = str(dcfg["codename"])

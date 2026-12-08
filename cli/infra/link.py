@@ -81,7 +81,7 @@ def sync_links_from_vm(vm: dict) -> list[str]:
         cmd = (
             "for f in ~/.upload_links.log /mnt/rom/.upload_links.log "
             "/mnt/recovery/.upload_links.log /mnt/kernel/.upload_links.log "
-            "/mnt/port/.upload_links.log /tmp/.upload_links.log; do "
+            "/mnt/port/.upload_links.log /mnt/port-rom/.upload_links.log /tmp/.upload_links.log; do "
             "  [ -s \"$f\" ] && cat \"$f\"; "
             "done 2>/dev/null"
         )
@@ -103,7 +103,7 @@ def sync_links_from_vm(vm: dict) -> list[str]:
         b64 = base64.b64encode(payload.encode("utf-8")).decode("ascii")
         update_cmd = (
             f"printf '%s' '{b64}' | base64 -d > ~/.upload_links.log; "
-            "for d in /mnt/rom /mnt/recovery /mnt/kernel /mnt/port /tmp; do "
+            "for d in /mnt/rom /mnt/recovery /mnt/kernel /mnt/port /mnt/port-rom /tmp; do "
             "  [ -d \"$d\" ] && [ -w \"$d\" ] && cp -f ~/.upload_links.log \"$d/.upload_links.log\" 2>/dev/null || true; "
             "done"
         )
