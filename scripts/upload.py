@@ -28,6 +28,7 @@ for _p in (
         sys.path.append(_p)
 
 from shared.config import env_truthy, find_repo_root, load_env_files  # noqa: E402
+from shared.notify import notify_upload_result  # noqa: E402
 from uploader.discover import (  # noqa: E402
     find_companions,
     normalize_recovery_artifact,
@@ -144,6 +145,8 @@ def main() -> None:
         print("\n>>> [GOFILE] Skipped (not enabled for this build).")
 
     record_links(uploaded_links, remote_subdir)
+    if uploaded_links and not env_truthy("GCP_FARM_NOTIFY_HANDLED", False):
+        notify_upload_result(remote_subdir, uploaded_links, files)
     print("\nUpload complete.")
 
 

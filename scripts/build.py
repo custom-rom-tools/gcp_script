@@ -13,6 +13,7 @@ Delegates to isolated per-target builders under ``scripts/builders/``:
 from __future__ import annotations
 
 import argparse
+import os
 import re
 import subprocess
 import sys
@@ -33,6 +34,7 @@ for _p in (
         sys.path.append(_p)
 
 from builders.common import banner, env_truthy, get_new_upload_links, get_recorded_upload_links, load_env  # noqa: E402
+from shared.notify import notify_build_result, notify_build_start  # noqa: E402
 from builders.kernel import run_cli as run_kernel_cli  # noqa: E402
 from builders.linux import run_cli as run_linux_cli  # noqa: E402
 from builders.port_rom import run_cli as run_port_rom_cli  # noqa: E402
@@ -118,6 +120,7 @@ def maybe_shutdown(failures: list[str], args: argparse.Namespace) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
+    start_ts = time.monotonic()
     load_env()
     args = parse_args(argv if argv is not None else sys.argv[1:])
     sf_upload, gofile_upload = upload_preferences(args)
@@ -130,8 +133,15 @@ def main(argv: list[str] | None = None) -> int:
         print("Error: specify exactly one of --rom, --recovery, --kernel, --linux, or --port-rom.")
         return 2
 
+    os.environ["GCP_FARM_NOTIFY_HANDLED"] = "1"
+    flag, runner_fn = selected[0]
+    target_desc = f"--{flag.replace('_', '-')} {getattr(args, flag)}"
+    if args.dev:
+        target_desc += f" --dev {args.dev}"
+    if not args.dry_run:
+        notify_build_start(target_desc)
+
     try:
-        _flag, runner_fn = selected[0]
         successes, failures, status = runner_fn(args, sf_upload, gofile_upload)
         if isinstance(status, int) and not isinstance(status, bool):
             return status
@@ -147,8 +157,16 @@ def main(argv: list[str] | None = None) -> int:
         print(f"\n>>> [ERROR] {exc}")
         failures.append(str(exc))
 
-    rc = report_summary(successes, failures, upload_links=get_new_upload_links(initial_links))
+    new_links = get_new_upload_links(initial_links)
+    rc = report_summary(successes, failures, upload_links=new_links)
     if not args.dry_run:
+        notify_build_result(
+            successes,
+            failures,
+            upload_links=new_links,
+            duration_secs=time.monotonic() - start_ts,
+            target_desc=target_desc,
+        )
         maybe_shutdown(failures, args)
     return rc
 

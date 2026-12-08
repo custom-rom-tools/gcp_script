@@ -119,10 +119,11 @@ def run_tools_menu(vm: dict) -> None:
         print(f"   {GREEN}5){NC} Configure Dummy Git Identity")
         print(f"   {GREEN}6){NC} Configure Google Source Auth (.gitcookies)")
         print(f"   {GREEN}7){NC} Change VM Timezone (IST / UTC / Custom)")
+        print(f"   {GREEN}8){NC} Test Telegram / Discord Notifications (.env)")
         print(f"\n   {CYAN}0){NC} Back   {RED}q){NC} Quit")
         print_divider()
 
-        choice = read_input(" Select option [0-7, q, default: 0]: ").strip().lower() or "0"
+        choice = read_input(" Select option [0-8, q, default: 0]: ").strip().lower() or "0"
         if choice == "0":
             return
         if choice == "1":
@@ -149,6 +150,12 @@ def run_tools_menu(vm: dict) -> None:
             submenu_gitcookies(vm)
         elif choice == "7":
             submenu_timezone(vm)
+        elif choice == "8":
+            from shared import notify
+            clear_screen()
+            print_header("TEST TELEGRAM / DISCORD NOTIFICATIONS", vm["instance"])
+            notify.main(["--test"])
+            pause()
         else:
             print(f"{RED}Invalid choice.{NC}")
             pause()
