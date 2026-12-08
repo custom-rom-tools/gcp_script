@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import argparse
 
+from shared.config import env_truthy
+
 from cli.targets import android, kernel, linux, port_rom, recovery
 
 TARGET_MODULES = {
@@ -16,9 +18,6 @@ TARGET_MODULES = {
 
 _TARGET_ALIASES = {
     "port-rom": "port_rom",
-    "oem-port": "port_rom",
-    "oem_port": "port_rom",
-    "port": "linux",
 }
 
 DOWNLOAD_SPECS: dict[str, dict] = {"log": {"label": "Build Log"}}
@@ -29,21 +28,24 @@ ARTIFACT_NAMES: dict[str, str] = {k: v["label"] for k, v in DOWNLOAD_SPECS.items
 
 
 def add_upload_args(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--sf", action="store_true", help="Upload to SourceForge")
+    parser.add_argument("--sf", action="store_true", default=None, help="Upload to SourceForge")
     parser.add_argument("--no-sf", action="store_true", help="Do not upload to SourceForge")
-    parser.add_argument("--gofile", action="store_true", default=True, help="Upload to Gofile.io")
+    parser.add_argument("--gofile", action="store_true", default=None, help="Upload to Gofile.io")
     parser.add_argument("--no-gofile", action="store_true", help="Do not upload to Gofile.io")
-    parser.add_argument("--shutdown", action="store_true", help="Power off VM when done")
+    parser.add_argument("--shutdown", action="store_true", default=None, help="Power off VM when done")
     parser.add_argument("--no-shutdown", action="store_true", help="Keep VM alive when done")
     parser.add_argument("--format", action="store_true", help="Wipe and format disk before starting")
     parser.add_argument("--detach", action="store_true", help="Launch build without attaching live tmux")
 
 
 def dispatch_options(args: argparse.Namespace) -> dict:
+    sf_default = env_truthy("DEFAULT_SF_UPLOAD", False)
+    gofile_default = env_truthy("DEFAULT_GOFILE_UPLOAD", True)
+    shutdown_default = env_truthy("DEFAULT_AUTO_SHUTDOWN", True)
     return {
-        "sf_upload": bool(args.sf) and not args.no_sf,
-        "gofile_upload": not bool(args.no_gofile),
-        "auto_shutdown": bool(args.shutdown) and not args.no_shutdown,
+        "sf_upload": False if args.no_sf else (True if args.sf else sf_default),
+        "gofile_upload": False if args.no_gofile else (True if args.gofile else gofile_default),
+        "auto_shutdown": False if args.no_shutdown else (True if args.shutdown else shutdown_default),
         "format_disk": bool(args.format),
         "attach_live": not bool(args.detach),
     }

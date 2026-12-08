@@ -258,7 +258,6 @@ cli/
     storage_menu.py   Disk & swap management UI
     setup_menu.py     VM provisioning & key/env setup UI
     vm_menu.py        Cluster VM selector & lifecycle UI
-    build_menu.py     Backwards-compatible re-export shim to cli/targets/
   infra/              VM/SSH, disk, download, runner, monitor, billing, link, swap
 
 scripts/

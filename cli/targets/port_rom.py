@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 
 from cli.infra.disk import resolve_build_disk
@@ -12,11 +13,11 @@ from cli.ui.prompts import (
     clear_screen, pause, print_divider, print_header,
     prompt_build_options, prompt_build_variant, prompt_simple_device, read_input,
 )
-from shared.config import get_display_name, load_config, resolve_entry
+from shared.config import DEVICE_ORDER, get_display_name, load_config, resolve_entry
 
 
-CLI_COMMANDS = ("port-rom", "port_rom", "oem-port", "oxygenos", "coloros", "realmeui", "hyperos", "oneui", "nothingos", "originos", "pixel", "helloui", "magicos")
-FORCED_COMMANDS = CLI_COMMANDS[3:]
+CLI_COMMANDS = ("port-rom", "port_rom", "oxygenos", "coloros", "realmeui", "hyperos", "oneui", "nothingos", "originos", "pixel", "helloui", "magicos")
+FORCED_COMMANDS = CLI_COMMANDS[2:]
 
 DOWNLOAD_SPECS = {
     "port_rom": {
@@ -103,7 +104,7 @@ def _run_port_rom_build(vm: dict, oem_key: str, oem_cfg: dict, device: str) -> N
     variant = prompt_build_variant(default=oem_cfg.get("default_variant", "userdebug"))
     if not variant:
         return
-    opts = prompt_build_options(default_shutdown=False)
+    opts = prompt_build_options()
     if opts is None:
         return
 
@@ -151,9 +152,6 @@ def submenu_port_rom_builds(vm: dict) -> None:
             pause()
 
 
-submenu_oem_port_builds = submenu_port_rom_builds
-
-
 def runner_spec(
     vm: dict,
     *,
@@ -190,9 +188,11 @@ def run_cli(vm: dict, add_upload_args, dispatch_options, forced_oem: str = "") -
     default_oem = next(iter(oem_data), "oxygenos")
     all_oems = ", ".join(oem_data)
 
+    default_dev = DEVICE_ORDER[0] if DEVICE_ORDER else "RMX2170"
+
     parser = argparse.ArgumentParser(prog="./gcp_menu.sh port-rom")
     parser.add_argument("--rom", "--oem", default=forced_oem or default_oem, help=f"Port ROM ({all_oems})")
-    parser.add_argument("--dev", "--device", default="RMX2170", help="Target device (RMX2170)")
+    parser.add_argument("--dev", "--device", default=default_dev, help=f"Target device ({default_dev})")
     parser.add_argument("--type", "--variant", default="", help="Variant: userdebug, user, eng")
     parser.add_argument("--donor", default="auto", help="Donor A16 preset/URL/path (default: auto)")
     parser.add_argument("--base", default="auto", help="RMX2170 A16 base ROM key/zip/dir (default: auto)")
@@ -205,7 +205,7 @@ def run_cli(vm: dict, add_upload_args, dispatch_options, forced_oem: str = "") -
     except KeyError:
         sys.exit(f"Unknown Port ROM '{args.rom}'. Choose from: {all_oems}")
     cfg = oem_data[o_key]
-    variant = args.type or cfg.get("default_variant", "userdebug")
+    variant = args.type or os.environ.get("BUILD_VARIANT", "").strip().lower() or cfg.get("default_variant", "userdebug")
     dispatch_build(
         vm=vm, target_type="port_rom", name=o_key, version="16",
         device=args.dev, variant=variant, donor_input=args.donor,

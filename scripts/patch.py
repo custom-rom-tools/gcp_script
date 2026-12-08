@@ -5,6 +5,8 @@ Automatically discovers and applies .patch / .diff files from patches/<target>/
 before building.
 """
 
+from __future__ import annotations
+
 import argparse
 import os
 import re
@@ -173,33 +175,6 @@ def apply_patch_file(work_dir: Path, patch_file: Path) -> bool:
     return False
 
 
-def fallback_text_interpolator_fix(work_dir: Path) -> bool:
-    """Safe inline regex fallback for TextInterpolator if patch application had line drift."""
-    patched = False
-    import re
-    candidates = list(work_dir.glob("frameworks/base/**/TextInterpolator.kt"))
-    for file_path in candidates:
-        if not file_path.is_file():
-            continue
-        try:
-            content = file_path.read_text(encoding="utf-8", errors="ignore")
-            if "if (baseGlyphId != targetGlyphId)" in content:
-                print(f">>> [PATCH] TextInterpolator already patched with bypass in {file_path.name}")
-                return True
-            pattern = re.compile(
-                r'require\s*\(\s*baseGlyphId\s*==\s*targetGlyphId\s*\)\s*\{[^}]*\}',
-                re.MULTILINE,
-            )
-            if pattern.search(content):
-                content = pattern.sub('if (baseGlyphId != targetGlyphId) {\n                return\n            }', content)
-                file_path.write_text(content, encoding="utf-8")
-                print(f">>> [PATCH] Fallback: regex patched TextInterpolator in {file_path.name}")
-                patched = True
-        except Exception as e:
-            print(f">>> [WARN] Fallback exception on {file_path.name}: {e}")
-    return patched
-
-
 def _ensure_shared_import_path() -> None:
     for root in (Path(__file__).resolve().parent.parent, Path.home() / ".gcp_farm", Path("/tmp")):
         if str(root) not in sys.path:
@@ -297,10 +272,7 @@ def main() -> int:
 
     print(f">>> [PATCH] Found {len(patch_files)} patch(es) to process from {patches_root.name}:")
     for pf in patch_files:
-        ok = apply_patch_file(work_dir, pf)
-        # Extra resilience: if TextInterpolator patch failed to apply via git, invoke fallback
-        if not ok and "textinterpolator" in pf.name.lower():
-            fallback_text_interpolator_fix(work_dir)
+        apply_patch_file(work_dir, pf)
 
     print(">>> [PATCH] All patches processed. Source tree is ready for build.")
     return 0

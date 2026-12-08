@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 
 from cli.infra.disk import resolve_build_disk
@@ -12,10 +13,9 @@ from cli.ui.prompts import (
     clear_screen, pause, print_divider, print_header,
     prompt_build_options, prompt_build_variant, prompt_simple_device, read_input,
 )
-from shared.config import get_display_name, load_config, resolve_entry
+from shared.config import DEVICE_ORDER, get_display_name, load_config, resolve_entry
 
-
-CLI_COMMANDS = ("linux", "port", "build-linux", "build-port", "ubuntu", "sailfish", "halium", "hybris")
+CLI_COMMANDS = ("linux", "build-linux", "ubuntu", "sailfish", "halium", "hybris")
 FORCED_COMMANDS = ("ubuntu", "sailfish", "halium", "hybris")
 
 DOWNLOAD_SPECS = {
@@ -70,7 +70,7 @@ def _run_linux_build(vm: dict, linux_key: str, label: str, device: str) -> None:
     variant = prompt_build_variant(default=default_var)
     if not variant:
         return
-    opts = prompt_build_options(default_shutdown=False)
+    opts = prompt_build_options()
     if opts is None:
         return
 
@@ -128,9 +128,6 @@ def submenu_linux_builds(vm: dict) -> None:
             pause()
 
 
-submenu_port_builds = submenu_linux_builds
-
-
 def submenu_download_linux(vm: dict, download_fn) -> None:
     while True:
         clear_screen()
@@ -184,10 +181,11 @@ def runner_spec(
 def run_cli(vm: dict, add_upload_args, dispatch_options, forced_target: str = "") -> None:
     linux_data = load_config("linux")
     default_linux = next(iter(linux_data), "ubuntu")
+    default_dev = DEVICE_ORDER[0] if DEVICE_ORDER else "RMX2170"
 
     parser = argparse.ArgumentParser(prog="./gcp_menu.sh linux")
-    parser.add_argument("--linux", "--port", "--os", dest="linux", default=forced_target or default_linux, help="Linux OS target: ubuntu, sailfish, all")
-    parser.add_argument("--dev", "--device", default="RMX2170", help="Target device (RMX2170)")
+    parser.add_argument("--linux", "--os", dest="linux", default=forced_target or default_linux, help="Linux OS target: ubuntu, sailfish, all")
+    parser.add_argument("--dev", "--device", default=default_dev, help=f"Target device ({default_dev})")
     parser.add_argument("--type", "--variant", default="", help="Variant: userdebug, user, eng")
     add_upload_args(parser)
     args = parser.parse_args(sys.argv[2:])
@@ -200,7 +198,7 @@ def run_cli(vm: dict, add_upload_args, dispatch_options, forced_target: str = ""
             sys.exit(f"Unknown Linux OS '{args.linux}'. Choose from: {', '.join(linux_data)}, all")
 
     cfg = linux_data.get(l_key, linux_data.get(default_linux, {}))
-    variant = args.type or cfg.get("default_variant", "userdebug")
+    variant = args.type or os.environ.get("BUILD_VARIANT", "").strip().lower() or cfg.get("default_variant", "userdebug")
     dispatch_build(
         vm=vm, target_type="linux", name=l_key, version="",
         device=args.dev, variant=variant, **dispatch_options(args),

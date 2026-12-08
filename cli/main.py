@@ -34,7 +34,6 @@ from cli.targets import linux as target_linux  # noqa: E402
 from cli.targets import port_rom as target_port_rom  # noqa: E402
 from cli.targets import recovery as target_recovery  # noqa: E402
 from cli.ui import (  # noqa: E402
-    build_menu,
     ops_menu,
     prompts,
     setup_menu,
@@ -50,7 +49,7 @@ def reload_all() -> None:
         shared_config,
         gcloud, ssh, vm_svc, disk, swap, monitor, download, link, billing, tool, runner,
         prompts, target_android, target_port_rom, target_linux, target_kernel, target_recovery,
-        cli_targets, build_menu, vm_menu, storage_menu, ops_menu, setup_menu,
+        cli_targets, vm_menu, storage_menu, ops_menu, setup_menu,
     ):
         importlib.reload(module)
 
@@ -174,7 +173,7 @@ def _print_help() -> None:
     print("  ./gcp_menu.sh port-rom                Port A16 OEM ROM (oos/cos/rui/hyperos/oneui/nos/origin/pixel/moto/magic)")
     print("  ./gcp_menu.sh recovery                Build a recovery (defaults: ofrp/sm7125)")
     print("  ./gcp_menu.sh kernel                  Build standalone kernel zip (defaults: A16/sm7125)")
-    print("  ./gcp_menu.sh linux | port            Build Linux OS (ubuntu / sailfish / all)")
+    print("  ./gcp_menu.sh linux                   Build Linux OS (ubuntu / sailfish / all)")
     print("  ./gcp_menu.sh start | stop | restart | status")
     print("  ./gcp_menu.sh ssh                     Open an SSH shell on the VM")
     print("  ./gcp_menu.sh tmux                    Attach to the live build session")
@@ -195,6 +194,8 @@ def _print_help() -> None:
 
 def main() -> None:
     """Entrypoint for both interactive menu and headless CLI flags."""
+    gcloud.load_local_env()
+
     if len(sys.argv) == 1:
         active_vm = vm_menu.run_cluster_menu()
         if active_vm and active_vm.get("instance"):
@@ -279,7 +280,8 @@ def main() -> None:
     elif command in ("upload-env", "env"):
         tool.upload_env_file(vm, sys.argv[2] if len(sys.argv) > 2 else ".env")
     elif command in ("upload-key", "key"):
-        tool.upload_sf_key(vm, sys.argv[2] if len(sys.argv) > 2 else "~/.ssh/sf_key")
+        default_key = os.environ.get("SF_KEY_PATH", "").strip() or "~/.ssh/sf_key"
+        tool.upload_sf_key(vm, sys.argv[2] if len(sys.argv) > 2 else default_key)
     elif command in ("git-config", "dummy-git"):
         tool.configure_dummy_git(vm)
     elif command in ("timezone", "tz"):
@@ -303,8 +305,8 @@ def main() -> None:
         monitor.scan_log_for_errors(vm)
     elif command in ("stop-build", "kill", "cancel-build"):
         monitor.stop_active_build(vm)
-    elif command in ("download-rom", "download-port-rom", "download-recovery", "download-kernel", "download-linux", "download-port", "download-log"):
-        if command in ("download-linux", "download-port"):
+    elif command in ("download-rom", "download-port-rom", "download-recovery", "download-kernel", "download-linux", "download-log"):
+        if command == "download-linux":
             os_filter = ""
             rest = sys.argv[2:]
             for idx, arg in enumerate(rest):

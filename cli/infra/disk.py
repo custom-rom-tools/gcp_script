@@ -3,92 +3,65 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import shlex
 import time
 from typing import Callable
 
-from cli.infra.gcloud import REPO_ROOT, invalidate_vm_cache, run_gcloud
+from cli.infra.gcloud import REPO_ROOT, invalidate_vm_cache, load_local_env, run_gcloud
 from cli.infra.ssh import is_vm_running, vm_exec
 from cli.infra.vm import ensure_vm_online, get_vm_info, start_vm_with_failover
 from shared.config import load_config
 
-GENERAL_DISK = "gcp-general-disk"
-GENERAL_DEV_NAME = "rom-general"
 BOOT_DISK_MARKERS = ("gcp-boot-ccache-disk",)
-
-DISK_ROLES = {
-    "rom": ("gcp-rom-disk", "rom-disk", "/mnt/rom", 500),
-    "a16": ("gcp-rom-a16-disk", "rom-a16", "/mnt/rom", 500),
-    "a17": ("gcp-rom-a17-disk", "rom-a17", "/mnt/rom", 500),
-    "recovery": ("gcp-recovery-disk", "rom-recovery", "/mnt/recovery", 300),
-    "rec": ("gcp-recovery-disk", "rom-recovery", "/mnt/recovery", 300),
-    "kernel": ("gcp-kernel-disk", "rom-kernel", "/mnt/kernel", 100),
-    "kern": ("gcp-kernel-disk", "rom-kernel", "/mnt/kernel", 100),
-    "linux": ("gcp-linux-disk", "rom-linux", "/mnt/linux", 350),
-    "port": ("gcp-linux-disk", "rom-linux", "/mnt/linux", 350),
-    "halium": ("gcp-linux-disk", "rom-linux", "/mnt/linux", 350),
-    "hybris": ("gcp-linux-disk", "rom-linux", "/mnt/linux", 350),
-    "port_rom": ("gcp-port-rom-disk", "rom-port-rom", "/mnt/port_rom", 350),
-    "port-rom": ("gcp-port-rom-disk", "rom-port-rom", "/mnt/port_rom", 350),
-    "oem-port": ("gcp-port-rom-disk", "rom-port-rom", "/mnt/port_rom", 350),
-    "general": (GENERAL_DISK, GENERAL_DEV_NAME, "/mnt/rom", 500),
-    "shared": (GENERAL_DISK, GENERAL_DEV_NAME, "/mnt/rom", 500),
-}
 
 _DISKS_CACHE: dict[str, tuple[float, list[dict]]] = {}
 _MOUNT_CACHE: dict[str, tuple[float, dict]] = {}
 
 
 def load_disk_presets() -> dict:
-    fallback = {
-        "general": {"name": GENERAL_DISK, "size_gb": 500, "type": "pd-balanced", "device_name": GENERAL_DEV_NAME, "default_mount": "/mnt/rom", "is_general": True},
-        "rom": {"name": "gcp-rom-disk", "size_gb": 500, "type": "pd-balanced", "device_name": "rom-disk", "default_mount": "/mnt/rom", "is_general": False},
-        "a16": {"name": "gcp-rom-a16-disk", "size_gb": 500, "type": "pd-balanced", "device_name": "rom-a16", "default_mount": "/mnt/rom", "is_general": False},
-        "a17": {"name": "gcp-rom-a17-disk", "size_gb": 500, "type": "pd-balanced", "device_name": "rom-a17", "default_mount": "/mnt/rom", "is_general": False},
-        "recovery": {"name": "gcp-recovery-disk", "size_gb": 300, "type": "pd-balanced", "device_name": "rom-recovery", "default_mount": "/mnt/recovery", "is_general": False},
-        "kernel": {"name": "gcp-kernel-disk", "size_gb": 100, "type": "pd-balanced", "device_name": "rom-kernel", "default_mount": "/mnt/kernel", "is_general": False},
-        "linux": {"name": "gcp-linux-disk", "size_gb": 350, "type": "pd-balanced", "device_name": "rom-linux", "default_mount": "/mnt/linux", "is_general": False},
-        "port_rom": {"name": "gcp-port-rom-disk", "size_gb": 350, "type": "pd-balanced", "device_name": "rom-port-rom", "default_mount": "/mnt/port_rom", "is_general": False},
-    }
-    try:
-        disks = load_config("vm_preset").get("disks", {})
-        presets = {}
-        for key, role_key, default_dev, default_mp, default_size in (
-            ("general", "general", GENERAL_DEV_NAME, "/mnt/rom", 500),
-            ("rom", "rom", "rom-disk", "/mnt/rom", 500),
-            ("a16", "rom_a16", "rom-a16", "/mnt/rom", 500),
-            ("a17", "rom_a17", "rom-a17", "/mnt/rom", 500),
-            ("recovery", "recovery", "rom-recovery", "/mnt/recovery", 300),
-            ("kernel", "kernel", "rom-kernel", "/mnt/kernel", 100),
-            ("linux", "linux", "rom-linux", "/mnt/linux", 350),
-            ("port_rom", "port_rom", "rom-port-rom", "/mnt/port_rom", 350),
-        ):
-            cfg = disks.get(role_key, {})
-            presets[key] = {
-                "name": cfg.get("name", fallback[key]["name"]),
-                "size_gb": int(cfg.get("size_gb", default_size)),
-                "type": cfg.get("type", "pd-balanced"),
-                "device_name": cfg.get("device_name", default_dev),
-                "default_mount": cfg.get("default_mount", default_mp),
-                "is_general": key == "general",
-            }
-        return presets
-    except Exception:
-        return fallback
+    """Load disk presets strictly from configs/vm_preset.json."""
+    load_local_env()
+    disks = load_config("vm_preset")["disks"]
+    key_map = (
+        ("general", "general"),
+        ("rom", "rom"),
+        ("a16", "rom_a16"),
+        ("a17", "rom_a17"),
+        ("recovery", "recovery"),
+        ("kernel", "kernel"),
+        ("linux", "linux"),
+        ("port_rom", "port_rom"),
+    )
+    presets = {}
+    for preset_key, json_key in key_map:
+        cfg = disks[json_key]
+        presets[preset_key] = {
+            "name": cfg["name"],
+            "size_gb": int(cfg["size_gb"]),
+            "type": cfg["type"],
+            "device_name": cfg["device_name"],
+            "default_mount": cfg["default_mount"],
+            "role": cfg.get("role", ""),
+            "is_general": preset_key == "general",
+        }
+    return presets
 
 
 DISK_PRESETS = load_disk_presets()
+GENERAL_DISK = DISK_PRESETS["general"]["name"]
+GENERAL_DEV_NAME = DISK_PRESETS["general"]["device_name"]
 
 
 def _port_rom_aliases() -> tuple[str, ...]:
     from shared.config import load_port_rom_names
-    return ("port_rom", "port-rom", "oem-port", "oem_port", *load_port_rom_names())
+    return ("port_rom", "port-rom", *load_port_rom_names())
 
 
 def _port_rom_canonical_tokens() -> tuple[str, ...]:
     from shared.config import load_port_rom_keys
-    return ("port_rom", "port-rom", "oem-port", "oem_port", *(k for k in load_port_rom_keys() if k != "pixel"))
+    return ("port_rom", "port-rom", *(k for k in load_port_rom_keys() if k != "pixel"))
 
 
 def normalize_disk_name(target_disk: str, vm: dict | None = None) -> str:
@@ -104,7 +77,7 @@ def normalize_disk_name(target_disk: str, vm: dict | None = None) -> str:
         return DISK_PRESETS["kernel"]["name"]
     if lower in _port_rom_aliases():
         return DISK_PRESETS["port_rom"]["name"]
-    if lower in ("linux", "port", "halium", "hybris", "ubuntu", "sailfish", "ut", "sfos"):
+    if lower in ("linux", "halium", "hybris", "ubuntu", "sailfish", "ut", "sfos"):
         return DISK_PRESETS["linux"]["name"]
     if lower in ("general", "shared", "gcp-general"):
         return (vm or {}).get("general_disk") or GENERAL_DISK
@@ -151,17 +124,17 @@ def get_disk_meta(target_disk: str, vm: dict | None = None) -> dict:
             "is_general": False, "role": "port_rom",
         }
 
-    linux_preset = DISK_PRESETS.get("linux", {})
+    linux_preset = DISK_PRESETS["linux"]
     if (
-        lower in (linux_preset.get("name", "gcp-linux-disk").lower(), "gcp-port-disk")
-        or bool(tokens & {"linux", "port"})
+        lower == linux_preset["name"].lower()
+        or "linux" in tokens
         or any(k in lower for k in ("halium", "hybris", "ubuntu", "sailfish", "linux"))
     ):
         return {
-            "name": disk_name, "device_name": linux_preset.get("device_name", "rom-linux"),
-            "default_mount": "/mnt/linux", "size_gb": linux_preset.get("size_gb", 350),
-            "disk_type": linux_preset.get("type", "pd-balanced"),
-            "description": "Dedicated 350GB storage for Linux OS builds (/mnt/linux)",
+            "name": disk_name, "device_name": linux_preset["device_name"],
+            "default_mount": linux_preset["default_mount"], "size_gb": linux_preset["size_gb"],
+            "disk_type": linux_preset["type"],
+            "description": f"Dedicated {linux_preset['size_gb']}GB storage for Linux OS builds ({linux_preset['default_mount']})",
             "is_general": False, "role": "linux",
         }
 
@@ -293,7 +266,7 @@ def resolve_build_disk(vm: dict, target_category: str) -> dict:
         (("kernel", "kern", "atoll", "standalone-kernel"), DISK_PRESETS["kernel"]["name"], "/mnt/kernel", "specific", "shared-kernel"),
         (("recovery", "rec", "ofrp", "twrp"), DISK_PRESETS["recovery"]["name"], "/mnt/recovery", "specific", "shared-recovery"),
         (_port_rom_aliases(), DISK_PRESETS["port_rom"]["name"], "/mnt/port_rom", "specific", "shared-port-rom"),
-        (("linux", "port", "halium", "hybris", "ubuntu", "sailfish", "ut", "sfos"), DISK_PRESETS["linux"]["name"], "/mnt/linux", "specific", "shared-linux"),
+        (("linux", "halium", "hybris", "ubuntu", "sailfish", "ut", "sfos"), DISK_PRESETS["linux"]["name"], "/mnt/linux", "specific", "shared-linux"),
     )
     specific, mount_point, mode, shared_mode = DISK_PRESETS.get("rom", {}).get("name", "gcp-rom-disk"), "/mnt/rom", "rom", None
     for keys, preset_disk, mp, primary_mode, fallback_mode in category_map:

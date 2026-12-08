@@ -81,7 +81,7 @@ def sync_links_from_vm(vm: dict) -> list[str]:
         cmd = (
             "for f in ~/.upload_links.log /mnt/rom/.upload_links.log "
             "/mnt/recovery/.upload_links.log /mnt/kernel/.upload_links.log "
-            "/mnt/linux/.upload_links.log /mnt/port_rom/.upload_links.log /mnt/port/.upload_links.log /mnt/port-rom/.upload_links.log /tmp/.upload_links.log; do "
+            "/mnt/linux/.upload_links.log /mnt/port_rom/.upload_links.log /tmp/.upload_links.log; do "
             "  [ -s \"$f\" ] && cat \"$f\"; "
             "done 2>/dev/null"
         )

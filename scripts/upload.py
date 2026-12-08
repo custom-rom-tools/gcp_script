@@ -27,6 +27,7 @@ for _p in (
     if _p not in sys.path:
         sys.path.append(_p)
 
+from shared.config import env_truthy, find_repo_root, load_env_files  # noqa: E402
 from uploader.discover import (  # noqa: E402
     find_companions,
     normalize_recovery_artifact,
@@ -59,6 +60,8 @@ __all__ = [
 
 
 def main() -> None:
+    repo_root = find_repo_root()
+    load_env_files((Path.home() / ".build_env", repo_root / ".env", Path.cwd() / ".env"))
     args = sys.argv[1:]
     do_sf: bool | None = None
     do_gofile: bool | None = None
@@ -88,21 +91,21 @@ def main() -> None:
 
     explicit_type = ""
     extra_start = 2
-    if len(filtered_args) > 2 and filtered_args[2].lower() in ("rom", "recovery", "kernel", "linux", "port", "port_rom", "port-rom"):
+    if len(filtered_args) > 2 and filtered_args[2].lower() in ("rom", "recovery", "kernel", "linux", "port_rom", "port-rom"):
         explicit_type = filtered_args[2].lower()
         extra_start = 3
 
     if explicit_type:
-        build_type = explicit_type
+        build_type = "port_rom" if explicit_type == "port-rom" else explicit_type
     else:
         sub_lower = remote_subdir.lower()
         if any(k in sub_lower for k in ("recovery", "twrp", "orangefox", "ofrp")):
             build_type = "recovery"
         elif "kernel" in sub_lower:
             build_type = "kernel"
-        elif any(k in sub_lower for k in ("port_rom", "port-rom", "oem-port", "oem_port")):
+        elif any(k in sub_lower for k in ("port_rom", "port-rom")):
             build_type = "port_rom"
-        elif any(k in sub_lower for k in ("linux", "port", "ubuntu", "sailfish", "halium", "hybris")):
+        elif any(k in sub_lower for k in ("linux", "ubuntu", "sailfish", "halium", "hybris")):
             build_type = "linux"
         else:
             build_type = "rom"
@@ -121,9 +124,9 @@ def main() -> None:
             print(f" - {f.name} (error reading size: {exc})")
 
     if do_sf is None:
-        do_sf = os.environ.get("SF_UPLOAD", "").strip().lower() in ("1", "true", "yes", "on")
+        do_sf = env_truthy("DEFAULT_SF_UPLOAD", False)
     if do_gofile is None:
-        do_gofile = os.environ.get("SKIP_GOFILE", "").strip().lower() not in ("1", "true", "yes", "on")
+        do_gofile = env_truthy("DEFAULT_GOFILE_UPLOAD", True)
 
     uploaded_links: list[tuple[str, str, str]] = []
     if do_sf:

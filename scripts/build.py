@@ -54,8 +54,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--ver", "--version", default=None, help="Android version")
     parser.add_argument("--kernel", default=None, help="Kernel name (atoll)")
     parser.add_argument("--recovery", "--flavor", default=None, help="Recovery flavor: ofrp, twrp, all")
-    parser.add_argument("--linux", "--port", "--os", dest="linux", default=None, help="Linux OS target: ubuntu, sailfish, all")
-    parser.add_argument("--port-rom", "--oem-port", dest="port_rom", default=None, help="Port ROM key")
+    parser.add_argument("--linux", "--os", dest="linux", default=None, help="Linux OS target: ubuntu, sailfish, all")
+    parser.add_argument("--port-rom", dest="port_rom", default=None, help="Port ROM key")
     parser.add_argument("--donor", default="auto", help="Donor A16 preset/URL/path (for --port-rom, default: auto)")
     parser.add_argument("--base", default="auto", help="RMX2170 A16 base ROM key/zip/dir (for --port-rom, default: auto)")
     parser.add_argument("--enforcing", action="store_true", help="Keep SELinux enforcing on port-rom boot.img (default: permissive bring-up)")
@@ -73,13 +73,13 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
 
 
 def upload_preferences(args: argparse.Namespace) -> tuple[bool, bool]:
-    sf_upload = True if args.sf else (False if args.no_sf else env_truthy("SF_UPLOAD", False))
+    sf_upload = True if args.sf else (False if args.no_sf else env_truthy("DEFAULT_SF_UPLOAD", False))
     if args.no_gofile:
         gofile_upload = False
     elif args.gofile:
         gofile_upload = True
     else:
-        gofile_upload = not env_truthy("SKIP_GOFILE", False) and env_truthy("DEFAULT_GOFILE_UPLOAD", True)
+        gofile_upload = env_truthy("DEFAULT_GOFILE_UPLOAD", True)
     return sf_upload, gofile_upload
 
 
@@ -103,13 +103,14 @@ def report_summary(successes: list[str], failures: list[str], upload_links: list
     if links_to_display:
         print("\n Upload Links:")
         for raw_line in links_to_display:
-            print(f"  • {re.sub(r'^\\[\\d{4}-\\d{2}-\\d{2}[^\\]]+\\]\\s*', '', raw_line)}")
+            cleaned_line = re.sub(r"^\[\d{4}-\d{2}-\d{2}[^\]]+\]\s*", "", raw_line)
+            print(f"  • {cleaned_line}")
     banner("")
     return 1 if failures else 0
 
 
 def maybe_shutdown(failures: list[str], args: argparse.Namespace) -> None:
-    if failures or args.no_shutdown or not env_truthy("AUTO_SHUTDOWN", True):
+    if failures or args.no_shutdown or not env_truthy("DEFAULT_AUTO_SHUTDOWN", True):
         return
     print("\nAuto-shutdown enabled: Powering down VM in 10 seconds to stop billing...", flush=True)
     time.sleep(10)

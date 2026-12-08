@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import shlex
 import subprocess
@@ -16,6 +17,7 @@ from cli.infra.gcloud import (
     get_default_project,
     invalidate_vm_cache,
     load_local_env,
+    load_vm_preset,
     parse_gcloud_error,
     run_gcloud,
 )
@@ -23,28 +25,29 @@ from cli.infra.ssh import get_vm_ip, get_vm_state, is_vm_running, vm_exec, wait_
 
 ACTIVE_VM_FILE = Path.home() / ".gcp_active_vm"
 
-MACHINE_TYPES = [
-    "t2d-standard-16", "n2d-standard-16", "c2d-standard-16", "n2-standard-16", "c2-standard-16",
-    "c2d-standard-32", "n2-standard-32",
-    "t2d-standard-8", "n2d-standard-8", "c2d-standard-8",
-]
 
-MACHINE_TYPE_DETAILS = {
-    "t2d-standard-8":  ("~$0.338/hr", "AMD Milan budget"),
-    "n2d-standard-8":  ("~$0.349/hr", "AMD Rome balanced"),
-    "c2d-standard-8":  ("~$0.363/hr", "AMD Milan compute"),
-    "t2d-standard-16": ("~$0.675/hr", "AMD Milan Tau (Cheapest)"),
-    "n2d-standard-16": ("~$0.698/hr", "AMD Rome Balanced"),
-    "c2d-standard-16": ("~$0.726/hr", "AMD Milan Compute-Opt (Fastest)"),
-    "n2-standard-16":  ("~$0.778/hr", "Intel Ice Lake (High Quota)"),
-    "c2-standard-16":  ("~$0.835/hr", "Intel Cascade Lake (Fallback)"),
-    "c2d-standard-32": ("~$1.452/hr", "AMD Milan Compute-Opt (Fastest 32c)"),
-    "n2-standard-32":  ("~$1.556/hr", "Intel Ice Lake balanced 32c"),
-}
+def _load_vm_defaults() -> tuple[list[str], dict[str, tuple[str, str]], str, str, str]:
+    load_local_env()
+    preset = load_vm_preset()
+    machines: list[str] = []
+    details: dict[str, tuple[str, str]] = {}
+    for entry in preset.get("machine_types", []):
+        mtype = str(entry.get("type", "")).strip()
+        desc = str(entry.get("desc", "")).strip()
+        if not mtype:
+            continue
+        machines.append(mtype)
+        price_m = re.search(r"(~\$[\d.]+/hr)", desc)
+        price = price_m.group(1) if price_m else ""
+        note = re.sub(r"\s*~\$[\d.]+/hr", "", desc).strip(" ()")
+        details[mtype] = (price, note)
+    def_mt = preset["default_machine_type"]
+    def_zone = preset["default_zone"]
+    def_disk = preset["disks"]["general"]["name"]
+    return machines, details, def_mt, def_zone, def_disk
 
-DEFAULT_MACHINE_TYPE = "t2d-standard-16"
-DEFAULT_ZONE = "us-central1-a"
-DEFAULT_GENERAL_DISK = "gcp-general-disk"
+
+MACHINE_TYPES, MACHINE_TYPE_DETAILS, DEFAULT_MACHINE_TYPE, DEFAULT_ZONE, DEFAULT_GENERAL_DISK = _load_vm_defaults()
 
 
 def machine_type_core_count(machine_type: str) -> int | None:
@@ -320,7 +323,8 @@ def start_vm_with_failover(vm: dict, preferred_machine_type: str | None = None) 
                 print(f"\n ✔ Resources acquired! VM {vm['instance']} is RUNNING with {candidate}!")
                 invalidate_vm_cache(vm)
                 return wait_for_ssh(vm)
-            print(f"    ✖ Retry failed: {parse_gcloud_error(f'{retry.stdout}\\n{retry.stderr}', vm.get('zone', ''))}")
+            err_text = f"{retry.stdout}\n{retry.stderr}"
+            print(f"    ✖ Retry failed: {parse_gcloud_error(err_text, vm.get('zone', ''))}")
         if idx < len(candidates):
             print("    ➔ Trying the next machine type...\n")
 
@@ -552,32 +556,42 @@ def set_machine_type(vm: dict, new_type: str) -> bool:
     return True
 
 
-def create_new_vm(name: str, zone: str, machine_type: str, data_disk: str = "", project: str = "") -> dict | None:
-    """Create a VM with a 30GB standard boot disk and an optional data disk."""
+def create_new_vm(name: str, zone: str = "", machine_type: str = "", data_disk: str = "", project: str = "") -> dict | None:
+    """Create a VM with a standard boot disk and an optional data disk from configs/vm_preset.json."""
     target_project = project or get_default_project()
+    zone = zone or DEFAULT_ZONE
+    machine_type = machine_type or DEFAULT_MACHINE_TYPE
+    preset = load_vm_preset()
+    boot_cfg = preset.get("disks", {}).get("boot", {})
+    gen_cfg = preset.get("disks", {}).get("general", {})
+    boot_size = boot_cfg.get("size_gb", 30)
+    boot_type = boot_cfg.get("type", "pd-standard")
+    gen_size = gen_cfg.get("size_gb", 500)
+    gen_type = gen_cfg.get("type", "pd-balanced")
+    gen_dev = gen_cfg.get("device_name", "rom-general")
     proj_args = [f"--project={target_project}"] if target_project else []
 
     if data_disk:
         existing = run_gcloud(["compute", "disks", "describe", data_disk, f"--zone={zone}", *proj_args], check=False)
         if existing.returncode != 0:
-            print(f"\n>>> Creating 500GB pd-balanced data disk '{data_disk}' in {zone}...")
+            print(f"\n>>> Creating {gen_size}GB {gen_type} data disk '{data_disk}' in {zone}...")
             created = run_gcloud([
                 "compute", "disks", "create", data_disk, f"--zone={zone}",
-                "--size=500GB", "--type=pd-balanced", f"--description=Build storage disk for {name}", "--quiet", *proj_args,
+                f"--size={gen_size}GB", f"--type={gen_type}", f"--description=Build storage disk for {name}", "--quiet", *proj_args,
             ], check=False)
             if created.returncode != 0:
                 print(f"\n>>> [ERROR] Failed to create data disk '{data_disk}': {(created.stderr or created.stdout).strip()}")
                 return None
 
-    print(f"\n>>> Creating VM '{name}' in {zone} with 30GB pd-standard boot disk...")
+    print(f"\n>>> Creating VM '{name}' in {zone} with {boot_size}GB {boot_type} boot disk...")
     create_args = [
         "compute", "instances", "create", name, f"--zone={zone}", f"--machine-type={machine_type}",
-        "--boot-disk-size=30GB", "--boot-disk-type=pd-standard",
+        f"--boot-disk-size={boot_size}GB", f"--boot-disk-type={boot_type}",
         "--image-family=ubuntu-2204-lts", "--image-project=ubuntu-os-cloud",
         "--metadata=enable-oslogin=TRUE", "--scopes=cloud-platform", "--tags=rom-builder", "--quiet", *proj_args,
     ]
     if data_disk:
-        create_args.extend(["--disk", f"name={data_disk},device-name=rom-general,mode=rw,boot=no"])
+        create_args.extend(["--disk", f"name={data_disk},device-name={gen_dev},mode=rw,boot=no"])
 
     res = run_gcloud(create_args, check=False)
     if res.returncode != 0:

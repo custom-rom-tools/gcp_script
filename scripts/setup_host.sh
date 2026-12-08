@@ -163,7 +163,7 @@ mount_secondary_disk() {
 }
 
 mount_secondary_disk "Port ROM Kitchen" /mnt/port_rom google-port-rom-disk google-rom-port-rom
-mount_secondary_disk "Linux OS" /mnt/linux google-linux-disk google-rom-linux google-port-disk google-rom-port
+mount_secondary_disk "Linux OS" /mnt/linux google-linux-disk google-rom-linux
 mount_secondary_disk "Kernel" /mnt/kernel google-kernel-disk google-rom-kernel
 mount_secondary_disk "Recovery" /mnt/recovery google-recovery-disk google-rom-recovery
 mount_secondary_disk "ROM & Kernel" /mnt/rom google-rom-disk google-rom-general google-rom-a16 google-rom-a17

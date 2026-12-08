@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 
 from cli.infra.disk import resolve_build_disk
@@ -110,7 +111,7 @@ def submenu_atoll_kernel(vm: dict, version: str = "16") -> None:
     dev = prompt_kernel_device(version, kernel_key="atoll")
     if not dev:
         return
-    opts = prompt_build_options(default_shutdown=False)
+    opts = prompt_build_options()
     if opts is None:
         return
 
@@ -189,7 +190,7 @@ def run_cli(vm: dict, add_upload_args, dispatch_options) -> None:
     parser.add_argument("--ver", "--version", default="16", help="Android version (16 or 17)")
     parser.add_argument("--dev", "--device", default="sm7125", help="Device tag (sm7125, RMX2170, RMX2061, RMX3081)")
     parser.add_argument("--flavor", "--kernel-flavor", default="custom", help="ksu, sukisu, custom, stock, all")
-    parser.add_argument("--type", "--variant", default="release", help="Build label (unused for standalone kernel)")
+    parser.add_argument("--type", "--variant", default="", help="Build label (unused for standalone kernel)")
     add_upload_args(parser)
     args = parser.parse_args(sys.argv[2:])
 
@@ -202,7 +203,7 @@ def run_cli(vm: dict, add_upload_args, dispatch_options) -> None:
     version = str(args.ver)
     if version not in versions:
         sys.exit(f"Unknown kernel version '{version}'. Choose from: {', '.join(versions)}")
-    variant = args.type or kernel_cfg.get("default_variant", "release")
+    variant = args.type or os.environ.get("BUILD_VARIANT", "").strip().lower() or kernel_cfg.get("default_variant", "release")
 
     dispatch_build(
         vm=vm, target_type="kernel", name=kernel_key, version=version,

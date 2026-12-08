@@ -3,18 +3,43 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 DEVICE_ORDER = ["RMX2170", "RMX2061", "RMX3081"]
 TARGET_CONFIGS = ("rom", "recovery", "kernel", "linux", "port_rom")
 CONFIG_ALIASES = {
     "port-rom": "port_rom",
-    "oem_port": "port_rom",
-    "oem-port": "port_rom",
-    "port": "linux",
 }
 
 _CONFIG_CACHE: dict[str, tuple[Path, dict]] = {}
+
+
+def load_env_files(paths: tuple[Path, ...]) -> None:
+    """Load key=value pairs from existing env files into os.environ without overwriting."""
+    for path in paths:
+        if not path.is_file():
+            continue
+        try:
+            for line in path.read_text(encoding="utf-8").splitlines():
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                key, value = line.split("=", 1)
+                key = key.strip()
+                value = value.strip().strip("'\"")
+                if key and value and key not in os.environ:
+                    os.environ[key] = value
+        except OSError:
+            pass
+
+
+def env_truthy(name: str, default: bool = False) -> bool:
+    """Parse a boolean environment variable."""
+    value = os.environ.get(name)
+    if value is None or not value.strip():
+        return default
+    return value.strip().lower() in ("1", "true", "yes", "on")
 
 
 def _canonical_config_filename(name: str) -> str:
@@ -229,10 +254,6 @@ def load_port_rom_keys() -> list[str]:
         return [k.lower() for k, v in load_config("port_rom.json").items() if isinstance(v, dict)]
     except Exception:
         return []
-
-
-load_oem_port_names = load_port_rom_names
-load_oem_port_keys = load_port_rom_keys
 
 
 def build_alias_map(cfg_name: str, extra_map: dict[str, str] | None = None) -> dict[str, str]:

@@ -251,8 +251,6 @@ def record_links(entries: list[tuple[str, str, str]], remote_subdir: str) -> Non
         Path("/mnt/kernel/.upload_links.log"),
         Path("/mnt/linux/.upload_links.log"),
         Path("/mnt/port_rom/.upload_links.log"),
-        Path("/mnt/port/.upload_links.log"),
-        Path("/mnt/port-rom/.upload_links.log"),
         Path("/tmp/.upload_links.log"),
     ):
         try:

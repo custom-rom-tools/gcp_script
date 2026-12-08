@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 
 from cli.infra.disk import resolve_build_disk
@@ -136,7 +137,7 @@ def _run_rom_build(vm: dict, rom_key: str, label: str, version: str) -> None:
     variant = prompt_build_variant(default="userdebug")
     if not variant:
         return
-    opts = prompt_build_options(default_shutdown=False)
+    opts = prompt_build_options()
     if opts is None:
         return
 
@@ -316,7 +317,7 @@ def run_cli(vm: dict, add_upload_args, dispatch_options) -> None:
         versions = rom_cfg.get("versions", {})
         if str(args.ver) not in versions:
             sys.exit(f"Unknown version '{args.ver}' for {rom_key}. Choose from: {', '.join(versions)}")
-    variant = args.type or rom_cfg.get("default_variant", "userdebug")
+    variant = args.type or os.environ.get("BUILD_VARIANT", "").strip().lower() or rom_cfg.get("default_variant", "userdebug")
 
     dispatch_build(
         vm=vm, target_type="rom", name=rom_key, version=str(args.ver),

@@ -99,7 +99,7 @@ def download_log_smart(vm: dict, remote_path: str = "", local_dir: Path | None =
             "ls -t /mnt/rom/build.log.failed /mnt/recovery/build.log.failed "
             "/mnt/kernel/build.log.failed /mnt/linux/build.log.failed /mnt/port_rom/build.log.failed "
             "/mnt/rom/build.log /mnt/recovery/build.log /mnt/kernel/build.log /mnt/linux/build.log "
-            "/mnt/port_rom/build.log /mnt/port/build.log /mnt/port-rom/build.log /tmp/build.log 2>/dev/null | head -n 1",
+            "/mnt/port_rom/build.log /tmp/build.log 2>/dev/null | head -n 1",
             check=False, timeout=15,
         )
         target_remote = (res.stdout or "").strip()

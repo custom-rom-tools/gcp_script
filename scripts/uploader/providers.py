@@ -11,13 +11,16 @@ import tempfile
 import time
 from pathlib import Path
 
-SF_PROJECT = "realme-atoll"
-SF_USER = "nikhilpal2705"
 SF_HOST = "frs.sourceforge.net"
 
 
+def _sf_credentials() -> tuple[str, str]:
+    """Return configured SourceForge (user, project) from environment."""
+    return os.environ.get("SF_USER", "").strip(), os.environ.get("SF_PROJECT", "").strip()
+
+
 def get_sf_key() -> Path | None:
-    """Resolve SourceForge SSH private key from SF_KEY env or persistent files."""
+    """Resolve SourceForge SSH private key from SF_KEY env, SF_KEY_PATH, or persistent files."""
     sf_key_b64 = os.environ.get("SF_KEY", "").strip()
     if sf_key_b64:
         key_file = Path("/tmp/sf_key")
@@ -30,13 +33,16 @@ def get_sf_key() -> Path | None:
             print(f">>> [WARN] Failed to decode base64 SF_KEY: {exc}")
             return None
 
-    for key_path in (
+    candidates: list[Path] = []
+    env_key_path = os.environ.get("SF_KEY_PATH", "").strip()
+    if env_key_path:
+        candidates.append(Path(env_key_path).expanduser())
+    candidates.extend((
         Path.home() / ".ssh" / "sf_key",
         Path("/mnt/rom/sf_key"),
         Path("/tmp/sf_key"),
-        Path.home() / ".ssh" / "crave_sf",
-        Path("/mnt/rom/crave_sf"),
-    ):
+    ))
+    for key_path in candidates:
         if key_path.is_file() and key_path.stat().st_size > 0:
             try:
                 key_path.chmod(0o600)
@@ -54,17 +60,21 @@ def upload_sf(files: list[Path], remote_subdir: str, key_file: Path | None) -> s
     if not key_file:
         print(">>> [INFO] SourceForge SSH key not available. Skipping SourceForge upload.")
         return None
+    sf_user, sf_project = _sf_credentials()
+    if not sf_user or not sf_project:
+        print(">>> [WARN] SourceForge upload skipped: SF_USER and SF_PROJECT must be set in .env / environment.")
+        return None
 
     clean_sub = remote_subdir.strip("/")
-    dest = f"/home/frs/project/{SF_PROJECT}/{clean_sub}/"
+    dest = f"/home/frs/project/{sf_project}/{clean_sub}/"
     print(f"\n>>> [SF UPLOAD] Uploading to {dest}...")
 
     try:
         dirs = clean_sub.split("/")
-        curr = f"/home/frs/project/{SF_PROJECT}"
+        curr = f"/home/frs/project/{sf_project}"
         sftp_cmds = "\n".join(f"mkdir {curr}/{'/'.join(dirs[:i + 1])}" for i in range(len(dirs))) + "\n"
         subprocess.run(
-            ["sftp", "-i", str(key_file), "-o", "StrictHostKeyChecking=no", f"{SF_USER}@{SF_HOST}"],
+            ["sftp", "-i", str(key_file), "-o", "StrictHostKeyChecking=no", f"{sf_user}@{SF_HOST}"],
             input=sftp_cmds,
             text=True,
             capture_output=True,
@@ -72,10 +82,10 @@ def upload_sf(files: list[Path], remote_subdir: str, key_file: Path | None) -> s
         )
 
         ssh_cmd = f"ssh -q -i {shlex.quote(str(key_file))} -o StrictHostKeyChecking=no"
-        cmd = ["rsync", "-avz", "--partial", "--progress", "-e", ssh_cmd, *[str(f) for f in files], f"{SF_USER}@{SF_HOST}:{dest}"]
+        cmd = ["rsync", "-avz", "--partial", "--progress", "-e", ssh_cmd, *[str(f) for f in files], f"{sf_user}@{SF_HOST}:{dest}"]
         res = subprocess.run(cmd)
         if res.returncode == 0:
-            url = f"https://sourceforge.net/projects/{SF_PROJECT}/files/{clean_sub}/"
+            url = f"https://sourceforge.net/projects/{sf_project}/files/{clean_sub}/"
             print(f">>> [SF UPLOAD] Success! View at: {url}")
             return url
         print(f">>> [WARN] rsync exited with returncode {res.returncode}")
@@ -186,7 +196,8 @@ def upload_fallback(files: list[Path], remote_subdir: str = "") -> list[tuple[st
 
     if failed_files:
         print(f"\n>>> [WARN] {len(failed_files)} file(s) failed Gofile upload. Attempting Filebin fallback...")
-        bin_id = f"realme-atoll-{folder_name[:24]}-{int(time.time())}".lower().replace("_", "-").replace(" ", "-")
+        bin_prefix = (os.environ.get("SF_PROJECT", "").strip() or "builds")[:20]
+        bin_id = f"{bin_prefix}-{folder_name[:24]}-{int(time.time())}".lower().replace("_", "-").replace(" ", "-")
         fb_uploaded: list[Path] = []
         for f in failed_files:
             with tempfile.NamedTemporaryFile(prefix="filebin_resp_", suffix=".json", delete=False) as tf:

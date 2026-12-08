@@ -160,7 +160,7 @@ def stage_and_patch(
                 label=f">>> Merging {extra_part} into system/{extra_part}",
             )
 
-    invoke_helper("patch.py", ["--target", "oem-port", "--rom", oem_cfg["oem_family"], "--dev", device], work_dir)
+    invoke_helper("patch.py", ["--target", "port_rom", "--rom", oem_cfg["oem_family"], "--dev", device], work_dir)
 
     merged_fc = _collect_file_contexts(extracted, stage_root)
     mke2fs = locate_host_tool("mke2fs", work_dir) or "mke2fs"
