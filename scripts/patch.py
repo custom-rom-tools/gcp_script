@@ -83,13 +83,15 @@ def find_target_repo(work_dir: Path, rel_file_path: str) -> tuple[Path, int]:
         return work_dir, 1
 
     # 4. Search by filename across top-level subtrees (pruning .repo and out)
-    fname = Path(rel_file_path).name
+    rel_norm = rel_file_path.lstrip("/")
+    fname = Path(rel_norm).name
     for top in ["frameworks", "packages", "system", "hardware", "vendor", "device"]:
         top_dir = work_dir / top
         if not top_dir.is_dir():
             continue
         for match in top_dir.rglob(fname):
-            if str(match).endswith(rel_file_path):
+            match_posix = match.as_posix()
+            if match_posix.endswith(f"/{rel_norm}") or match_posix == rel_norm:
                 curr = match.parent
                 while curr != work_dir.parent:
                     if (curr / ".git").exists():
@@ -198,13 +200,17 @@ def fallback_text_interpolator_fix(work_dir: Path) -> bool:
     return patched
 
 
+def _ensure_shared_import_path() -> None:
+    for root in (Path(__file__).resolve().parent.parent, Path.home() / ".gcp_farm", Path("/tmp")):
+        if str(root) not in sys.path:
+            sys.path.append(str(root))
+
+
 def _rom_patch_candidates(rom: str) -> list[str]:
     """Resolve candidate patch subdirectory names dynamically from configs/rom.json."""
     clean_rom = rom.lower().replace(" ", "").replace("-", "")
     candidates: list[str] = [rom.lower(), clean_rom]
-    for root in (Path(__file__).resolve().parent.parent, Path.home() / ".gcp_farm", Path("/tmp")):
-        if str(root) not in sys.path:
-            sys.path.append(str(root))
+    _ensure_shared_import_path()
     try:
         from shared.config import load_config
         for r_key, info in load_config("rom").items():

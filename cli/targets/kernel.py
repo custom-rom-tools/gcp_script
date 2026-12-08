@@ -1,0 +1,210 @@
+"""Standalone AnyKernel3 kernel target menus, prompts, CLI args, and runner spec."""
+
+from __future__ import annotations
+
+import argparse
+import sys
+
+from cli.infra.disk import resolve_build_disk
+from cli.infra.runner import check_build_slot, dispatch_build
+from cli.ui.prompts import (
+    BOLD, CYAN, GREEN, MAGENTA, NC, PREFERRED_DEVICE_ORDER, RED, YELLOW,
+    clear_screen, device_label, ordered_device_items, pause, print_divider, print_header,
+    prompt_build_options, read_input,
+)
+from shared.config import get_display_name, load_config, load_kernel_config, resolve_entry
+
+
+CLI_COMMANDS = ("kernel", "build-kernel")
+
+DOWNLOAD_SPECS = {
+    "kernel": {
+        "label": "Kernel Builds",
+        "patterns": ["*-AnyKernel3-*.zip", "*Atoll-Kernel*.zip", "*KSU*.zip", "*SukiSU*.zip", "*.zip", "boot.img", "dtbo.img", "*sha256*", "*md5*"],
+        "roots": "/mnt/kernel /mnt/rom /tmp",
+        "path_filter": "",
+        "name_filter": "-not -iname '*target_files*' -not -iname '*symbols*' -not -iname 'ota*' -not -path '*/toolchains/*'",
+    }
+}
+
+
+def load_kernel_devices(kernel_key: str, version: str) -> dict:
+    versions = load_config("kernel").get(kernel_key, {}).get("versions", {})
+    ver_cfg = versions.get(str(version)) or next(iter(versions.values()), {})
+    return ver_cfg.get("devices", {})
+
+
+def load_kernel_flavors(kernel_key: str, version: str) -> dict:
+    versions = load_config("kernel").get(kernel_key, {}).get("versions", {})
+    ver_cfg = versions.get(str(version)) or next(iter(versions.values()), {})
+    return ver_cfg.get("flavors", {})
+
+
+def prompt_kernel_flavor(version: str, kernel_key: str = "atoll") -> str:
+    flavors = load_kernel_flavors(kernel_key, version)
+    print()
+    print_divider()
+    print(f"{BOLD}{f'SELECT KERNEL BRANCH / FLAVOR (Android {version})'.center(65)}{NC}")
+    print_divider()
+
+    items = list(flavors.items())
+    index: dict[str, str] = {}
+    num = 1
+    for f_key, f_cfg in items:
+        branch = f_cfg.get("kernel_branch", "")
+        print(f"   {GREEN}{num}){NC} {BOLD}{f_cfg.get('name', f_key)}{NC}  {CYAN}[{branch}]{NC}")
+        index[str(num)] = f_key
+        num += 1
+
+    if len(items) > 1:
+        names = " + ".join(cfg.get("name", k) for k, cfg in items)
+        print(f"   {MAGENTA}{num}){NC} {YELLOW}All Flavors sequentially ({names}){NC}")
+        index[str(num)] = "custom" if set(flavors) >= {"ksu", "sukisu"} else "all"
+        default_num = str(num)
+    else:
+        default_num = "1"
+        num -= 1
+
+    print(f"\n   {CYAN}0){NC} Back")
+    print(f"   {RED}q){NC} Quit")
+    print(f"{CYAN}{'-' * 65}{NC}")
+    choice = read_input(f" Select flavor [0-{num}, q, default: {default_num}]: ").strip().lower() or default_num
+    return "" if choice == "0" else index.get(choice, "")
+
+
+def prompt_kernel_device(version: str, kernel_key: str = "atoll") -> str:
+    entries = ordered_device_items(load_kernel_devices(kernel_key, version))
+    print()
+    print_divider()
+    print(f"{BOLD}{f'SELECT KERNEL TARGET (Android {version})'.center(65)}{NC}")
+    print_divider()
+
+    index: dict[str, str] = {}
+    for idx, (code, info) in enumerate(entries, 1):
+        label = device_label(code, info)
+        if code == "sm7125":
+            label = f"Unified sm7125 ({', '.join(PREFERRED_DEVICE_ORDER)}) - Recommended"
+        print(f"   {GREEN}{idx}){NC} {label}")
+        index[str(idx)] = code
+
+    print(f"\n   {CYAN}0){NC} Back")
+    print(f"   {RED}q){NC} Quit")
+    print(f"{CYAN}{'-' * 65}{NC}")
+
+    def_kern = entries[0][0] if entries else "sm7125"
+    choice = read_input(f" Select target [0-{len(entries)}, q, default: 1 ({def_kern})]: ").strip().lower() or "1"
+    return "" if choice == "0" else index.get(choice, "")
+
+
+def submenu_atoll_kernel(vm: dict, version: str = "16") -> None:
+    if not check_build_slot(vm):
+        pause()
+        return
+
+    kdata = load_kernel_config()
+    atoll = kdata.get("atoll", {})
+    name = atoll.get("name", "Realme Atoll Kernel")
+    flavor = prompt_kernel_flavor(version, kernel_key="atoll")
+    if not flavor:
+        return
+    dev = prompt_kernel_device(version, kernel_key="atoll")
+    if not dev:
+        return
+    opts = prompt_build_options(default_shutdown=False)
+    if opts is None:
+        return
+
+    print(f"\n>>> Starting standalone {name} A{version} ({flavor}) AnyKernel3 build on /mnt/kernel...", flush=True)
+    dispatch_build(
+        vm,
+        target_type="kernel",
+        name="atoll",
+        version=version,
+        device=dev,
+        variant="userdebug",
+        sf_upload=opts["sf_upload"],
+        gofile_upload=opts["gofile_upload"],
+        auto_shutdown=opts["auto_shutdown"],
+        format_disk=False,
+        kernel_flavor=flavor,
+    )
+    pause()
+
+
+def submenu_kernel_builds(vm: dict) -> None:
+    kdata = load_kernel_config()
+    versions = list((kdata.get("atoll", {}).get("versions") or {"16": {}, "17": {}}).keys())
+    while True:
+        clear_screen()
+        print_header("STANDALONE KERNEL BUILDS MENU (AnyKernel3 / /mnt/kernel)")
+        print(" Builds flashable AnyKernel3 .zip using dedicated gcp-kernel-disk:\n")
+        for idx, ver in enumerate(versions, 1):
+            print(f"   {GREEN}{idx}){NC} Android {ver} Kernel (Realme sm7125 Unified AnyKernel3)")
+        print(f"\n   {CYAN}0){NC} Back\n   {RED}q){NC} Quit")
+        print_divider()
+        choice = read_input(f" Select option [0-{len(versions)}, q, default: 1]: ").strip().lower() or "1"
+        if choice == "0":
+            return
+        if choice.isdigit() and 1 <= int(choice) <= len(versions):
+            submenu_atoll_kernel(vm, version=versions[int(choice) - 1])
+        else:
+            print(f"{RED}Invalid choice.{NC}")
+            pause()
+
+
+def runner_spec(
+    vm: dict,
+    *,
+    name: str,
+    version: str,
+    device: str,
+    variant: str,
+    kernel_flavor: str = "",
+    **_extra,
+) -> dict:
+    resolved = resolve_build_disk(vm, "kernel")
+    rom_display = get_display_name("kernel", name.strip(), default=name.strip().upper())
+    flavor_tag = (kernel_flavor or "custom").lower()
+    args = ["--kernel", name, "--ver", str(version), "--dev", device, "--variant", variant]
+    if kernel_flavor:
+        args.extend(["--kernel-flavor", kernel_flavor])
+    return {
+        "resolved": resolved,
+        "branch": "kernel",
+        "target_label": f"{rom_display} A{version} Kernel ({flavor_tag})",
+        "build_label": f"KERNEL A{version}",
+        "win_label": f"kernel-{name}-{version}-{flavor_tag}".lower(),
+        "detail_label": f"{flavor_tag.upper()} • {device.strip().upper()}",
+        "target_id": f"kernel:{name.lower()}:{version}",
+        "args": args,
+    }
+
+
+def run_cli(vm: dict, add_upload_args, dispatch_options) -> None:
+    kernel_data = load_config("kernel")
+    default_kernel = next(iter(kernel_data), "atoll")
+
+    parser = argparse.ArgumentParser(prog="./gcp_menu.sh kernel")
+    parser.add_argument("--kernel", default=default_kernel, help="Kernel key from configs/kernel.json")
+    parser.add_argument("--ver", "--version", default="16", help="Android version (16 or 17)")
+    parser.add_argument("--dev", "--device", default="sm7125", help="Device tag (sm7125, RMX2170, RMX2061, RMX3081)")
+    parser.add_argument("--flavor", "--kernel-flavor", default="custom", help="ksu, sukisu, custom, stock, all")
+    parser.add_argument("--type", "--variant", default="release", help="Build label (unused for standalone kernel)")
+    add_upload_args(parser)
+    args = parser.parse_args(sys.argv[2:])
+
+    try:
+        kernel_key = resolve_entry(kernel_data, str(args.kernel), "kernel")
+    except KeyError:
+        kernel_key = str(args.kernel).lower()
+    kernel_cfg = kernel_data.get(kernel_key, {})
+    versions = kernel_cfg.get("versions", {})
+    version = str(args.ver)
+    if version not in versions:
+        sys.exit(f"Unknown kernel version '{version}'. Choose from: {', '.join(versions)}")
+    variant = args.type or kernel_cfg.get("default_variant", "release")
+
+    dispatch_build(
+        vm=vm, target_type="kernel", name=kernel_key, version=version,
+        device=args.dev, variant=variant, kernel_flavor=args.flavor, **dispatch_options(args),
+    )

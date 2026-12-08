@@ -44,7 +44,7 @@ def clean_locks(repo_root: Path) -> None:
         target_dir = repo_root / folder
         if target_dir.is_dir():
             subprocess.run(
-                ["find", str(target_dir), "-name", "index.lock", "-o", "-name", "HEAD.lock", "-o", "-name", "config.lock", "-delete"],
+                ["find", str(target_dir), "(", "-name", "index.lock", "-o", "-name", "HEAD.lock", "-o", "-name", "config.lock", ")", "-delete"],
                 capture_output=True,
             )
             subprocess.run(

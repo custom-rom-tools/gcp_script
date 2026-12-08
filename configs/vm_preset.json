@@ -62,21 +62,21 @@
       "default_mount": "/mnt/kernel",
       "role": "Dedicated Standalone Kernel Storage (/mnt/kernel)"
     },
-    "port": {
-      "name": "gcp-port-disk",
+    "linux": {
+      "name": "gcp-linux-disk",
       "size_gb": 350,
       "type": "pd-balanced",
-      "device_name": "rom-port",
-      "default_mount": "/mnt/port",
-      "role": "Dedicated Linux OS Storage (/mnt/port)"
+      "device_name": "rom-linux",
+      "default_mount": "/mnt/linux",
+      "role": "Dedicated Linux OS Storage (/mnt/linux)"
     },
     "port_rom": {
       "name": "gcp-port-rom-disk",
       "size_gb": 350,
       "type": "pd-balanced",
       "device_name": "rom-port-rom",
-      "default_mount": "/mnt/port-rom",
-      "role": "Dedicated Port ROM Kitchen Storage (/mnt/port-rom)"
+      "default_mount": "/mnt/port_rom",
+      "role": "Dedicated Port ROM Kitchen Storage (/mnt/port_rom)"
     },
     "boot": {
       "size_gb": 30,

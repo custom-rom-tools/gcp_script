@@ -45,14 +45,14 @@ def _ensure_qcom_dependencies(work_dir: Path) -> None:
     if not common.is_dir():
         common.parent.mkdir(parents=True, exist_ok=True)
         run_command(
-            f"git clone --depth=1 {QCOM_COMMON_REPO} -b {QCOM_BRANCH} device/qcom/common",
+            f"git clone --depth=1 {shlex.quote(QCOM_COMMON_REPO)} -b {shlex.quote(QCOM_BRANCH)} device/qcom/common",
             cwd=work_dir,
             label=">>> Cloning device/qcom/common",
         )
     if not twrp_common.is_dir():
         twrp_common.parent.mkdir(parents=True, exist_ok=True)
         run_command(
-            f"git clone --depth=1 {QCOM_TWRP_COMMON_REPO} -b {QCOM_BRANCH} device/qcom/twrp-common",
+            f"git clone --depth=1 {shlex.quote(QCOM_TWRP_COMMON_REPO)} -b {shlex.quote(QCOM_BRANCH)} device/qcom/twrp-common",
             cwd=work_dir,
             label=">>> Cloning device/qcom/twrp-common",
         )
@@ -193,7 +193,7 @@ def build_recovery_flavor(
             _ensure_boardconfig_stub(work_dir, device)
             out_dir = work_dir / "out" / "target" / "product" / device
             if out_dir.is_dir():
-                for pattern in ("recovery.img", "OrangeFox*", "TWRP*"):
+                for pattern in ("recovery.img", "recovery.zip", "OrangeFox*", "TWRP*"):
                     for stale in out_dir.glob(pattern):
                         if stale.is_file():
                             stale.unlink()
@@ -230,3 +230,37 @@ def build_recovery_flavor(
         uploads.close()
 
     return successes, failures
+
+
+def run_cli(args, sf_upload: bool, gofile_upload: bool) -> tuple[list[str], list[str], int | None]:
+    """Execute or dry-run a recovery build from parsed CLI arguments."""
+    from shared.config import load_config, resolve_entry, select_devices
+
+    successes: list[str] = []
+    failures: list[str] = []
+    rec_data = load_config("recovery")
+    flavors = list(rec_data.keys()) if args.recovery.lower() == "all" else [resolve_entry(rec_data, args.recovery, "recovery flavor")]
+
+    if not args.dev:
+        print("Error: --dev is required for recovery builds.")
+        return successes, failures, 2
+
+    for flavor in flavors:
+        cfg = rec_data[flavor]
+        devices = select_devices(cfg.get("devices", {}), args.dev)
+        variant = args.variant or os.environ.get("BUILD_VARIANT") or cfg.get("default_variant", "eng")
+        if args.dry_run:
+            banner(f"=== [DRY-RUN] Recovery Configuration Valid: {cfg['name']} ===")
+            print(f" Devices : {devices}")
+            print(f" Variant : {variant}")
+            print(f" Work Dir: {cfg['work_dir']}")
+            print(f" Base    : {cfg['base_manifest_url']} [{cfg['base_manifest_branch']}]")
+            for device in devices:
+                print(f"  - {device}: {', '.join(recovery_lunch_targets(cfg, flavor, device, variant))}")
+            continue
+
+        os.environ["BUILD_VARIANT"] = variant
+        ok, failed = build_recovery_flavor(cfg, flavor, devices, sf_upload=sf_upload, gofile_upload=gofile_upload)
+        successes.extend(f"{cfg['name']} - {d}" for d in ok)
+        failures.extend(f"{cfg['name']} - {d}" for d in failed)
+    return successes, failures, None

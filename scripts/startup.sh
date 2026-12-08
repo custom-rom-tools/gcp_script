@@ -5,73 +5,31 @@
 # Runs automatically by google-startup-scripts.service at every instance boot.
 # ==============================================================================
 
-# 1. Mount Kernel disk to /mnt/kernel if attached
-for kern_id in google-kernel-disk google-rom-kernel; do
-    dev="/dev/disk/by-id/$kern_id"
-    if [ -b "$dev" ]; then
-        mkdir -p /mnt/kernel
-        if ! mountpoint -q /mnt/kernel; then
-            mount -o discard,defaults,noatime,nofail "$dev" /mnt/kernel 2>/dev/null || true
+mount_secondary_disk() {
+    local mount_pt="$1"
+    shift
+    for disk_id in "$@"; do
+        local dev="/dev/disk/by-id/$disk_id"
+        if [ -b "$dev" ]; then
+            mkdir -p "$mount_pt"
+            if ! mountpoint -q "$mount_pt"; then
+                mount -o discard,defaults,noatime,nofail "$dev" "$mount_pt" 2>/dev/null || true
+            fi
+            resize2fs "$dev" 2>/dev/null || true
+            break
         fi
-        resize2fs "$dev" 2>/dev/null || true
-        break
-    fi
-done
+    done
+}
 
-# 2. Mount Recovery disk to /mnt/recovery if attached
-for rec_id in google-recovery-disk google-rom-recovery; do
-    dev="/dev/disk/by-id/$rec_id"
-    if [ -b "$dev" ]; then
-        mkdir -p /mnt/recovery
-        if ! mountpoint -q /mnt/recovery; then
-            mount -o discard,defaults,noatime,nofail "$dev" /mnt/recovery 2>/dev/null || true
-        fi
-        resize2fs "$dev" 2>/dev/null || true
-        break
-    fi
-done
+# 1. Mount dedicated build disks if attached
+mount_secondary_disk /mnt/kernel google-kernel-disk google-rom-kernel
+mount_secondary_disk /mnt/recovery google-recovery-disk google-rom-recovery
+mount_secondary_disk /mnt/linux google-linux-disk google-rom-linux google-port-disk google-rom-port
+mount_secondary_disk /mnt/port_rom google-port-rom-disk google-rom-port-rom
+mount_secondary_disk /mnt/rom google-rom-disk google-rom-general google-rom-a16 google-rom-a17
 
-# 2b. Mount Port disk to /mnt/port if attached
-for port_id in google-port-disk google-rom-port; do
-    dev="/dev/disk/by-id/$port_id"
-    if [ -b "$dev" ]; then
-        mkdir -p /mnt/port
-        if ! mountpoint -q /mnt/port; then
-            mount -o discard,defaults,noatime,nofail "$dev" /mnt/port 2>/dev/null || true
-        fi
-        resize2fs "$dev" 2>/dev/null || true
-        break
-    fi
-done
-
-# 2c. Mount Port ROM Kitchen disk to /mnt/port-rom if attached
-for port_rom_id in google-port-rom-disk google-rom-port-rom; do
-    dev="/dev/disk/by-id/$port_rom_id"
-    if [ -b "$dev" ]; then
-        mkdir -p /mnt/port-rom
-        if ! mountpoint -q /mnt/port-rom; then
-            mount -o discard,defaults,noatime,nofail "$dev" /mnt/port-rom 2>/dev/null || true
-        fi
-        resize2fs "$dev" 2>/dev/null || true
-        break
-    fi
-done
-
-# 3. Mount ROM disk to /mnt/rom if attached
-for rom_id in google-rom-disk google-rom-general google-rom-a16 google-rom-a17; do
-    dev="/dev/disk/by-id/$rom_id"
-    if [ -b "$dev" ]; then
-        mkdir -p /mnt/rom
-        if ! mountpoint -q /mnt/rom; then
-            mount -o discard,defaults,noatime,nofail "$dev" /mnt/rom 2>/dev/null || true
-        fi
-        resize2fs "$dev" 2>/dev/null || true
-        break
-    fi
-done
-
-# Fallback: if secondary disk /dev/sdb is attached and none of /mnt/rom, /mnt/recovery, or /mnt/kernel is mounted
-if ! mountpoint -q /mnt/rom && ! mountpoint -q /mnt/recovery && ! mountpoint -q /mnt/kernel && ! mountpoint -q /mnt/port && ! mountpoint -q /mnt/port-rom; then
+# Fallback: if secondary disk /dev/sdb is attached and none of /mnt/rom, /mnt/recovery, /mnt/kernel, /mnt/linux, or /mnt/port_rom is mounted
+if ! mountpoint -q /mnt/rom && ! mountpoint -q /mnt/recovery && ! mountpoint -q /mnt/kernel && ! mountpoint -q /mnt/linux && ! mountpoint -q /mnt/port_rom; then
     for gen_dev in /dev/disk/by-id/google-rom-* /dev/sdb; do
         if [ -b "$gen_dev" ]; then
             mkdir -p /mnt/rom
@@ -214,10 +172,10 @@ EOF_UNIT
 systemctl daemon-reload
 systemctl enable --now idle-shutdown.service 2>/dev/null || true
 
-# 6. Install live network speed helper & configure tmux status bar
+# 6. Install live network speed helper & configure tmux status bar (sync with scripts/host/)
 cat << 'EOF_NETSPEED' > /usr/local/bin/vm_net_speed.sh
 #!/usr/bin/env bash
-# GCP-NET-SPEED-V4
+# GCP-NET-SPEED-V5
 MODE="$1"
 STATE_FILE="/tmp/vm_net_speed_$(id -u).state"
 
@@ -231,10 +189,12 @@ read -r _ u n s i w irq sirq st _ < /proc/stat
 cpu_total=$((u + n + s + i + w + irq + sirq + st))
 cpu_idle=$((i + w))
 
-read -r mem_total mem_avail < <(awk '
+read -r mem_total mem_avail swap_total swap_free < <(awk '
   /^MemTotal:/ { t = $2 }
   /^MemAvailable:/ { a = $2 }
-  END { printf "%.0f %.0f\n", t, a }
+  /^SwapTotal:/ { st = $2 }
+  /^SwapFree:/ { sf = $2 }
+  END { printf "%.0f %.0f %.0f %.0f\n", t, a, st, sf }
 ' /proc/meminfo)
 
 [ -r "$STATE_FILE" ] && read -r prev_t prev_rx prev_tx prev_cpu_total prev_cpu_idle < "$STATE_FILE" 2>/dev/null || true
@@ -244,7 +204,8 @@ awk -v mode="$MODE" -v now_t="$now_t" -v rx="$rx" -v tx="$tx" \
     -v prev_t="${prev_t:-0}" -v prev_rx="${prev_rx:-0}" -v prev_tx="${prev_tx:-0}" \
     -v cpu_tot="$cpu_total" -v cpu_idl="$cpu_idle" \
     -v prev_cpu_tot="${prev_cpu_total:-0}" -v prev_cpu_idl="${prev_cpu_idle:-0}" \
-    -v m_tot="$mem_total" -v m_avail="$mem_avail" '
+    -v m_tot="$mem_total" -v m_avail="$mem_avail" \
+    -v s_tot="$swap_total" -v s_free="$swap_free" '
   function fmt(b) {
     if (b >= 1048576) return sprintf("%.1f MB/s", b / 1048576);
     if (b >= 1024)    return sprintf("%.0f KB/s", b / 1024);
@@ -267,6 +228,14 @@ awk -v mode="$MODE" -v now_t="$now_t" -v rx="$rx" -v tx="$tx" \
       ram_pct = 0;
     }
 
+    if (s_tot > 0) {
+      swap_pct = int(100 * (s_tot - s_free) / s_tot);
+      if (swap_pct < 0) swap_pct = 0;
+      if (swap_pct > 100) swap_pct = 100;
+    } else {
+      swap_pct = 0;
+    }
+
     dt = now_t - prev_t;
     if (prev_t <= 0 || dt <= 0 || dt > 60 || rx < prev_rx || tx < prev_tx) {
       dl_str = "DL 0 KB/s";
@@ -285,36 +254,52 @@ awk -v mode="$MODE" -v now_t="$now_t" -v rx="$rx" -v tx="$tx" \
       else if (ram_pct >= 70) c_ram = "#[fg=colour220,bold]";
       else c_ram = "#[fg=colour51,bold]";
 
-      printf "%sCPU %d%% #[fg=colour242]| %sRAM %d%% #[fg=colour242]| #[fg=colour82,bold]%s #[fg=colour242]| #[fg=colour214,bold]%s\n",
-             c_cpu, cpu_pct, c_ram, ram_pct, dl_str, ul_str;
+      if (swap_pct >= 80) c_swap = "#[fg=colour196,bold]";
+      else if (swap_pct >= 40) c_swap = "#[fg=colour220,bold]";
+      else if (s_tot > 0) c_swap = "#[fg=colour141,bold]";
+      else c_swap = "#[fg=colour245]";
+
+      printf "%sCPU %d%% #[fg=colour242]| %sRAM %d%% #[fg=colour242]| %sSWAP %d%% #[fg=colour242]| #[fg=colour82,bold]%s #[fg=colour242]| #[fg=colour214,bold]%s\n",
+             c_cpu, cpu_pct, c_ram, ram_pct, c_swap, swap_pct, dl_str, ul_str;
     } else {
-      printf "CPU %d%% | RAM %d%% | %s | %s\n", cpu_pct, ram_pct, dl_str, ul_str;
+      printf "CPU %d%% | RAM %d%% | SWAP %d%% | %s | %s\n", cpu_pct, ram_pct, swap_pct, dl_str, ul_str;
     }
   }
 '
 EOF_NETSPEED
 chmod +x /usr/local/bin/vm_net_speed.sh
 
-if ! grep -q "GCP-TMUX-STYLE-V11" /etc/tmux.conf 2>/dev/null; then
+if ! grep -q "GCP-TMUX-STYLE-V17" /etc/tmux.conf 2>/dev/null; then
   sed -i '/# GCP Build Farm:/,$d;/# GCP-TMUX-STYLE-V/,$d' /etc/tmux.conf 2>/dev/null || true
   cat << 'EOF_TMUX' >> /etc/tmux.conf
 
-# GCP-TMUX-STYLE-V11: high-contrast dark footer, 1s refresh, CPU/RAM/Net monitor, dynamic build pills & shortcuts
+# GCP-TMUX-STYLE-V17: high-contrast dark footer, 1s refresh, CPU/RAM/Swap/Net monitor, dynamic build pills & shortcuts
 set -g mouse on
 set -g set-clipboard on
-bind-key m set-option -g mouse
+bind-key m set-option -g mouse \; display-message "Mouse scroll #{?mouse,ON,OFF}"
 bind-key -T copy-mode-vi MouseDown1Pane select-pane \; send-keys -X cancel
 bind-key -T copy-mode MouseDown1Pane select-pane \; send-keys -X cancel
+bind-key -T copy-mode-vi Escape send-keys -X cancel
+bind-key -T copy-mode Escape send-keys -X cancel
+bind-key -T copy-mode-vi q send-keys -X cancel
+bind-key -T copy-mode q send-keys -X cancel
+bind-key -T copy-mode-vi Enter send-keys -X cancel
+bind-key -T copy-mode Enter send-keys -X cancel
+bind-key -T copy-mode-vi WheelUpPane send-keys -X -N 5 scroll-up
+bind-key -T copy-mode WheelUpPane send-keys -X -N 5 scroll-up
+bind-key -T copy-mode-vi WheelDownPane send-keys -X -N 5 scroll-down
+bind-key -T copy-mode WheelDownPane send-keys -X -N 5 scroll-down
 bind-key -T copy-mode-vi MouseDragEnd1Pane send-keys -X copy-pipe-and-cancel
 bind-key -T copy-mode MouseDragEnd1Pane send-keys -X copy-pipe-and-cancel
+set -g mode-style "bg=colour214,fg=colour232,bold"
 set -g history-limit 50000
 set -g status-interval 1
 set -g status-style "bg=colour235,fg=colour252"
-set -g status-left-length 60
+set -g status-left-length 65
 set -g status-left "#[bg=colour39,fg=colour232,bold] #{?@build_icon,#{@build_icon},⚙} #{?@build_label,#{@build_label},BUILD} #[bg=colour238,fg=colour255,bold] #{?@build_detail,#{@build_detail},#W} #[bg=colour235] "
 set -g window-status-current-format ""
 set -g window-status-format ""
-set -g status-right-length 160
+set -g status-right-length 180
 set -g status-right "#[fg=colour245]Detach #[fg=colour82,bold]Ctrl+b d #[fg=colour242]| #(/usr/local/bin/vm_net_speed.sh --tmux) #[fg=colour242]| #[fg=colour117]#h #[fg=colour252]%H:%M %d-%b "
 EOF_TMUX
 fi

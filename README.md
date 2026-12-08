@@ -19,13 +19,16 @@ build pipelines, VM lifecycle and storage helpers all live together under
   * Ubuntu 22.04 LTS, toolchains, `repo`, Ninja, Python and a persistent ccache
     (5 GB cap) on the boot disk.
 * **Build data disks (`pd-balanced SSD`)**:
-  * `gcp-rom-disk` (500 GB) -> `/mnt/rom` (all ROM & Kernel builds)
+  * `gcp-rom-disk` (500 GB) -> `/mnt/rom` (Android ROM builds)
+  * `gcp-port-rom-disk` (350 GB) -> `/mnt/port_rom` (Android 16 Port ROM Kitchen)
   * `gcp-recovery-disk` (300 GB) -> `/mnt/recovery` (OrangeFox, TWRP)
+  * `gcp-kernel-disk` (100 GB) -> `/mnt/kernel` (Standalone AnyKernel3 kernel)
+  * `gcp-linux-disk` (350 GB) -> `/mnt/linux` (Ubuntu Touch / Sailfish OS)
   * `gcp-general-disk` (500 GB) -> shared fallback for any build. Its guest
     device name is `rom-general`; it is deliberately left unmounted at boot and
     mounted on demand at the target mountpoint.
-  * Workspaces stay isolated: `/mnt/rom/evox`, `/mnt/rom/los`,
-    `/mnt/rom/lunaris`, `/mnt/recovery/ofrp`, `/mnt/recovery/twrp`.
+  * Workspaces stay isolated: `/mnt/rom/evox`, `/mnt/port_rom/nothingos`,
+    `/mnt/recovery/ofrp`, `/mnt/kernel/atoll`, `/mnt/linux/halium-11.0`.
 * **Memory & swap**:
   * Pure 64 GB RAM mode by default.
   * On-demand swapfiles can be created on `/mnt/rom`,
@@ -49,7 +52,7 @@ mount, and deploys the 30-minute idle-shutdown systemd watchdog before launch.
 ```bash
 ./gcp_menu.sh            # Interactive dashboard (VM selector first)
 ./gcp_menu.sh setup      # First-time host provisioning on the VM
-./gcp_menu.sh upload-key # Upload ~/.ssh/crave_sf for SourceForge uploads
+./gcp_menu.sh upload-key # Upload ~/.ssh/sf_key for SourceForge uploads
 ```
 
 The startup selector discovers all VMs in the project and lets you choose the
@@ -70,24 +73,19 @@ account to have the matching Cloud Billing viewer permissions.
 ## Interactive Dashboard
 
 ```
-[BUILD TARGETS]                 [DOWNLOADS TO MAC]
- 1) Android 16 (ROMs & Kernel)   5) Download ROM (.zip)
- 2) Android 17 (ROMs & Kernel)   6) Download Recovery (.img/.zip)
- 3) Recovery                     7) Download Kernel (.img)
- 4) Kernel                       8) Download Build Log (.log)
+[BUILD TARGETS]                             [DOWNLOADS TO MAC]
+ 1) Android 16 ROMs                          7) Download ROM (.zip)
+ 2) Android 17 ROMs                          8) Download Port ROM (.zip)
+ 3) Port ROMs (A16 OEM Kitchen)              9) Download Recovery (.img/.zip)
+ 4) Recovery                                10) Download Kernel (.zip/.img)
+ 5) Kernel (AnyKernel3)                     11) Download Linux OS (UT / SFOS)
+ 6) Linux OS (Ubuntu Touch / Sailfish)      12) Download Build Log (.log)
 
-[MONITOR]                       [VM MANAGEMENT]
- 9) Live Build Progress (tmux)  13) VM Status & Info
-10) Build Status & Error Logs   14) Start VM
-11) Live System Monitor         15) Stop VM
-12) Stop Active Build           16) Restart VM
-                                17) Disk Manager
-[TOOLS]                         18) Swap Manager
-21) Setup & Tools               19) Machine Type Switcher
-22) Upload Links                20) SSH Console
-23) Switch / Manage VMs
- r) Reload / Refresh Menu
- q) Quit
+[MONITOR]                                   [VM MANAGEMENT & TOOLS]
+13) Live Build Progress (tmux)              17-20) VM Info / Start / Stop / Restart
+14) Build Status & Error Logs               21-24) Disk / Swap / Machine / SSH
+15) Stop Active Build                       25-26) Setup & Tools / Upload Links
+16) Live System Monitor (htop/top/net)          0) Switch VM   r) Reload   q) Quit
 ```
 
 Device menus mirror the original shell menu:
@@ -231,29 +229,62 @@ mountpoints, ccache and workspaces are preserved.
 
 ## Repository Layout
 
+Each build target domain is isolated across config (`configs/`), local control panel (`cli/targets/`), and VM execution (`scripts/builders/`):
+
 ```
-cli/
-  main.py             Dashboard + CLI dispatcher
-  base.py             ANSI UI helpers and terminal restoration
-  helper.py           Device/variant/upload prompts
-  builds/             ROM, recovery and kernel submenus
-  ops/                Download, monitor and upload-link menus
-  storage/            Disk and swap menus
-  tools/              Setup, authentication and SSH console menus
-  services/           VM/SSH, disk, runner, monitor, download, link,
-                      swap and tool backends
-  cluster/vm.py       VM discovery, selection, creation and deletion
-scripts/
-  build.py            Unified ROM / recovery / kernel build engine
-  clean.py            Workspace clean implementation
-  patch.py            Patch hook
-  upload.py           SourceForge / Gofile / Filebin uploader
 configs/
-  rom.json            ROM versions, devices and manifests
-  recovery.json       OrangeFox/TWRP configuration
-  kernel.json         Android 16/17 kernel configuration
-  vm_preset.json      Disk sizes, device names and VM defaults
+  rom.json            Android 16/17 ROM manifests, versions, devices
+  port_rom.json       A16 Port ROM Kitchen targets & verified donor presets
+  linux.json          Linux Mobile OS targets (Ubuntu Touch, Sailfish OS)
+  kernel.json         Standalone AnyKernel3 kernel flavors & branches
+  recovery.json       OrangeFox / TWRP recovery flavors
+  vm_preset.json      Disk presets, mountpoints, and VM defaults
+
+shared/
+  config.py           Centralized JSON config loader & TARGET_CONFIGS helpers
+
+cli/
+  main.py             Thin dashboard + CLI entrypoint delegating to cli/targets/
+  targets/            Per-target menus, prompts, CLI args, runner & download specs
+    __init__.py       Registry (TARGET_MODULES, resolve_runner_spec, DOWNLOAD_SPECS)
+    android.py        Android ROMs (A16 / A17)
+    port_rom.py       A16 OEM Port Kitchen (OOS, COS, RUI, HyperOS, OneUI, ...)
+    linux.py          Linux OS (Ubuntu Touch / Sailfish OS)
+    kernel.py         Standalone AnyKernel3 kernel
+    recovery.py       OrangeFox / TWRP recovery
+  ui/
+    prompts.py        Shared ANSI styling, tables, variant & upload option prompts
+    ops_menu.py       Downloads, live logs, tmux attach, link viewer
+    storage_menu.py   Disk & swap management UI
+    setup_menu.py     VM provisioning & key/env setup UI
+    vm_menu.py        Cluster VM selector & lifecycle UI
+    build_menu.py     Backwards-compatible re-export shim to cli/targets/
+  infra/              VM/SSH, disk, download, runner, monitor, billing, link, swap
+
+scripts/
+  build.py            Thin VM build dispatcher delegating to scripts/builders/
+  clean.py            Workspace cleanup
+  patch.py            ROM & port-rom patch applier
+  upload.py           Artifact upload orchestrator
+  builders/           Per-target VM build pipelines + run_cli entrypoints
+    common.py         Shared repo, sync, command, and upload helpers
+    rom.py            Android ROM & ROM-kernel compiler
+    recovery.py       OrangeFox / TWRP compiler
+    kernel.py         Standalone AnyKernel3 compiler & zip packager
+    linux.py          Halium / Hybris Linux OS compiler & zip packager
+    port_rom/         A16 Port ROM Kitchen package:
+      pipeline.py     Port ROM Kitchen orchestrator (`build_port_rom`, `run_cli`)
+      donor.py        Preset resolvers (danielspringer, xmfirmware, pixelota, lolinet, git-lfs)
+      unpack.py       payload.bin / super / sparsechunk / git dump unpacker & boot patcher
+      stage.py        Extraction, debloating, prop patching, subpartition merge, e2fsdroid SELinux
+      package.py      Edify (.new.dat.br + op_list) & lptools/fastbootd hybrid zip packager
+  uploader/           Discovery, metadata generation, and Gofile/SF providers
 ```
+
+### Adding a New Build Target in the Future
+1. Add its JSON config in `configs/<target>.json` and append `<target>` to `TARGET_CONFIGS` in `shared/config.py`.
+2. Add its VM pipeline + `run_cli` in `scripts/builders/<target>.py` and register its flag in `scripts/build.py` `_BUILD_RUNNERS`.
+3. Add `cli/targets/<target>.py` (menus, prompts, `CLI_COMMANDS`, `DOWNLOAD_SPECS`, `runner_spec`, `run_cli`) and add it to `cli/targets/__init__.py` `TARGET_MODULES`.
 
 Upload history is merged from `~/.gcp_upload_links.log`, the VM's
 `~/.upload_links.log` and the GCP `upload-links` metadata entry, so links remain

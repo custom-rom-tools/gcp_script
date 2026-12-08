@@ -11,8 +11,8 @@ from pathlib import Path
 from cli.infra.gcloud import run_gcloud
 from cli.infra.ssh import is_vm_running, vm_exec, vm_exec_tty
 
-STATUS_PATHS = "/mnt/rom/build.status /mnt/recovery/build.status /mnt/kernel/build.status /mnt/port/build.status /mnt/port-rom/build.status /tmp/build.status"
-LOG_PATHS = "/mnt/rom/build.log /mnt/recovery/build.log /mnt/kernel/build.log /mnt/port/build.log /mnt/port-rom/build.log /tmp/build.log"
+STATUS_PATHS = "/mnt/rom/build.status /mnt/recovery/build.status /mnt/kernel/build.status /mnt/linux/build.status /mnt/port_rom/build.status /mnt/port/build.status /mnt/port-rom/build.status /tmp/build.status"
+LOG_PATHS = "/mnt/rom/build.log /mnt/recovery/build.log /mnt/kernel/build.log /mnt/linux/build.log /mnt/port_rom/build.log /mnt/port/build.log /mnt/port-rom/build.log /tmp/build.log"
 
 _STATUS_SCRIPT = r"""
 _newest_file() {
@@ -33,7 +33,7 @@ else
   LOG=$(_newest_file """ + LOG_PATHS + r""")
 fi
 
-PROCS_COUNT=$(pgrep -f '[s]oong_ui|[s]oong_build|[n]inja|[c]kati|repo/main\.py|[m]kfs\.|[c]lang|[c]cache|[r]sync|[c]url' 2>/dev/null | wc -l)
+PROCS_COUNT=$(pgrep -f '[s]oong_ui|[s]oong_build|[n]inja|[c]kati|repo/main\.py|[m]kfs\.|[c]lang|[c]cache|[r]sync|[c]url|[a]ria2c|payload-dumper-go|[m]ke2fs|[b]rotli' 2>/dev/null | wc -l)
 if echo "$ST" | grep -qi "RUNNING" && [ "$PROCS_COUNT" -eq 0 ] && ! tmux has-session -t rom-build 2>/dev/null; then
   ST="STOPPED / KILLED (Interrupted - check logs)"
 fi
@@ -162,7 +162,7 @@ def collect_build_status(vm: dict) -> dict:
 
 def get_active_log_path(vm: dict) -> str:
     script = (
-        'if ! mountpoint -q /mnt/rom && ! mountpoint -q /mnt/recovery && ! mountpoint -q /mnt/kernel && ! mountpoint -q /mnt/port && ! mountpoint -q /mnt/port-rom; then '
+        'if ! mountpoint -q /mnt/rom && ! mountpoint -q /mnt/recovery && ! mountpoint -q /mnt/kernel && ! mountpoint -q /mnt/linux && ! mountpoint -q /mnt/port_rom; then '
         'for d in /dev/disk/by-id/google-rom-disk /dev/disk/by-id/google-rom-general /dev/disk/by-id/google-rom-* /dev/sdb; do '
         'if [ -b "$d" ]; then mkdir -p /mnt/rom; sudo mount -o discard,defaults,noatime,nofail "$d" /mnt/rom 2>/dev/null || true; '
         'break; fi; done; fi; '
@@ -179,13 +179,15 @@ def list_available_build_logs(vm: dict) -> list[dict]:
     if not is_vm_running(vm):
         return []
     script = (
-        'if ! mountpoint -q /mnt/rom && ! mountpoint -q /mnt/recovery && ! mountpoint -q /mnt/kernel && ! mountpoint -q /mnt/port && ! mountpoint -q /mnt/port-rom; then '
+        'if ! mountpoint -q /mnt/rom && ! mountpoint -q /mnt/recovery && ! mountpoint -q /mnt/kernel && ! mountpoint -q /mnt/linux && ! mountpoint -q /mnt/port_rom; then '
         'for d in /dev/disk/by-id/google-rom-disk /dev/disk/by-id/google-rom-general /dev/disk/by-id/google-rom-* /dev/sdb; do '
         'if [ -b "$d" ]; then mkdir -p /mnt/rom; sudo mount -o discard,defaults,noatime,nofail "$d" /mnt/rom 2>/dev/null || true; '
         'break; fi; done; fi; '
         'for p in /mnt/rom/build.log /mnt/rom/build.log.failed /mnt/rom/build.log.prev '
         '/mnt/recovery/build.log /mnt/recovery/build.log.failed '
         '/mnt/kernel/build.log /mnt/kernel/build.log.failed '
+        '/mnt/linux/build.log /mnt/linux/build.log.failed '
+        '/mnt/port_rom/build.log /mnt/port_rom/build.log.failed '
         '/mnt/port/build.log /mnt/port/build.log.failed '
         '/mnt/port-rom/build.log /mnt/port-rom/build.log.failed '
         '/tmp/build.log /mnt/*/logs/*.log /mnt/*/*/logs/*.log /tmp/build_failed_*.log; do '
@@ -317,7 +319,7 @@ def stop_active_build(vm: dict) -> bool:
     cmd = (
         "tmux kill-session -t rom-build 2>/dev/null || true; "
         "sudo rm -f /run/gcp-build-active 2>/dev/null || true; "
-        "pkill -9 -f 'gcp_build_script\\.py|soong_ui|soong_build|ninja|ckati|repo/main\\.py|repo/repo' 2>/dev/null || true; "
+        "pkill -9 -f 'gcp_build_script\\.py|gcp_build_runner\\.sh|soong_ui|soong_build|ninja|ckati|repo/main\\.py|repo/repo|payload-dumper-go|aria2c' 2>/dev/null || true; "
         f"for st in {STATUS_PATHS}; do "
         "[ -f \"$st\" ] && echo \"BUILD_STATUS: CANCELLED ($(date))\" | sudo tee \"$st\" >/dev/null 2>&1 || true; "
         "done"
@@ -331,7 +333,7 @@ def get_running_build_processes(vm: dict) -> list[str]:
     if not is_vm_running(vm):
         return []
     cmd = (
-        "pgrep -fa -E 'gcp_build_script\\.py|soong_ui|soong_build|ninja|ckati|repo/main\\.py|clang|rustc|mka' 2>/dev/null "
+        "pgrep -fa -E 'gcp_build_script\\.py|gcp_build_runner\\.sh|soong_ui|soong_build|ninja|ckati|repo/main\\.py|clang|rustc|mka|payload-dumper-go|aria2c' 2>/dev/null "
         "| grep -v -E 'pgrep|bash -c' | head -n 15"
     )
     res = vm_exec(vm, cmd, check=False, timeout=15)

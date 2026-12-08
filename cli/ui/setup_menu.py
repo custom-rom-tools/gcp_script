@@ -35,11 +35,11 @@ def submenu_upload_env(vm: dict) -> None:
 
 def submenu_upload_sf_key(vm: dict) -> None:
     clear_screen()
-    print_header("UPLOAD SOURCEFORGE SSH KEY (~/.ssh/crave_sf)", vm["instance"])
+    print_header("UPLOAD SOURCEFORGE SSH KEY (~/.ssh/sf_key)", vm["instance"])
     if not require_vm_running(vm, "upload SF SSH key"):
         pause()
         return
-    path = read_input("\nEnter path to SourceForge SSH private key [default: ~/.ssh/crave_sf, q=quit]: ").strip() or "~/.ssh/crave_sf"
+    path = read_input("\nEnter path to SourceForge SSH private key [default: ~/.ssh/sf_key, q=quit]: ").strip() or "~/.ssh/sf_key"
     upload_sf_key(vm, path)
     pause()
 
@@ -110,7 +110,7 @@ def run_tools_menu(vm: dict) -> None:
         print(f" {BOLD}Build Environment & Dependencies:{NC}")
         print(f"   {GREEN}1){NC} Setup Host Environment & Dependencies (Java, ccache, watchdog)")
         print(f"   {GREEN}2){NC} Sync Secrets (.env -> ~/.build_env)")
-        print(f"   {GREEN}3){NC} Upload SourceForge SSH Key (~/.ssh/crave_sf)")
+        print(f"   {GREEN}3){NC} Upload SourceForge SSH Key (~/.ssh/sf_key)")
         print(f"   {GREEN}4){NC} Install / Restart 30-Min Auto-Idle Watchdog")
         print(f"\n {BOLD}Git & Locale Configuration:{NC}")
         print(f"   {GREEN}5){NC} Configure Dummy Git Identity")

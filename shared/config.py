@@ -6,8 +6,21 @@ import json
 from pathlib import Path
 
 DEVICE_ORDER = ["RMX2170", "RMX2061", "RMX3081"]
+TARGET_CONFIGS = ("rom", "recovery", "kernel", "linux", "port_rom")
+CONFIG_ALIASES = {
+    "port-rom": "port_rom",
+    "oem_port": "port_rom",
+    "oem-port": "port_rom",
+    "port": "linux",
+}
 
 _CONFIG_CACHE: dict[str, tuple[Path, dict]] = {}
+
+
+def _canonical_config_filename(name: str) -> str:
+    stem = name[:-5] if name.endswith(".json") else name
+    stem = CONFIG_ALIASES.get(stem.lower(), stem)
+    return f"{stem}.json"
 
 
 def find_repo_root() -> Path:
@@ -36,7 +49,7 @@ def _candidate_config_dirs() -> list[Path]:
 
 def find_config_path(filename: str) -> Path:
     """Return the first existing path for a config JSON file."""
-    fname = filename if filename.endswith(".json") else f"{filename}.json"
+    fname = _canonical_config_filename(filename)
     candidates = [d / fname for d in _candidate_config_dirs()]
     for path in candidates:
         if path.is_file():
@@ -48,7 +61,7 @@ def find_config_path(filename: str) -> Path:
 
 def load_config(name: str, use_cache: bool = True) -> dict:
     """Load a JSON config file (e.g. 'rom', 'recovery', 'kernel', 'vm_preset')."""
-    fname = name if name.endswith(".json") else f"{name}.json"
+    fname = _canonical_config_filename(name)
     if use_cache and fname in _CONFIG_CACHE:
         cached_path, cached_data = _CONFIG_CACHE[fname]
         if cached_path.is_file():
@@ -123,9 +136,9 @@ def get_work_folder(cfg_name: str, key: str, version: str | None = None) -> str 
 
 
 def get_configured_workspaces() -> set[str]:
-    """Return every configured work_dir across rom, recovery, kernel, port, and oem_port configs."""
+    """Return every configured work_dir across all target configs."""
     workspaces: set[str] = set()
-    for cfg_name in ("rom.json", "recovery.json", "kernel.json", "port.json", "oem_port.json"):
+    for cfg_name in TARGET_CONFIGS:
         try:
             data = load_config(cfg_name)
         except Exception:
@@ -143,21 +156,83 @@ def get_configured_workspaces() -> set[str]:
     return workspaces
 
 
-def load_rom_flavor_names() -> list[str]:
-    """Return lowercased ROM keys, display names, and aliases from rom.json."""
+def select_devices(devices_cfg: dict, requested: str | None) -> list[str]:
+    """Return ordered devices or a single resolved device matching ``requested``."""
+    if not requested or requested.lower() == "all":
+        return ordered_devices(devices_cfg)
+    return [resolve_device(devices_cfg, requested)]
+
+
+def _iter_config_devices(cfg_name: str):
+    """Yield ``(device_code, device_cfg)`` tuples for all entries in a target config."""
+    try:
+        data = load_config(cfg_name)
+    except Exception:
+        return
+    for entry in data.values():
+        if not isinstance(entry, dict):
+            continue
+        for dev, dcfg in (entry.get("devices") or {}).items():
+            yield dev, dcfg
+        for ver_cfg in (entry.get("versions") or {}).values():
+            if isinstance(ver_cfg, dict):
+                for dev, dcfg in (ver_cfg.get("devices") or {}).items():
+                    yield dev, dcfg
+
+
+def collect_configured_devices() -> tuple[list[str], str]:
+    """Return unique device codes across all target configs plus the default recovery device."""
+    devices: list[str] = []
+    default_recovery = ""
+    for cfg_name in TARGET_CONFIGS:
+        for code, _dcfg in _iter_config_devices(cfg_name):
+            if code not in devices:
+                devices.append(code)
+            if cfg_name == "recovery" and not default_recovery:
+                default_recovery = code
+    return devices, default_recovery
+
+
+def load_config_tokens(cfg_name: str, *, include_display: bool = True) -> list[str]:
+    """Return lowercased keys, optional display names, and aliases from a config JSON file."""
     names: list[str] = []
     try:
-        data = load_config("rom.json")
+        data = load_config(cfg_name)
     except Exception:
         return []
     for canonical, cfg in data.items():
         if not isinstance(cfg, dict):
             continue
-        for candidate in [canonical, cfg.get("name", ""), *(cfg.get("aliases") or [])]:
+        candidates = [canonical, *(cfg.get("aliases") or [])]
+        if include_display:
+            candidates.insert(1, cfg.get("name", ""))
+        for candidate in candidates:
             val = str(candidate).strip().lower()
             if val and val not in names:
                 names.append(val)
     return names
+
+
+def load_rom_flavor_names() -> list[str]:
+    """Return lowercased ROM keys, display names, and aliases from rom.json."""
+    return load_config_tokens("rom.json", include_display=True)
+
+
+def load_port_rom_names() -> list[str]:
+    """Return lowercased Port ROM keys and aliases from port_rom.json."""
+    return load_config_tokens("port_rom.json", include_display=False)
+
+
+def load_port_rom_keys() -> list[str]:
+    """Return canonical Port ROM keys from port_rom.json."""
+    try:
+        return [k.lower() for k, v in load_config("port_rom.json").items() if isinstance(v, dict)]
+    except Exception:
+        return []
+
+
+load_oem_port_names = load_port_rom_names
+load_oem_port_keys = load_port_rom_keys
 
 
 def build_alias_map(cfg_name: str, extra_map: dict[str, str] | None = None) -> dict[str, str]:
@@ -181,37 +256,12 @@ def build_alias_map(cfg_name: str, extra_map: dict[str, str] | None = None) -> d
 
 
 def get_device_label_map() -> dict[str, str]:
-    """Collect {device_code: codename} from rom.json and recovery.json."""
+    """Collect ``{device_code: codename}`` across all target configs."""
     labels: dict[str, str] = {}
-    try:
-        for entry in load_config("rom.json").values():
-            for ver_cfg in (entry.get("versions") or {}).values():
-                for dev, dcfg in (ver_cfg.get("devices") or {}).items():
-                    if dev not in labels and isinstance(dcfg, dict) and dcfg.get("codename"):
-                        labels[dev] = str(dcfg["codename"])
-    except Exception:
-        pass
-    try:
-        for entry in load_config("recovery.json").values():
-            for dev, dcfg in (entry.get("devices") or {}).items():
-                if dev not in labels and isinstance(dcfg, dict) and dcfg.get("codename"):
-                    labels[dev] = str(dcfg["codename"])
-    except Exception:
-        pass
-    try:
-        for entry in load_config("port.json").values():
-            for dev, dcfg in (entry.get("devices") or {}).items():
-                if dev not in labels and isinstance(dcfg, dict) and dcfg.get("codename"):
-                    labels[dev] = str(dcfg["codename"])
-    except Exception:
-        pass
-    try:
-        for entry in load_config("oem_port.json").values():
-            for dev, dcfg in (entry.get("devices") or {}).items():
-                if dev not in labels and isinstance(dcfg, dict) and dcfg.get("codename"):
-                    labels[dev] = str(dcfg["codename"])
-    except Exception:
-        pass
+    for cfg_name in TARGET_CONFIGS:
+        for dev, dcfg in _iter_config_devices(cfg_name):
+            if dev not in labels and isinstance(dcfg, dict) and dcfg.get("codename"):
+                labels[dev] = str(dcfg["codename"])
     return labels
 
 

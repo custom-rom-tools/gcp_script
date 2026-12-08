@@ -15,7 +15,7 @@ from cli.infra.disk import ensure_disk_attached, resolve_build_disk
 from cli.infra.gcloud import REPO_ROOT
 from cli.infra.ssh import get_vm_state, vm_exec, vm_exec_tty, vm_push
 from cli.infra.vm import ensure_running, ensure_vm_online
-from shared.config import get_display_name, get_work_folder
+from shared.config import get_work_folder
 
 REMOTE_FARM = "~/.gcp_farm"
 _HOST_DIR = REPO_ROOT / "scripts" / "host"
@@ -24,18 +24,6 @@ _HOST_DIR = REPO_ROOT / "scripts" / "host"
 def _read_host_asset(filename: str) -> str:
     path = _HOST_DIR / filename
     return path.read_text(encoding="utf-8") if path.is_file() else ""
-
-
-def _format_display_name(name: str) -> str:
-    n = name.strip()
-    low = n.lower()
-    if low == "all":
-        return "All ROMs & Recovery"
-    for cfg in ("rom", "recovery", "kernel", "port", "oem_port"):
-        disp = get_display_name(cfg, n, default="")
-        if disp:
-            return disp
-    return n.upper()
 
 
 def net_speed_setup_cmd() -> str:
@@ -84,7 +72,7 @@ fi
 if [ -n "$active" ]; then
     echo BUILD_ALREADY_RUNNING
     echo "$active"
-    for f in /mnt/rom/build.status /mnt/recovery/build.status /mnt/kernel/build.status /mnt/port/build.status /mnt/port-rom/build.status; do
+    for f in /mnt/rom/build.status /mnt/recovery/build.status /mnt/kernel/build.status /mnt/linux/build.status /mnt/port_rom/build.status; do
         [ -f "$f" ] && echo "$f: $(cat "$f")"
     done
 else
@@ -239,18 +227,11 @@ sudo mkdir -p {q_mp}
 sudo chown $(id -u):$(id -g) {q_mp} 2>/dev/null || true
 echo {q_mp} | sudo tee {q_mp}/.last_mount >/dev/null 2>&1 || true
 echo {shlex.quote(marker)} | sudo tee {q_target} >/dev/null 2>&1 || true
-if [ {shlex.quote(branch)} = 'recovery' ] && [ {q_mp} != '/mnt/recovery' ]; then
-    sudo mkdir -p {q_mp}/recovery && sudo ln -sfn {q_mp}/recovery /mnt/recovery
-fi
-if [ {shlex.quote(branch)} = 'kernel' ] && [ {q_mp} != '/mnt/kernel' ]; then
-    sudo mkdir -p {q_mp}/kernel && sudo ln -sfn {q_mp}/kernel /mnt/kernel
-fi
-if [ {shlex.quote(branch)} = 'port' ] && [ {q_mp} != '/mnt/port' ]; then
-    sudo mkdir -p {q_mp}/port && sudo ln -sfn {q_mp}/port /mnt/port
-fi
-if [ {shlex.quote(branch)} = 'port-rom' ] && [ {q_mp} != '/mnt/port-rom' ]; then
-    sudo mkdir -p {q_mp}/port-rom && sudo ln -sfn {q_mp}/port-rom /mnt/port-rom
-fi
+for _b in recovery kernel linux port_rom; do
+    if [ {shlex.quote(branch)} = "$_b" ] && [ {q_mp} != "/mnt/$_b" ]; then
+        sudo mkdir -p {q_mp}/$_b && sudo ln -sfn {q_mp}/$_b "/mnt/$_b"
+    fi
+done
 echo "BUILD_STATUS: RUNNING ($BUILD_VARIANT) - $(date)" | sudo tee {q_status} >/dev/null 2>&1 || true
 
 for sw in {q_mp}/swapfile /swapfile; do
@@ -298,31 +279,17 @@ fi
 if [ "$BUILD_EXIT" -eq 0 ]; then
     tmux set-option -t rom-build @build_icon "✓" 2>/dev/null || true
     tmux set-option -t rom-build status-left "#[bg=colour82,fg=colour232,bold] ✓ {build_label} #[bg=colour238,fg=colour255,bold] {detail_label} #[bg=colour235] " 2>/dev/null || true
-    echo "BUILD_STATUS: SUCCESS ($BUILD_VARIANT) - $(date)" > {q_status} 2>/dev/null || true
+    GCP_META_STATUS="SUCCESS ($BUILD_VARIANT) - $(date)"
+    echo "BUILD_STATUS: $GCP_META_STATUS" > {q_status} 2>/dev/null || true
     [ -f "$HOME/.upload_links.log" ] && sudo cp -f "$HOME/.upload_links.log" "{mount_point}/.upload_links.log" 2>/dev/null || true
-    python3 -c '
-import os, sys, importlib.util
-sys.path.extend([os.path.expanduser("~/.gcp_farm"), os.path.expanduser("~/.gcp_farm/scripts")])
-p = os.path.expanduser("~/.gcp_farm/scripts/upload.py")
-if not os.path.exists(p): p = os.path.expanduser("~/upload.py")
-if os.path.exists(p):
-    spec = importlib.util.spec_from_file_location("u", p)
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    log = os.path.expanduser("~/.upload_links.log")
-    if os.path.exists(log) and hasattr(mod, "_update_gcp_metadata_links"):
-        lines = [l.strip() for l in open(log).readlines() if l.strip()]
-        mod._update_gcp_metadata_links(lines)
-    if hasattr(mod, "_update_gcp_metadata_build_status"):
-        mod._update_gcp_metadata_build_status("SUCCESS ('"$BUILD_VARIANT"') - $(date)")
-' 2>/dev/null || true
     echo -e '\\n\\033[1;32m============================================================\\033[0m'
     echo -e '\\033[1;32m [SUCCESS] Build and upload completed successfully!\\033[0m'
     echo -e '\\033[1;32m============================================================\\033[0m'
 else
     tmux set-option -t rom-build @build_icon "✗" 2>/dev/null || true
     tmux set-option -t rom-build status-left "#[bg=colour196,fg=colour255,bold] ✗ {build_label} #[bg=colour238,fg=colour255,bold] {detail_label} #[bg=colour235] " 2>/dev/null || true
-    echo "BUILD_STATUS: FAILED (Exit Code $BUILD_EXIT) - $(date)" > {q_status} 2>/dev/null || true
+    GCP_META_STATUS="FAILED (Exit Code $BUILD_EXIT) - $(date)"
+    echo "BUILD_STATUS: $GCP_META_STATUS" > {q_status} 2>/dev/null || true
     mkdir -p {q_mp}/logs 2>/dev/null || true
     FAIL_LOG="{q_mp}/logs/build_failed_$(date +%Y%m%d_%H%M%S).log"
     cp -f {q_log} "{q_mp}/build.log.failed" 2>/dev/null || true
@@ -330,27 +297,6 @@ else
     echo "FAILED_LOG: {mount_point}/build.log.failed" >> {q_status} 2>/dev/null || true
     echo "FAILED_ARCHIVE: $FAIL_LOG" >> {q_status} 2>/dev/null || true
     [ -f "$HOME/.upload_links.log" ] && sudo cp -f "$HOME/.upload_links.log" "{mount_point}/.upload_links.log" 2>/dev/null || true
-    python3 -c '
-import os, sys, importlib.util
-sys.path.extend([os.path.expanduser("~/.gcp_farm"), os.path.expanduser("~/.gcp_farm/scripts")])
-p = os.path.expanduser("~/.gcp_farm/scripts/upload.py")
-if not os.path.exists(p): p = os.path.expanduser("~/upload.py")
-if os.path.exists(p):
-    spec = importlib.util.spec_from_file_location("u", p)
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    log_p = "{mount_point}/build.log"
-    root_err = ""
-    if os.path.exists(log_p):
-        try:
-            lines = open(log_p, errors="replace").readlines()[-150:]
-            errs = [l.strip() for l in lines if any(k in l.lower() for k in ("failed:", "ninja: build stopped", "error:"))]
-            root_err = "\n".join(errs[-8:])
-        except Exception:
-            pass
-    if hasattr(mod, "_update_gcp_metadata_build_status"):
-        mod._update_gcp_metadata_build_status("FAILED (Exit Code '"$BUILD_EXIT"') - $(date)", root_err)
-' 2>/dev/null || true
     echo -e '\\n\\033[1;31m============================================================\\033[0m'
     echo -e "\\033[1;31m [ERROR] Build stopped or failed with exit code $BUILD_EXIT!\\033[0m"
     echo -e '\\033[1;31m============================================================\\033[0m'
@@ -358,6 +304,36 @@ if os.path.exists(p):
     echo "A permanent failure copy is saved at: {mount_point}/build.log.failed"
     echo "Historical failure archive is saved at: $FAIL_LOG"
 fi
+
+BUILD_EXIT="$BUILD_EXIT" GCP_META_STATUS="$GCP_META_STATUS" GCP_BUILD_LOG={q_log} python3 - <<'EOF_META' 2>/dev/null || true
+import os, sys, importlib.util
+sys.path.extend([os.path.expanduser("~/.gcp_farm"), os.path.expanduser("~/.gcp_farm/scripts")])
+p = os.path.expanduser("~/.gcp_farm/scripts/upload.py")
+if not os.path.exists(p):
+    p = os.path.expanduser("~/upload.py")
+if os.path.exists(p):
+    spec = importlib.util.spec_from_file_location("u", p)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    log = os.path.expanduser("~/.upload_links.log")
+    if os.path.exists(log) and hasattr(mod, "_update_gcp_metadata_links"):
+        with open(log, encoding="utf-8", errors="replace") as fh:
+            lines = [l.strip() for l in fh if l.strip()]
+        mod._update_gcp_metadata_links(lines)
+    root_err = ""
+    if os.environ.get("BUILD_EXIT", "0") != "0":
+        log_p = os.environ.get("GCP_BUILD_LOG", "")
+        if log_p and os.path.exists(log_p):
+            try:
+                with open(log_p, encoding="utf-8", errors="replace") as fh:
+                    lines = fh.readlines()[-150:]
+                errs = [l.strip() for l in lines if any(k in l.lower() for k in ("failed:", "ninja: build stopped", "error:"))]
+                root_err = "\\n".join(errs[-8:])
+            except Exception:
+                pass
+    if hasattr(mod, "_update_gcp_metadata_build_status"):
+        mod._update_gcp_metadata_build_status(os.environ.get("GCP_META_STATUS", ""), root_err)
+EOF_META
 
 sudo rm -f /run/gcp-build-active 2>/dev/null || true
 
@@ -412,7 +388,10 @@ def _watch_failed_build_log(vm: dict, mount_point: str) -> None:
 
 
 def _target_work_folder(target_type: str, name: str, version: str = "") -> str:
-    folder = get_work_folder((target_type or "rom").lower(), name, version)
+    raw = (target_type or "rom").lower()
+    cfg_map = {"port-rom": "port_rom", "oem-port": "port_rom", "oem_port": "port_rom", "port": "linux"}
+    cfg_type = cfg_map.get(raw, raw)
+    folder = get_work_folder(cfg_type, name, version)
     return Path(folder).name if folder else name.lower()
 
 
@@ -453,15 +432,15 @@ def _is_same_build_source(
         p_type == "recovery" or any(r in p_clean for r in ("recovery", "ofrp", "fox", "twrp"))
     ):
         return True
-    if (t_type == "port" or mount_point == "/mnt/port") and (
-        p_type == "port" or any(p in p_clean for p in ("port", "ubuntu", "sailfish", "halium", "hybris"))
+    if (t_type in ("linux", "port") or mount_point == "/mnt/linux") and (
+        p_type in ("linux", "port") or any(p in p_clean for p in ("linux", "port", "ubuntu", "sailfish", "halium", "hybris"))
     ):
         return True
-    if (t_type == "port-rom" or mount_point == "/mnt/port-rom") and (
-        p_type == "port-rom" or any(o in p_clean for o in ("port-rom", "oxygenos", "coloros", "realmeui", "hyperos", "oneui"))
+    if (t_type in ("port_rom", "port-rom") or mount_point == "/mnt/port_rom") and (
+        p_type in ("port_rom", "port-rom") or any(o in p_clean for o in ("port_rom", "port-rom", "oem_port", "oem-port", *load_port_rom_keys()))
     ):
         return True
-    if t_name and t_name in p_clean and (not t_ver or t_ver in p_clean or t_type in ("recovery", "port", "port-rom")):
+    if t_name and t_name in p_clean and (not t_ver or t_ver in p_clean or t_type in ("recovery", "linux", "port", "port_rom", "port-rom")):
         return True
     if disk_mode not in ("general", "shared-recovery"):
         if not p_id or any(k in p_clean for k in (t_type, t_name, f"aosp-{t_ver}", f"rom a{t_ver}")):
@@ -512,7 +491,7 @@ def _check_existing_disk_data(
         "print(json.dumps({'prev': prev, 'used': used, 'dirs': dirs}))\n"
     )
     b64 = base64.b64encode(py_code.encode()).decode()
-    out = (vm_exec(vm, f"python3 -c \"$(printf '%s' '{b64}' | base64 -d)\"", check=False, timeout=30).stdout or "").strip()
+    out = (vm_exec(vm, f"printf '%s' '{b64}' | base64 -d | python3 -", check=False, timeout=30).stdout or "").strip()
     try:
         data = json.loads(out) if out else {}
     except (json.JSONDecodeError, ValueError):
@@ -576,46 +555,22 @@ def dispatch_build(
     if not check_build_slot(vm):
         return False
 
-    if target_type == "recovery":
-        resolved, branch = resolve_build_disk(vm, "recovery"), "recovery"
-        rom_display = _format_display_name(name)
-        target_label, build_label = f"{rom_display} Recovery", "RECOVERY"
-        win_label, detail_label = f"{name}_{device}".lower(), f"{name.upper()} • {device.strip().upper()}"
-        target_id = f"recovery:{name.lower()}:recovery"
-    elif target_type == "kernel":
-        resolved, branch = resolve_build_disk(vm, "kernel"), "kernel"
-        rom_display = _format_display_name(name)
-        flavor_tag = (kernel_flavor or "custom").lower()
-        target_label, build_label = f"{rom_display} A{version} Kernel ({flavor_tag})", f"KERNEL A{version}"
-        win_label, detail_label = f"kernel-{name}-{version}-{flavor_tag}".lower(), f"{flavor_tag.upper()} • {device.strip().upper()}"
-        target_id = f"kernel:{name.lower()}:{version}"
-    elif target_type == "port":
-        resolved, branch = resolve_build_disk(vm, "port"), "port"
-        port_display = _format_display_name(name)
-        target_label, build_label = f"{port_display}", "LINUX OS"
-        win_label, detail_label = f"port-{name}-{device}".lower(), f"{name.upper()} • {device.strip().upper()}"
-        target_id = f"port:{name.lower()}:{version or name.lower()}"
-    elif target_type == "port-rom":
-        resolved, branch = resolve_build_disk(vm, "port-rom"), "port-rom"
-        oem_display = _format_display_name(name)
-        target_label, build_label = f"{oem_display} Port", "PORT ROM A16"
-        win_label, detail_label = f"oem-{name}-{device}".lower(), f"{name.upper()} • {device.strip().upper()}"
-        target_id = f"port-rom:{name.lower()}:16"
-    else:
-        resolved, branch = resolve_build_disk(vm, version), target_type
-        if name.lower() == "all" or "," in name:
-            rom_display = "All ROMs" if name.lower() == "all" else "Multi-ROM Batch"
-            target_label, build_label = f"{rom_display} A{version}", f"BATCH A{version}"
-            win_label, detail_label = f"batch_roms_a{version}".lower(), f"{rom_display} • {device.strip().upper()}"
-        else:
-            rom_display = _format_display_name(name)
-            if rom_kernel_only:
-                target_label, build_label = f"{rom_display} Kernel A{version}", f"ROM KERNEL A{version}"
-                win_label, detail_label = f"{name}_kernel_{device}".lower(), f"{rom_display} Kernel • {device.strip().upper()}"
-            else:
-                target_label, build_label = f"{rom_display} ROM A{version}", f"ROM A{version}"
-                win_label, detail_label = f"{name}_{device}".lower(), f"{rom_display} • {device.strip().upper()}"
-        target_id = f"rom:{name.lower()}:{version}"
+    from cli.targets import resolve_runner_spec
+
+    spec = resolve_runner_spec(
+        target_type, vm,
+        name=name, version=version, device=device, variant=variant,
+        rom_kernel_only=rom_kernel_only, kernel_flavor=kernel_flavor,
+        donor_input=donor_input, base_source=base_source, permissive=permissive,
+    )
+    resolved = spec["resolved"]
+    branch = spec["branch"]
+    target_label = spec["target_label"]
+    build_label = spec["build_label"]
+    win_label = spec["win_label"]
+    detail_label = spec["detail_label"]
+    target_id = spec["target_id"]
+    args = list(spec["args"])
 
     target_disk, mount_point, disk_mode = resolved["disk"], resolved["mount_point"], resolved["mode"]
 
@@ -639,22 +594,6 @@ def dispatch_build(
 
     sync_build_tools_to_vm(vm)
 
-    if target_type == "kernel":
-        args = ["--kernel", name, "--ver", str(version), "--dev", device, "--variant", variant]
-        if kernel_flavor:
-            args.extend(["--kernel-flavor", kernel_flavor])
-    elif target_type == "recovery":
-        args = ["--recovery", name, "--dev", device, "--variant", variant]
-    elif target_type == "port":
-        args = ["--port", name, "--dev", device, "--variant", variant]
-    elif target_type == "port-rom":
-        args = ["--port-rom", name, "--dev", device, "--variant", variant, "--base", base_source or "auto", "--donor", donor_input or "auto"]
-        if not permissive:
-            args.append("--enforcing")
-    else:
-        args = ["--rom", name, "--ver", str(version), "--dev", device, "--variant", variant]
-        if rom_kernel_only:
-            args.append("--kernel-only")
     args.append("--sf" if sf_upload else "--no-sf")
     args.append("--gofile" if gofile_upload else "--no-gofile")
 
@@ -673,7 +612,7 @@ def dispatch_build(
     launch_cmd = (
         "if [ -e /run/gcp-build-active ] || pgrep -x soong_ui >/dev/null 2>&1 || "
         "pgrep -x ninja >/dev/null 2>&1 || pgrep -x ckati >/dev/null 2>&1 || "
-        "pgrep -f '^bash /tmp/gcp_build_script[.]sh$' >/dev/null 2>&1; then "
+        "pgrep -f '^bash /tmp/gcp_build_(runner|script)[.]sh$' >/dev/null 2>&1; then "
         "echo 'An Android build became active before launch; refusing to replace it.' >&2; exit 1; fi; "
         f"printf '%s' '{runner_b64}' | base64 -d > /tmp/gcp_build_runner.sh && "
         "chmod +x /tmp/gcp_build_runner.sh && "

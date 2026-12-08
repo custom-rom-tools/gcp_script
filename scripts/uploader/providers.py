@@ -5,7 +5,9 @@ from __future__ import annotations
 import base64
 import json
 import os
+import shlex
 import subprocess
+import tempfile
 import time
 from pathlib import Path
 
@@ -29,10 +31,11 @@ def get_sf_key() -> Path | None:
             return None
 
     for key_path in (
-        Path.home() / ".ssh" / "crave_sf",
         Path.home() / ".ssh" / "sf_key",
-        Path("/mnt/rom/crave_sf"),
+        Path("/mnt/rom/sf_key"),
         Path("/tmp/sf_key"),
+        Path.home() / ".ssh" / "crave_sf",
+        Path("/mnt/rom/crave_sf"),
     ):
         if key_path.is_file() and key_path.stat().st_size > 0:
             try:
@@ -42,7 +45,7 @@ def get_sf_key() -> Path | None:
             print(f">>> [SF KEY] Using key: {key_path}")
             return key_path
 
-    print(">>> [WARN] SourceForge upload enabled, but crave_sf key or SF_KEY was not found. Skipping SourceForge.")
+    print(">>> [WARN] SourceForge upload enabled, but sf_key or SF_KEY was not found. Skipping SourceForge.")
     return None
 
 
@@ -68,7 +71,7 @@ def upload_sf(files: list[Path], remote_subdir: str, key_file: Path | None) -> s
             timeout=60,
         )
 
-        ssh_cmd = f"ssh -q -i {key_file} -o StrictHostKeyChecking=no"
+        ssh_cmd = f"ssh -q -i {shlex.quote(str(key_file))} -o StrictHostKeyChecking=no"
         cmd = ["rsync", "-avz", "--partial", "--progress", "-e", ssh_cmd, *[str(f) for f in files], f"{SF_USER}@{SF_HOST}:{dest}"]
         res = subprocess.run(cmd)
         if res.returncode == 0:
@@ -120,7 +123,8 @@ def upload_fallback(files: list[Path], remote_subdir: str = "") -> list[tuple[st
         file_uploaded = False
 
         for attempt in range(1, 3):
-            tmp_resp = Path(f"/tmp/gofile_resp_{int(time.time())}_{f.name}.json")
+            with tempfile.NamedTemporaryFile(prefix="gofile_resp_", suffix=".json", delete=False) as tf:
+                tmp_resp = Path(tf.name)
             try:
                 cmd = ["curl", "-s", "-F", f"file=@{f}"]
                 if gofile_folder_id:
@@ -131,7 +135,7 @@ def upload_fallback(files: list[Path], remote_subdir: str = "") -> list[tuple[st
 
                 res = subprocess.run(cmd, timeout=1200)
                 if res.returncode == 0 and tmp_resp.exists():
-                    resp = json.loads(tmp_resp.read_text())
+                    resp = json.loads(tmp_resp.read_text(encoding="utf-8", errors="replace"))
                     if resp.get("status") == "ok":
                         data = resp.get("data", {})
                         if not gofile_folder_id:
@@ -185,16 +189,19 @@ def upload_fallback(files: list[Path], remote_subdir: str = "") -> list[tuple[st
         bin_id = f"realme-atoll-{folder_name[:24]}-{int(time.time())}".lower().replace("_", "-").replace(" ", "-")
         fb_uploaded: list[Path] = []
         for f in failed_files:
-            tmp_fb = Path(f"/tmp/filebin_resp_{int(time.time())}_{f.name}.json")
+            with tempfile.NamedTemporaryFile(prefix="filebin_resp_", suffix=".json", delete=False) as tf:
+                tmp_fb = Path(tf.name)
             try:
                 cmd = [
                     "curl", "-s", "-X", "POST", "--data-binary", f"@{f}",
                     "-H", f"filename: {f.name}", f"https://filebin.net/{bin_id}/{f.name}", "-o", str(tmp_fb),
                 ]
                 res = subprocess.run(cmd, timeout=1200)
-                if res.returncode == 0 and tmp_fb.exists() and "file" in json.loads(tmp_fb.read_text()):
-                    fb_uploaded.append(f)
-                    print(f"    ✔ Uploaded {f.name} to Filebin bin {bin_id}")
+                if res.returncode == 0 and tmp_fb.exists():
+                    raw_fb = tmp_fb.read_text(encoding="utf-8", errors="replace")
+                    if raw_fb and "file" in json.loads(raw_fb):
+                        fb_uploaded.append(f)
+                        print(f"    ✔ Uploaded {f.name} to Filebin bin {bin_id}")
             except Exception as exc:
                 print(f">>> [WARN] Filebin fallback exception for {f.name}: {exc}")
             finally:

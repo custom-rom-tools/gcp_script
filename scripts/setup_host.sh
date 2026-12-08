@@ -135,113 +135,38 @@ chmod 700 "$HOME/.ssh"
 echo "============================================================"
 echo " [4/5] Checking Secondary ROM Storage Disk (Optional)..."
 echo "============================================================"
-# Mount ROM disk to /mnt/rom, Recovery disk to /mnt/recovery, Kernel disk to /mnt/kernel, Linux OS disk to /mnt/port, and Port ROM disk to /mnt/port-rom.
+# Mount ROM disk to /mnt/rom, Recovery disk to /mnt/recovery, Kernel disk to /mnt/kernel, Linux OS disk to /mnt/linux, and Port ROM disk to /mnt/port_rom.
 FOUND_SECONDARY=0
 
-# 0a. Port ROM Kitchen Disk -> /mnt/port-rom
-for port_rom_id in google-port-rom-disk google-rom-port-rom; do
-    PORT_ROM_DEV="/dev/disk/by-id/$port_rom_id"
-    if [ -b "$PORT_ROM_DEV" ]; then
-        FOUND_SECONDARY=1
-        echo "Detected Port ROM Kitchen disk: $PORT_ROM_DEV -> /mnt/port-rom"
-        if ! blkid "$PORT_ROM_DEV" 2>/dev/null | grep -q 'TYPE="ext4"'; then
-            echo "Formatting $PORT_ROM_DEV with ext4..."
-            sudo mkfs.ext4 -m 1 -F "$PORT_ROM_DEV"
+mount_secondary_disk() {
+    local label="$1" mount_pt="$2"
+    shift 2
+    for disk_id in "$@"; do
+        local dev_path="/dev/disk/by-id/$disk_id"
+        if [ -b "$dev_path" ]; then
+            FOUND_SECONDARY=1
+            echo "Detected ${label} disk: $dev_path -> $mount_pt"
+            if ! blkid "$dev_path" 2>/dev/null | grep -q 'TYPE="ext4"'; then
+                echo "Formatting $dev_path with ext4..."
+                sudo mkfs.ext4 -m 1 -F "$dev_path"
+            fi
+            sudo mkdir -p "$mount_pt"
+            if ! mountpoint -q "$mount_pt"; then
+                sudo mount -o discard,defaults,noatime,nofail "$dev_path" "$mount_pt"
+            fi
+            sudo resize2fs "$dev_path" 2>/dev/null || true
+            sudo chown "$USER:$USER" "$mount_pt"
+            echo "${label} storage mounted successfully at $mount_pt."
+            break
         fi
-        sudo mkdir -p /mnt/port-rom
-        if ! mountpoint -q /mnt/port-rom; then
-            sudo mount -o discard,defaults,noatime,nofail "$PORT_ROM_DEV" /mnt/port-rom
-        fi
-        sudo resize2fs "$PORT_ROM_DEV" 2>/dev/null || true
-        sudo chown "$USER:$USER" /mnt/port-rom
-        echo "Port ROM Kitchen storage mounted successfully at /mnt/port-rom."
-        break
-    fi
-done
+    done
+}
 
-# 0. Port Disk -> /mnt/port
-for port_id in google-port-disk google-rom-port; do
-    PORT_DEV="/dev/disk/by-id/$port_id"
-    if [ -b "$PORT_DEV" ]; then
-        FOUND_SECONDARY=1
-        echo "Detected Linux Port disk: $PORT_DEV -> /mnt/port"
-        if ! blkid "$PORT_DEV" 2>/dev/null | grep -q 'TYPE="ext4"'; then
-            echo "Formatting $PORT_DEV with ext4..."
-            sudo mkfs.ext4 -m 1 -F "$PORT_DEV"
-        fi
-        sudo mkdir -p /mnt/port
-        if ! mountpoint -q /mnt/port; then
-            sudo mount -o discard,defaults,noatime,nofail "$PORT_DEV" /mnt/port
-        fi
-        sudo resize2fs "$PORT_DEV" 2>/dev/null || true
-        sudo chown "$USER:$USER" /mnt/port
-        echo "Port storage mounted successfully at /mnt/port."
-        break
-    fi
-done
-
-# 1. Kernel Disk -> /mnt/kernel
-for kern_id in google-kernel-disk google-rom-kernel; do
-    KERN_DEV="/dev/disk/by-id/$kern_id"
-    if [ -b "$KERN_DEV" ]; then
-        FOUND_SECONDARY=1
-        echo "Detected Kernel disk: $KERN_DEV -> /mnt/kernel"
-        if ! blkid "$KERN_DEV" 2>/dev/null | grep -q 'TYPE="ext4"'; then
-            echo "Formatting $KERN_DEV with ext4..."
-            sudo mkfs.ext4 -m 1 -F "$KERN_DEV"
-        fi
-        sudo mkdir -p /mnt/kernel
-        if ! mountpoint -q /mnt/kernel; then
-            sudo mount -o discard,defaults,noatime,nofail "$KERN_DEV" /mnt/kernel
-        fi
-        sudo resize2fs "$KERN_DEV" 2>/dev/null || true
-        sudo chown "$USER:$USER" /mnt/kernel
-        echo "Kernel storage mounted successfully at /mnt/kernel."
-        break
-    fi
-done
-
-# 2. Recovery Disk -> /mnt/recovery
-for rec_id in google-recovery-disk google-rom-recovery; do
-    REC_DEV="/dev/disk/by-id/$rec_id"
-    if [ -b "$REC_DEV" ]; then
-        FOUND_SECONDARY=1
-        echo "Detected Recovery disk: $REC_DEV -> /mnt/recovery"
-        if ! blkid "$REC_DEV" 2>/dev/null | grep -q 'TYPE="ext4"'; then
-            echo "Formatting $REC_DEV with ext4..."
-            sudo mkfs.ext4 -m 1 -F "$REC_DEV"
-        fi
-        sudo mkdir -p /mnt/recovery
-        if ! mountpoint -q /mnt/recovery; then
-            sudo mount -o discard,defaults,noatime,nofail "$REC_DEV" /mnt/recovery
-        fi
-        sudo resize2fs "$REC_DEV" 2>/dev/null || true
-        sudo chown "$USER:$USER" /mnt/recovery
-        echo "Recovery storage mounted successfully at /mnt/recovery."
-        break
-    fi
-done
-
-# 2. ROM & Kernel Disk -> /mnt/rom
-for rom_id in google-rom-disk google-rom-general google-rom-a16 google-rom-a17; do
-    ROM_DEV="/dev/disk/by-id/$rom_id"
-    if [ -b "$ROM_DEV" ]; then
-        FOUND_SECONDARY=1
-        echo "Detected ROM & Kernel disk: $ROM_DEV -> /mnt/rom"
-        if ! blkid "$ROM_DEV" 2>/dev/null | grep -q 'TYPE="ext4"'; then
-            echo "Formatting $ROM_DEV with ext4..."
-            sudo mkfs.ext4 -m 1 -F "$ROM_DEV"
-        fi
-        sudo mkdir -p /mnt/rom
-        if ! mountpoint -q /mnt/rom; then
-            sudo mount -o discard,defaults,noatime,nofail "$ROM_DEV" /mnt/rom
-        fi
-        sudo resize2fs "$ROM_DEV" 2>/dev/null || true
-        sudo chown "$USER:$USER" /mnt/rom
-        echo "ROM storage mounted successfully at /mnt/rom."
-        break
-    fi
-done
+mount_secondary_disk "Port ROM Kitchen" /mnt/port_rom google-port-rom-disk google-rom-port-rom
+mount_secondary_disk "Linux OS" /mnt/linux google-linux-disk google-rom-linux google-port-disk google-rom-port
+mount_secondary_disk "Kernel" /mnt/kernel google-kernel-disk google-rom-kernel
+mount_secondary_disk "Recovery" /mnt/recovery google-recovery-disk google-rom-recovery
+mount_secondary_disk "ROM & Kernel" /mnt/rom google-rom-disk google-rom-general google-rom-a16 google-rom-a17
 
 if [ "$FOUND_SECONDARY" -eq 0 ]; then
     echo "No secondary ROM disk attached at the moment."
@@ -303,7 +228,7 @@ fi
 echo "============================================================"
 echo " Verification:"
 echo "============================================================"
-df -h / /mnt/rom /mnt/recovery /mnt/kernel /mnt/port /mnt/port-rom 2>/dev/null || true
+df -h / /mnt/rom /mnt/recovery /mnt/kernel /mnt/linux /mnt/port_rom 2>/dev/null || true
 swapon --show
 ccache -s
 
