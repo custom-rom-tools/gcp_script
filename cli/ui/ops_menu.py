@@ -110,8 +110,38 @@ def submenu_download_kernel(vm: dict) -> None:
     _download_with_pause(vm, "kernel", "kernel builds")
 
 
-def submenu_download_port(vm: dict) -> None:
-    _download_with_pause(vm, "port", "Linux port builds")
+def submenu_download_port_rom(vm: dict) -> None:
+    _download_with_pause(vm, "port-rom", "OEM Port ROM builds")
+
+
+def submenu_download_linux(vm: dict) -> None:
+    while True:
+        clear_screen()
+        print_header("DOWNLOAD LINUX OS BUILDS (/mnt/port)")
+        print(" Select Linux OS target to download:\n")
+        print(f"   {GREEN}1){NC} Ubuntu Touch (Halium 11.0)")
+        print(f"   {GREEN}2){NC} Sailfish OS (Hybris 18.1)")
+        print(f"   {GREEN}3){NC} All Linux OS Builds")
+        print(f"\n   {CYAN}0){NC} Back\n   {RED}q){NC} Quit")
+        print_divider()
+
+        choice = read_input(" Select option [0-3, q, default: 3]: ").strip().lower() or "3"
+        if choice == "0":
+            return
+        if choice == "1":
+            _download_with_pause(vm, "port-ubuntu", "Ubuntu Touch builds")
+            return
+        if choice == "2":
+            _download_with_pause(vm, "port-sailfish", "Sailfish OS builds")
+            return
+        if choice == "3":
+            _download_with_pause(vm, "port", "Linux OS builds")
+            return
+        print(f"{RED}Invalid choice.{NC}")
+        pause()
+
+
+submenu_download_port = submenu_download_linux
 
 
 def submenu_download_log(vm: dict) -> None:
@@ -135,29 +165,32 @@ def run_downloads_menu(vm: dict) -> None:
         print_header("DOWNLOAD ARTIFACTS & LOGS TO LOCAL")
         print(" Download built ROMs, recoveries, kernels, or build logs from VM:\n")
         print(f"   {GREEN}1){NC} Download Cooked ROMs (.zip)")
-        print(f"   {GREEN}2){NC} Download Recoveries (OrangeFox / TWRP .zip/.img)")
-        print(f"   {GREEN}3){NC} Download Standalone Kernels (AnyKernel3 / boot / dtbo)")
-        print(f"   {GREEN}4){NC} Download Linux Ports (Ubuntu Touch / Sailfish OS)")
-        print(f"   {GREEN}5){NC} Download Build Logs (.log)")
+        print(f"   {GREEN}2){NC} Download Port ROMs (.zip)")
+        print(f"   {GREEN}3){NC} Download Recoveries (OrangeFox / TWRP .zip/.img)")
+        print(f"   {GREEN}4){NC} Download Standalone Kernels (AnyKernel3 / boot / dtbo)")
+        print(f"   {GREEN}5){NC} Download Linux OS (Ubuntu Touch / Sailfish OS)")
+        print(f"   {GREEN}6){NC} Download Build Logs (.log)")
         print(f"\n   {CYAN}0){NC} Back   {RED}q){NC} Quit")
         print_divider()
 
-        choice = read_input(" Select option [0-5, q, default: 0]: ").strip().lower() or "0"
+        choice = read_input(" Select option [0-6, q, default: 0]: ").strip().lower() or "0"
         if choice == "0":
             return
         if choice == "1" and _ensure_vm_online(vm, "download cooked ROMs"):
             download_artifacts(vm, "rom")
             pause()
-        elif choice == "2" and _ensure_vm_online(vm, "download recovery builds"):
+        elif choice == "2" and _ensure_vm_online(vm, "download OEM Port ROMs"):
+            download_artifacts(vm, "port-rom")
+            pause()
+        elif choice == "3" and _ensure_vm_online(vm, "download recovery builds"):
             download_artifacts(vm, "recovery")
             pause()
-        elif choice == "3" and _ensure_vm_online(vm, "download kernel builds"):
+        elif choice == "4" and _ensure_vm_online(vm, "download kernel builds"):
             download_artifacts(vm, "kernel")
             pause()
-        elif choice == "4" and _ensure_vm_online(vm, "download Linux port builds"):
-            download_artifacts(vm, "port")
-            pause()
-        elif choice == "5" and _ensure_vm_online(vm, "download build logs"):
+        elif choice == "5":
+            submenu_download_linux(vm)
+        elif choice == "6" and _ensure_vm_online(vm, "download build logs"):
             logs = list_available_build_logs(vm)
             if not logs:
                 download_artifacts(vm, "log")
@@ -173,7 +206,7 @@ def run_downloads_menu(vm: dict) -> None:
                 for i in parse_selection(sel, len(logs)):
                     download_single_log(vm, logs[i]["path"])
             pause()
-        elif choice not in ("1", "2", "3", "4", "5"):
+        elif choice not in ("1", "2", "3", "4", "5", "6"):
             print(f"{RED}Invalid choice.{NC}")
             pause()
 
@@ -217,7 +250,7 @@ def show_farm_specs(vm: dict) -> None:
     print(f" Allocated CPU     : {GREEN}{f'{vcpus} vCPU' if vcpus else 'Unavailable'}{NC}")
     print(f" Allocated Memory  : {GREEN}{f'{memory_gb} GB RAM' if memory_gb else 'Unavailable'}{NC}")
     print(" Boot Disk         : 30 GB (OS + ccache)")
-    print(f" General Disk      : {vm.get('general_disk') or 'not configured'} -> /mnt/rom, /mnt/recovery, /mnt/kernel, /mnt/port")
+    print(f" General Disk      : {vm.get('general_disk') or 'not configured'} -> /mnt/rom, /mnt/recovery, /mnt/kernel, /mnt/port, /mnt/port-rom")
     print_divider()
 
 

@@ -8,6 +8,7 @@ from cli.ui.prompts import (
     clear_screen, pause, print_divider, print_header,
     prompt_build_options, prompt_build_variant,
     prompt_kernel_device, prompt_kernel_flavor,
+    prompt_oem_port_device, prompt_oem_port_inputs,
     prompt_port_device, prompt_recovery_device, prompt_rom_device,
     read_input,
 )
@@ -305,7 +306,7 @@ def _run_port_build(vm: dict, port_key: str, label: str, device: str) -> None:
     if opts is None:
         return
 
-    print(f"\n>>> Starting {label} Linux Port build on /mnt/port...", flush=True)
+    print(f"\n>>> Starting {label} Linux OS build on /mnt/port...", flush=True)
     dispatch_build(
         vm,
         target_type="port",
@@ -326,8 +327,8 @@ def submenu_port_builds(vm: dict) -> None:
     entries = list(port_data.items())
     while True:
         clear_screen()
-        print_header("LINUX MOBILE PORT BUILDS (/mnt/port)")
-        print(" Choose Linux OS Port Target:\n")
+        print_header("LINUX OS BUILDS (Ubuntu Touch / Sailfish OS, /mnt/port)")
+        print(" Choose Linux OS Target:\n")
         for idx, (_key, cfg) in enumerate(entries, 1):
             branch = cfg.get("device_manifest_branch", "")
             print(f"   {GREEN}{idx}){NC} {cfg['name']}  {CYAN}[{branch}]{NC}")
@@ -346,7 +347,7 @@ def submenu_port_builds(vm: dict) -> None:
                 first_key = entries[0][0]
                 dev = prompt_port_device("Ubuntu Touch + Sailfish OS", first_key)
                 if dev:
-                    _run_port_build(vm, "all", f"All Linux Ports ({dev})", dev)
+                    _run_port_build(vm, "all", f"All Linux OS ({dev})", dev)
             else:
                 pause()
         elif choice.isdigit() and 1 <= int(choice) <= len(entries):
@@ -354,6 +355,66 @@ def submenu_port_builds(vm: dict) -> None:
             dev = prompt_port_device(p_cfg["name"], p_key)
             if dev:
                 _run_port_build(vm, p_key, f"{p_cfg['name']} ({dev})", dev)
+        else:
+            print(f"{RED}Invalid choice.{NC}")
+            pause()
+
+
+def _run_oem_port_build(vm: dict, oem_key: str, oem_cfg: dict, device: str) -> None:
+    if not check_build_slot(vm):
+        pause()
+        return
+    dev_cfg = oem_cfg.get("devices", {}).get(device, {})
+    inputs = prompt_oem_port_inputs(oem_cfg["name"], oem_cfg, dev_cfg.get("default_base_rom", "evolution"))
+    if inputs is None:
+        return
+    donor_input, base_source, permissive = inputs
+    variant = prompt_build_variant(default=oem_cfg.get("default_variant", "userdebug"))
+    if not variant:
+        return
+    opts = prompt_build_options(default_shutdown=False)
+    if opts is None:
+        return
+
+    print(f"\n>>> Starting {oem_cfg['name']} Port Kitchen for {device} on /mnt/port-rom...", flush=True)
+    dispatch_build(
+        vm,
+        target_type="port-rom",
+        name=oem_key,
+        version="16",
+        device=device,
+        variant=variant,
+        sf_upload=opts["sf_upload"],
+        gofile_upload=opts["gofile_upload"],
+        auto_shutdown=opts["auto_shutdown"],
+        format_disk=False,
+        donor_input=donor_input,
+        base_source=base_source,
+        permissive=permissive,
+    )
+    pause()
+
+
+def submenu_oem_port_builds(vm: dict) -> None:
+    oem_data = load_config("oem_port")
+    entries = list(oem_data.items())
+    while True:
+        clear_screen()
+        print_header("ANDROID 16 PORT ROMS KITCHEN (/mnt/port-rom)")
+        print(" Choose Target OEM ROM to Port onto RMX2170 A16 Base:\n")
+        for idx, (_key, cfg) in enumerate(entries, 1):
+            print(f"   {GREEN}{idx}){NC} {cfg['name']}")
+        print(f"\n   {CYAN}0){NC} Back\n   {RED}q){NC} Quit")
+        print_divider()
+
+        choice = read_input(f" Select OEM ROM [0-{len(entries)}, q, default: 1]: ").strip().lower() or "1"
+        if choice == "0":
+            return
+        if choice.isdigit() and 1 <= int(choice) <= len(entries):
+            o_key, o_cfg = entries[int(choice) - 1]
+            dev = prompt_oem_port_device(o_cfg["name"], o_key)
+            if dev:
+                _run_oem_port_build(vm, o_key, o_cfg, dev)
         else:
             print(f"{RED}Invalid choice.{NC}")
             pause()

@@ -11,8 +11,8 @@ from pathlib import Path
 from cli.infra.gcloud import run_gcloud
 from cli.infra.ssh import is_vm_running, vm_exec, vm_exec_tty
 
-STATUS_PATHS = "/mnt/rom/build.status /mnt/recovery/build.status /mnt/kernel/build.status /mnt/port/build.status /tmp/build.status"
-LOG_PATHS = "/mnt/rom/build.log /mnt/recovery/build.log /mnt/kernel/build.log /mnt/port/build.log /tmp/build.log"
+STATUS_PATHS = "/mnt/rom/build.status /mnt/recovery/build.status /mnt/kernel/build.status /mnt/port/build.status /mnt/port-rom/build.status /tmp/build.status"
+LOG_PATHS = "/mnt/rom/build.log /mnt/recovery/build.log /mnt/kernel/build.log /mnt/port/build.log /mnt/port-rom/build.log /tmp/build.log"
 
 _STATUS_SCRIPT = r"""
 _newest_file() {
@@ -162,7 +162,7 @@ def collect_build_status(vm: dict) -> dict:
 
 def get_active_log_path(vm: dict) -> str:
     script = (
-        'if ! mountpoint -q /mnt/rom && ! mountpoint -q /mnt/recovery && ! mountpoint -q /mnt/kernel && ! mountpoint -q /mnt/port; then '
+        'if ! mountpoint -q /mnt/rom && ! mountpoint -q /mnt/recovery && ! mountpoint -q /mnt/kernel && ! mountpoint -q /mnt/port && ! mountpoint -q /mnt/port-rom; then '
         'for d in /dev/disk/by-id/google-rom-disk /dev/disk/by-id/google-rom-general /dev/disk/by-id/google-rom-* /dev/sdb; do '
         'if [ -b "$d" ]; then mkdir -p /mnt/rom; sudo mount -o discard,defaults,noatime,nofail "$d" /mnt/rom 2>/dev/null || true; '
         'break; fi; done; fi; '
@@ -179,7 +179,7 @@ def list_available_build_logs(vm: dict) -> list[dict]:
     if not is_vm_running(vm):
         return []
     script = (
-        'if ! mountpoint -q /mnt/rom && ! mountpoint -q /mnt/recovery && ! mountpoint -q /mnt/kernel && ! mountpoint -q /mnt/port; then '
+        'if ! mountpoint -q /mnt/rom && ! mountpoint -q /mnt/recovery && ! mountpoint -q /mnt/kernel && ! mountpoint -q /mnt/port && ! mountpoint -q /mnt/port-rom; then '
         'for d in /dev/disk/by-id/google-rom-disk /dev/disk/by-id/google-rom-general /dev/disk/by-id/google-rom-* /dev/sdb; do '
         'if [ -b "$d" ]; then mkdir -p /mnt/rom; sudo mount -o discard,defaults,noatime,nofail "$d" /mnt/rom 2>/dev/null || true; '
         'break; fi; done; fi; '
@@ -187,6 +187,7 @@ def list_available_build_logs(vm: dict) -> list[dict]:
         '/mnt/recovery/build.log /mnt/recovery/build.log.failed '
         '/mnt/kernel/build.log /mnt/kernel/build.log.failed '
         '/mnt/port/build.log /mnt/port/build.log.failed '
+        '/mnt/port-rom/build.log /mnt/port-rom/build.log.failed '
         '/tmp/build.log /mnt/*/logs/*.log /mnt/*/*/logs/*.log /tmp/build_failed_*.log; do '
         '[ -f "$p" ] && stat -c "%Y|%s|%n" "$p" 2>/dev/null; '
         'done | sort -rn -t"|" -k1,1 | awk -F"|" \'!seen[$3]++ {printf "%s|%s|%s\\n", $1, $2, $3}\' | head -n 25'

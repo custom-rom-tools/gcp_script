@@ -56,7 +56,12 @@ sudo apt-get install -y \
     xsltproc \
     zip \
     zlib1g-dev \
-    aria2
+    aria2 \
+    p7zip-full \
+    e2fsprogs \
+    brotli
+
+sudo apt-get install -y erofs-utils android-sdk-libsparse-utils 2>/dev/null || true
 
 echo "============================================================"
 echo " [2/5] Installing Google repo Tool on 30GB Boot Disk..."
@@ -130,8 +135,29 @@ chmod 700 "$HOME/.ssh"
 echo "============================================================"
 echo " [4/5] Checking Secondary ROM Storage Disk (Optional)..."
 echo "============================================================"
-# Mount ROM disk to /mnt/rom, Recovery disk to /mnt/recovery, Kernel disk to /mnt/kernel, and Port disk to /mnt/port.
+# Mount ROM disk to /mnt/rom, Recovery disk to /mnt/recovery, Kernel disk to /mnt/kernel, Linux OS disk to /mnt/port, and Port ROM disk to /mnt/port-rom.
 FOUND_SECONDARY=0
+
+# 0a. Port ROM Kitchen Disk -> /mnt/port-rom
+for port_rom_id in google-port-rom-disk google-rom-port-rom; do
+    PORT_ROM_DEV="/dev/disk/by-id/$port_rom_id"
+    if [ -b "$PORT_ROM_DEV" ]; then
+        FOUND_SECONDARY=1
+        echo "Detected Port ROM Kitchen disk: $PORT_ROM_DEV -> /mnt/port-rom"
+        if ! blkid "$PORT_ROM_DEV" 2>/dev/null | grep -q 'TYPE="ext4"'; then
+            echo "Formatting $PORT_ROM_DEV with ext4..."
+            sudo mkfs.ext4 -m 1 -F "$PORT_ROM_DEV"
+        fi
+        sudo mkdir -p /mnt/port-rom
+        if ! mountpoint -q /mnt/port-rom; then
+            sudo mount -o discard,defaults,noatime,nofail "$PORT_ROM_DEV" /mnt/port-rom
+        fi
+        sudo resize2fs "$PORT_ROM_DEV" 2>/dev/null || true
+        sudo chown "$USER:$USER" /mnt/port-rom
+        echo "Port ROM Kitchen storage mounted successfully at /mnt/port-rom."
+        break
+    fi
+done
 
 # 0. Port Disk -> /mnt/port
 for port_id in google-port-disk google-rom-port; do
@@ -277,7 +303,7 @@ fi
 echo "============================================================"
 echo " Verification:"
 echo "============================================================"
-df -h / /mnt/rom /mnt/recovery /mnt/kernel /mnt/port 2>/dev/null || true
+df -h / /mnt/rom /mnt/recovery /mnt/kernel /mnt/port /mnt/port-rom 2>/dev/null || true
 swapon --show
 ccache -s
 

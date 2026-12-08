@@ -43,6 +43,13 @@ def _load_config_devices() -> tuple[list[str], str]:
                     devices.append(code)
     except Exception:
         pass
+    try:
+        for oem_cfg in load_config("oem_port").values():
+            for code in oem_cfg.get("devices") or {}:
+                if code not in devices:
+                    devices.append(code)
+    except Exception:
+        pass
     return devices, default_recovery
 
 
@@ -228,6 +235,18 @@ def discover_candidates(search_dir: Path, build_type: str, remote_subdir: str = 
                     img_path = search_dir / img_name
                     if img_path.is_file() and img_path.stat().st_size > 0:
                         candidates.append(img_path)
+
+        case "port-rom":
+            all_zips = _glob_product_files(search_dir, ".zip")
+            oem_zips = [
+                z for z in all_zips
+                if any(k in z.name.lower() for k in ("oxygenos", "coloros", "realmeui", "hyperos", "oneui", "nothingos", "originos", "pixelui", "helloui", "magicos", "-port-"))
+                and not any(ign in z.name.lower() for ign in ("target_files", "target-files", "symbols", "ota_update"))
+            ]
+            chosen_zips = oem_zips or [z for z in all_zips if is_rom_zip(z)]
+            if chosen_zips:
+                chosen_zips.sort(key=get_build_sort_key, reverse=True)
+                candidates.append(chosen_zips[0])
 
         case "rom" | _:
             all_zips = _glob_product_files(search_dir, ".zip")

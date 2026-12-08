@@ -41,6 +41,7 @@ from builders.common import (  # noqa: E402
     wipe_rom_workspace,
 )
 from builders.kernel import build_standalone_kernel, resolve_kernel_flavors  # noqa: E402
+from builders.oem_port import build_oem_port, dry_run_oem_port  # noqa: E402
 from builders.port import build_port, dry_run_port  # noqa: E402
 from builders.recovery import build_recovery_flavor, recovery_lunch_targets  # noqa: E402
 from builders.rom import build_rom_batch, build_rom_device, dry_run_rom  # noqa: E402
@@ -53,7 +54,11 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--ver", "--version", default=None, help="Android version")
     parser.add_argument("--kernel", default=None, help="Kernel name (atoll)")
     parser.add_argument("--recovery", "--flavor", default=None, help="Recovery flavor: ofrp, twrp, all")
-    parser.add_argument("--port", "--os", default=None, help="Linux port target: ubuntu, sailfish, all")
+    parser.add_argument("--port", "--os", default=None, help="Linux OS target: ubuntu, sailfish, all")
+    parser.add_argument("--port-rom", "--oem-port", dest="port_rom", default=None, help="OEM Port ROM: oxygenos, coloros, realmeui, hyperos, oneui")
+    parser.add_argument("--donor", default="auto", help="Donor A16 preset/URL/path (for --port-rom, default: auto)")
+    parser.add_argument("--base", default="auto", help="RMX2170 A16 base ROM key/zip/dir (for --port-rom, default: auto)")
+    parser.add_argument("--enforcing", action="store_true", help="Keep SELinux enforcing on port-rom boot.img (default patches permissive for bring-up)")
     parser.add_argument("--dev", "--device", default=None, help="Target device code or all")
     parser.add_argument("--variant", "--type", default=None, help="Build variant: userdebug, user, eng")
     parser.add_argument("--kernel-flavor", default=None, help="Kernel flavor: ksu, sukisu, stock, custom, all")
@@ -228,6 +233,30 @@ def _run_port(args: argparse.Namespace, sf_upload: bool, gofile_upload: bool) ->
     return successes, failures, bool(args.dry_run)
 
 
+def _run_port_rom(args: argparse.Namespace, sf_upload: bool, gofile_upload: bool) -> tuple[list[str], list[str], bool]:
+    successes: list[str] = []
+    failures: list[str] = []
+    oem_data = load_config("oem_port")
+    oem_key = resolve_entry(oem_data, args.port_rom, "OEM Port ROM")
+    cfg = oem_data[oem_key]
+    devices = _select_devices(cfg.get("devices", {}), args.dev)
+    variant = args.variant or os.environ.get("BUILD_VARIANT") or cfg.get("default_variant", "userdebug")
+    if args.dry_run:
+        dry_run_oem_port(cfg, oem_key, devices, variant, donor_input=args.donor, base_source=args.base, permissive=not args.enforcing)
+        return successes, failures, True
+
+    os.environ["BUILD_VARIANT"] = variant
+    ok, failed = build_oem_port(
+        cfg, oem_key, devices, variant,
+        donor_input=args.donor, base_source=args.base,
+        permissive=not args.enforcing,
+        sf_upload=sf_upload, gofile_upload=gofile_upload,
+    )
+    successes.extend(f"{cfg['name']} - {d}" for d in ok)
+    failures.extend(f"{cfg['name']} - {d}" for d in failed)
+    return successes, failures, False
+
+
 def _run_rom(args: argparse.Namespace, sf_upload: bool, gofile_upload: bool) -> tuple[list[str], list[str], bool]:
     successes: list[str] = []
     failures: list[str] = []
@@ -355,8 +384,8 @@ def main(argv: list[str] | None = None) -> int:
     successes: list[str] = []
     failures: list[str] = []
 
-    if sum([bool(args.rom), bool(args.recovery), bool(args.kernel), bool(args.port)]) != 1:
-        print("Error: specify exactly one of --rom, --recovery, --kernel, or --port.")
+    if sum([bool(args.rom), bool(args.recovery), bool(args.kernel), bool(args.port), bool(args.port_rom)]) != 1:
+        print("Error: specify exactly one of --rom, --recovery, --kernel, --port, or --port-rom.")
         return 2
 
     try:
@@ -370,6 +399,10 @@ def main(argv: list[str] | None = None) -> int:
                 return report_summary([], [])
         elif args.port:
             successes, failures, early_return = _run_port(args, sf_upload, gofile_upload)
+            if early_return:
+                return report_summary([], [])
+        elif args.port_rom:
+            successes, failures, early_return = _run_port_rom(args, sf_upload, gofile_upload)
             if early_return:
                 return report_summary([], [])
         else:

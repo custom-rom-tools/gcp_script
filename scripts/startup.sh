@@ -44,6 +44,19 @@ for port_id in google-port-disk google-rom-port; do
     fi
 done
 
+# 2c. Mount Port ROM Kitchen disk to /mnt/port-rom if attached
+for port_rom_id in google-port-rom-disk google-rom-port-rom; do
+    dev="/dev/disk/by-id/$port_rom_id"
+    if [ -b "$dev" ]; then
+        mkdir -p /mnt/port-rom
+        if ! mountpoint -q /mnt/port-rom; then
+            mount -o discard,defaults,noatime,nofail "$dev" /mnt/port-rom 2>/dev/null || true
+        fi
+        resize2fs "$dev" 2>/dev/null || true
+        break
+    fi
+done
+
 # 3. Mount ROM disk to /mnt/rom if attached
 for rom_id in google-rom-disk google-rom-general google-rom-a16 google-rom-a17; do
     dev="/dev/disk/by-id/$rom_id"
@@ -58,7 +71,7 @@ for rom_id in google-rom-disk google-rom-general google-rom-a16 google-rom-a17; 
 done
 
 # Fallback: if secondary disk /dev/sdb is attached and none of /mnt/rom, /mnt/recovery, or /mnt/kernel is mounted
-if ! mountpoint -q /mnt/rom && ! mountpoint -q /mnt/recovery && ! mountpoint -q /mnt/kernel && ! mountpoint -q /mnt/port; then
+if ! mountpoint -q /mnt/rom && ! mountpoint -q /mnt/recovery && ! mountpoint -q /mnt/kernel && ! mountpoint -q /mnt/port && ! mountpoint -q /mnt/port-rom; then
     for gen_dev in /dev/disk/by-id/google-rom-* /dev/sdb; do
         if [ -b "$gen_dev" ]; then
             mkdir -p /mnt/rom

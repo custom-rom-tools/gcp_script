@@ -22,13 +22,28 @@ PATTERNS = {
         "halium-boot.img", "hybris-boot.img", "boot.img", "dtbo.img",
         "system.img", "vendor.img", "odm.img", "*sha256*", "*md5*",
     ],
+    "port-ubuntu": [
+        "UbuntuTouch*.zip", "*halium*.zip", "halium-boot.img", "dtbo.img",
+        "system.img", "vendor.img", "odm.img", "*sha256*", "*md5*",
+    ],
+    "port-sailfish": [
+        "SailfishOS*.zip", "*hybris*.zip", "hybris-boot.img", "boot.img", "dtbo.img",
+        "system.img", "vendor.img", "odm.img", "*sha256*", "*md5*",
+    ],
+    "port-rom": [
+        "OxygenOS*.zip", "ColorOS*.zip", "RealmeUI*.zip", "HyperOS*.zip", "OneUI*.zip",
+        "*-Port-*.zip", "*.zip", "*sha256*", "*md5*",
+    ],
 }
 
 ARTIFACT_NAMES = {
     "rom": "ROM ZIPs",
     "recovery": "Recovery Builds",
     "kernel": "Kernel Builds",
-    "port": "Linux Port Builds",
+    "port": "Linux OS Builds",
+    "port-ubuntu": "Ubuntu Touch Builds",
+    "port-sailfish": "Sailfish OS Builds",
+    "port-rom": "OEM Port ROMs",
     "log": "Build Log",
 }
 
@@ -46,12 +61,20 @@ def find_remote_artifacts(vm: dict, artifact_type: str) -> list[tuple[str, str]]
         roots = "/mnt/recovery /mnt/rom /tmp"
         path_filter = "-path '*/out/target/product/*'"
         name_filter = ""
-    elif artifact_type == "port":
+    elif artifact_type in ("port", "port-ubuntu", "port-sailfish"):
         roots = "/mnt/port /mnt/rom /tmp"
         path_filter = "-path '*/out/target/product/*'"
+        if artifact_type == "port-ubuntu":
+            path_filter = "-path '*/ubuntu*'"
+        elif artifact_type == "port-sailfish":
+            path_filter = "-path '*/sailfish*'"
         name_filter = "-not -iname '*target_files*' -not -iname '*symbols*' -not -iname 'ota*'"
+    elif artifact_type == "port-rom":
+        roots = "/mnt/port-rom /mnt/rom /tmp"
+        path_filter = "-path '*/out/target/product/*'"
+        name_filter = "-not -iname '*target_files*' -not -iname '*symbols*' -not -iname 'ota*' -not -path '*/donor_raw/*'"
     else:
-        roots = "/mnt/rom /mnt/recovery /mnt/kernel /mnt/port /tmp"
+        roots = "/mnt/rom /mnt/recovery /mnt/kernel /mnt/port /mnt/port-rom /tmp"
         path_filter = "-path '*/out/target/product/*'"
         name_filter = "-not -iname '*target_files*' -not -iname '*symbols*' -not -iname 'ota*'"
     cmd = (
@@ -128,8 +151,9 @@ def download_log_smart(vm: dict, remote_path: str = "", local_dir: Path | None =
         res = vm_exec(
             vm,
             "ls -t /mnt/rom/build.log.failed /mnt/recovery/build.log.failed "
-            "/mnt/kernel/build.log.failed /mnt/port/build.log.failed /mnt/rom/build.log "
-            "/mnt/recovery/build.log /mnt/kernel/build.log /mnt/port/build.log /tmp/build.log 2>/dev/null | head -n 1",
+            "/mnt/kernel/build.log.failed /mnt/port/build.log.failed /mnt/port-rom/build.log.failed "
+            "/mnt/rom/build.log /mnt/recovery/build.log /mnt/kernel/build.log /mnt/port/build.log "
+            "/mnt/port-rom/build.log /tmp/build.log 2>/dev/null | head -n 1",
             check=False, timeout=15,
         )
         target_remote = (res.stdout or "").strip()
