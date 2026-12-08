@@ -424,7 +424,7 @@ def start_vm(vm: dict) -> bool:
         return False
 
     ip = get_vm_ip(vm)
-    res = vm_exec(vm, 'for d in /mnt/rom /mnt/recovery /mnt/kernel /mnt/port /mnt/port-rom; do mountpoint -q "$d" && echo "$d"; done', check=False, timeout=15)
+    res = vm_exec(vm, 'for d in /mnt/rom /mnt/recovery /mnt/kernel /mnt/linux /mnt/port_rom; do mountpoint -q "$d" && echo "$d"; done', check=False, timeout=15)
     mounts = [line.strip() for line in (res.stdout or "").splitlines() if line.strip()]
     print("")
     print("=" * 60)
@@ -436,7 +436,7 @@ def start_vm(vm: dict) -> bool:
         print("    ℹ No build disk mounted yet.")
     print("=" * 60)
     print("")
-    res = vm_exec(vm, "df -h / /mnt/rom /mnt/recovery /mnt/kernel /mnt/port /mnt/port-rom 2>/dev/null; free -h", check=False, timeout=15)
+    res = vm_exec(vm, "df -h / /mnt/rom /mnt/recovery /mnt/kernel /mnt/linux /mnt/port_rom 2>/dev/null; free -h", check=False, timeout=15)
     if res.stdout:
         print(res.stdout)
     return True

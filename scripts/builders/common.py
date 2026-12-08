@@ -228,6 +228,8 @@ def get_recorded_upload_links() -> list[str]:
         Path("/mnt/rom/.upload_links.log"),
         Path("/mnt/recovery/.upload_links.log"),
         Path("/mnt/kernel/.upload_links.log"),
+        Path("/mnt/linux/.upload_links.log"),
+        Path("/mnt/port_rom/.upload_links.log"),
         Path("/mnt/port/.upload_links.log"),
         Path("/mnt/port-rom/.upload_links.log"),
         Path("/tmp/.upload_links.log"),

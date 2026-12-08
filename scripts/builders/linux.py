@@ -1,4 +1,4 @@
-"""Linux Mobile OS port builder (Ubuntu Touch / Halium 11.0 & Sailfish OS / Hybris 18.1)."""
+"""Linux Mobile OS builder (Ubuntu Touch / Halium 11.0 & Sailfish OS / Hybris 18.1)."""
 
 from __future__ import annotations
 
@@ -23,7 +23,7 @@ from builders.common import (
     upload_artifacts,
 )
 
-PORT_IMAGES = (
+LINUX_IMAGES = (
     "halium-boot.img",
     "hybris-boot.img",
     "boot.img",
@@ -35,10 +35,10 @@ PORT_IMAGES = (
 )
 
 
-def port_lunch_targets(port_cfg: dict, device: str, variant: str) -> list[str]:
+def linux_lunch_targets(linux_cfg: dict, device: str, variant: str) -> list[str]:
     """Expand configured lunch targets for a Linux Mobile device and variant."""
-    dev_cfg = port_cfg.get("devices", {}).get(device, {})
-    templates = list(dev_cfg.get("lunch") or port_cfg.get("lunch_targets") or ["lineage_{device}-{variant}"])
+    dev_cfg = linux_cfg.get("devices", {}).get(device, {})
+    templates = list(dev_cfg.get("lunch") or linux_cfg.get("lunch_targets") or ["lineage_{device}-{variant}"])
     targets: list[str] = []
     for tpl in templates:
         expanded = str(tpl)
@@ -51,25 +51,25 @@ def port_lunch_targets(port_cfg: dict, device: str, variant: str) -> list[str]:
     return targets
 
 
-def dry_run_port(port_cfg: dict, port_key: str, devices: list[str], variant: str) -> None:
-    """Print validated configuration summary for a Linux port target without building."""
-    banner(f"=== [DRY-RUN] Linux Port Configuration Valid: {port_cfg['name']} ===")
-    print(f" Port Key : {port_key} ({port_cfg.get('os_type', '')})")
+def dry_run_linux(linux_cfg: dict, linux_key: str, devices: list[str], variant: str) -> None:
+    """Print validated configuration summary for a Linux OS target without building."""
+    banner(f"=== [DRY-RUN] Linux OS Configuration Valid: {linux_cfg['name']} ===")
+    print(f" OS Key   : {linux_key} ({linux_cfg.get('os_type', '')})")
     print(f" Variant  : {variant}")
-    print(f" Work Dir : {port_cfg['work_dir']}")
-    print(f" Base     : {port_cfg['base_manifest_url']} [{port_cfg['base_manifest_branch']}]")
-    print(f" Manifest : {port_cfg['device_manifest_url']} [{port_cfg['device_manifest_branch']}]")
-    print(f" Targets  : {' '.join(port_cfg.get('build_targets', []))}")
-    if port_cfg.get("optional_targets"):
-        print(f" Optional : {' '.join(port_cfg['optional_targets'])}")
+    print(f" Work Dir : {linux_cfg['work_dir']}")
+    print(f" Base     : {linux_cfg['base_manifest_url']} [{linux_cfg['base_manifest_branch']}]")
+    print(f" Manifest : {linux_cfg['device_manifest_url']} [{linux_cfg['device_manifest_branch']}]")
+    print(f" Targets  : {' '.join(linux_cfg.get('build_targets', []))}")
+    if linux_cfg.get("optional_targets"):
+        print(f" Optional : {' '.join(linux_cfg['optional_targets'])}")
     for device in devices:
-        lunches = ", ".join(port_lunch_targets(port_cfg, device, variant))
-        print(f"  - {device}: lunch={lunches} | Upload -> {device.upper()}/{port_cfg['upload_subdir']}")
+        lunches = ", ".join(linux_lunch_targets(linux_cfg, device, variant))
+        print(f"  - {device}: lunch={lunches} | Upload -> {device.upper()}/{linux_cfg['upload_subdir']}")
 
 
-def _apply_hybris_patches(work_dir: Path, port_cfg: dict) -> None:
+def _apply_hybris_patches(work_dir: Path, linux_cfg: dict) -> None:
     """Run Halium/Hybris tree patches idempotently when provided by the manifest."""
-    if not port_cfg.get("hybris_patches_apply", True):
+    if not linux_cfg.get("hybris_patches_apply", True):
         return
     patch_script = work_dir / "hybris-patches" / "apply-patches.sh"
     if not patch_script.is_file():
@@ -79,11 +79,11 @@ def _apply_hybris_patches(work_dir: Path, port_cfg: dict) -> None:
     run_command(cmd, cwd=work_dir, label=">>> Applying hybris-patches")
 
 
-def _check_port_kernel_config(work_dir: Path, port_cfg: dict, device: str) -> None:
+def _check_linux_kernel_config(work_dir: Path, linux_cfg: dict, device: str) -> None:
     """Run bundled kernel config verifier in non-fatal diagnostic mode if present."""
-    if not port_cfg.get("check_kernel_config", True):
+    if not linux_cfg.get("check_kernel_config", True):
         return
-    dev_cfg = port_cfg.get("devices", {}).get(device, {})
+    dev_cfg = linux_cfg.get("devices", {}).get(device, {})
     defconfig_rel = dev_cfg.get("kernel_config", "atoll_defconfig")
     defconfig = work_dir / defconfig_rel if "/" in defconfig_rel else (
         work_dir / "kernel" / "realme" / "sm7125" / "arch" / "arm64" / "configs" / defconfig_rel
@@ -104,15 +104,15 @@ def _check_port_kernel_config(work_dir: Path, port_cfg: dict, device: str) -> No
             break
 
 
-def _compile_port(
+def _compile_linux(
     work_dir: Path,
-    port_cfg: dict,
+    linux_cfg: dict,
     lunch_targets: list[str],
 ) -> None:
-    """Compile Android HAL and boot images for the selected Halium/Hybris target."""
+    """Compile Android HAL and boot images for the selected Halium/Hybris Linux OS target."""
     nproc = os.cpu_count() or 16
     lunch_chain = " || ".join(f"lunch {shlex.quote(t)}" for t in lunch_targets)
-    targets = list(port_cfg.get("build_targets") or [])
+    targets = list(linux_cfg.get("build_targets") or [])
     target_args = " ".join(shlex.quote(t) for t in targets)
 
     env_cmds = [
@@ -132,11 +132,11 @@ def _compile_port(
     run_command(
         shell_join([*env_cmds, f"m -j{nproc} {target_args}"]),
         cwd=work_dir,
-        label=f">>> Compiling {port_cfg['name']} ({target_args}) [{lunch_targets[0]}]",
+        label=f">>> Compiling {linux_cfg['name']} ({target_args}) [{lunch_targets[0]}]",
         pty=True,
     )
 
-    for opt in port_cfg.get("optional_targets") or []:
+    for opt in linux_cfg.get("optional_targets") or []:
         if opt in targets:
             continue
         if opt == "droidmedia" and not (work_dir / "external" / "droidmedia").is_dir():
@@ -146,7 +146,7 @@ def _compile_port(
         rc = run_command(
             shell_join([*env_cmds, f"m -j{nproc} {shlex.quote(opt)}"]),
             cwd=work_dir,
-            label=f">>> Building optional port target: {opt}",
+            label=f">>> Building optional Linux target: {opt}",
             check=False,
             pty=True,
         )
@@ -162,7 +162,7 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def _package_port_artifacts(work_dir: Path, port_cfg: dict, device: str) -> Path:
+def _package_linux_artifacts(work_dir: Path, linux_cfg: dict, device: str) -> Path:
     """Bundle built boot/dtbo/system/vendor/odm images and metadata into a flashable zip."""
     out_dir = work_dir / "out" / "target" / "product" / device
     if not out_dir.is_dir():
@@ -170,17 +170,17 @@ def _package_port_artifacts(work_dir: Path, port_cfg: dict, device: str) -> Path
 
     built_images = [
         out_dir / img_name
-        for img_name in PORT_IMAGES
+        for img_name in LINUX_IMAGES
         if (out_dir / img_name).is_file() and (out_dir / img_name).stat().st_size > 0
     ]
     if not any(p.name in ("halium-boot.img", "hybris-boot.img", "boot.img") for p in built_images):
         raise RuntimeError("no boot image (halium-boot.img / hybris-boot.img / boot.img) was produced")
 
-    prefix = port_cfg.get("archive_prefix") or port_cfg.get("os_type", "port").upper()
+    prefix = linux_cfg.get("archive_prefix") or linux_cfg.get("os_type", "linux").upper()
     stamp = time.strftime("%Y%m%d-%H%M")
     bundle_path = out_dir / f"{prefix}-{device.upper()}-{stamp}.zip"
 
-    print(f">>> Packaging {len(built_images)} port image(s) into {bundle_path.name}...", flush=True)
+    print(f">>> Packaging {len(built_images)} Linux OS image(s) into {bundle_path.name}...", flush=True)
     sha_lines: list[str] = []
     with zipfile.ZipFile(bundle_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=3, allowZip64=True) as zf:
         for img in built_images:
@@ -197,26 +197,26 @@ def _package_port_artifacts(work_dir: Path, port_cfg: dict, device: str) -> Path
     return bundle_path
 
 
-def build_port(
-    port_cfg: dict,
-    port_key: str,
+def build_linux(
+    linux_cfg: dict,
+    linux_key: str,
     devices: list[str],
     variant: str,
     *,
     sf_upload: bool,
     gofile_upload: bool,
 ) -> tuple[list[str], list[str]]:
-    """Sync, patch, compile, package, and upload a Halium or Hybris Linux port."""
-    work_dir = Path(port_cfg["work_dir"])
+    """Sync, patch, compile, package, and upload a Halium or Hybris Linux Mobile OS build."""
+    work_dir = Path(linux_cfg["work_dir"])
     work_dir.mkdir(parents=True, exist_ok=True)
     os.chdir(work_dir)
 
-    port_name = port_cfg["name"]
+    linux_name = linux_cfg["name"]
     banner(
-        f"Building {port_name} for {', '.join(devices)}\n"
+        f"Building {linux_name} for {', '.join(devices)}\n"
         f" Workspace : {work_dir}\n"
-        f" Base Repo : {port_cfg['base_manifest_url']} [{port_cfg['base_manifest_branch']}]\n"
-        f" Manifest  : {port_cfg['device_manifest_url']} [{port_cfg['device_manifest_branch']}]\n"
+        f" Base Repo : {linux_cfg['base_manifest_url']} [{linux_cfg['base_manifest_branch']}]\n"
+        f" Manifest  : {linux_cfg['device_manifest_url']} [{linux_cfg['device_manifest_branch']}]\n"
         f" Variant   : {variant}"
     )
 
@@ -225,52 +225,52 @@ def build_port(
     for path in work_dir.glob("device/realme/RMX*"):
         shutil.rmtree(path, ignore_errors=True)
 
-    repo_init(work_dir, port_cfg["base_manifest_url"], port_cfg["base_manifest_branch"], git_lfs=True)
-    clone_local_manifest(work_dir, port_cfg["device_manifest_url"], port_cfg["device_manifest_branch"])
+    repo_init(work_dir, linux_cfg["base_manifest_url"], linux_cfg["base_manifest_branch"], git_lfs=True)
+    clone_local_manifest(work_dir, linux_cfg["device_manifest_url"], linux_cfg["device_manifest_branch"])
     clean_sources(work_dir)
     sync_sources(work_dir)
-    _apply_hybris_patches(work_dir, port_cfg)
-    invoke_helper("patch.py", ["--target", "port", "--flavor", port_key, "--dev", "all"], work_dir)
+    _apply_hybris_patches(work_dir, linux_cfg)
+    invoke_helper("patch.py", ["--target", "linux", "--flavor", linux_key, "--dev", "all"], work_dir)
 
     successes: list[str] = []
     failures: list[str] = []
     uploads = UploadQueue() if len(devices) > 1 else None
     for device in devices:
         try:
-            _check_port_kernel_config(work_dir, port_cfg, device)
+            _check_linux_kernel_config(work_dir, linux_cfg, device)
             out_dir = work_dir / "out" / "target" / "product" / device
             if out_dir.is_dir():
-                for stale_img in PORT_IMAGES:
+                for stale_img in LINUX_IMAGES:
                     candidate = out_dir / stale_img
                     if candidate.is_file():
                         candidate.unlink()
-                prefix = port_cfg.get("archive_prefix") or ""
+                prefix = linux_cfg.get("archive_prefix") or ""
                 if prefix:
                     for stale_zip in out_dir.glob(f"{prefix}-{device.upper()}-*.zip*"):
                         if stale_zip.is_file():
                             stale_zip.unlink()
 
-            lunch_targets = port_lunch_targets(port_cfg, device, variant)
-            _compile_port(work_dir, port_cfg, lunch_targets)
-            bundle = _package_port_artifacts(work_dir, port_cfg, device)
+            lunch_targets = linux_lunch_targets(linux_cfg, device, variant)
+            _compile_linux(work_dir, linux_cfg, lunch_targets)
+            bundle = _package_linux_artifacts(work_dir, linux_cfg, device)
 
-            remote_subdir = f"{device.upper()}/{port_cfg['upload_subdir']}"
+            remote_subdir = f"{device.upper()}/{linux_cfg['upload_subdir']}"
             if uploads is not None:
                 uploads.submit(
-                    device, work_dir, remote_subdir, device, "port",
+                    device, work_dir, remote_subdir, device, "linux",
                     sf_upload=sf_upload, gofile_upload=gofile_upload, artifact_path=bundle,
                 )
             elif not upload_artifacts(
-                work_dir, remote_subdir, device, "port",
+                work_dir, remote_subdir, device, "linux",
                 sf_upload=sf_upload, gofile_upload=gofile_upload, artifact_path=bundle,
             ):
                 raise RuntimeError("upload failed")
 
             successes.append(device)
-            print(f"\n>>> [SUCCESS] {port_name} build succeeded for {device}!", flush=True)
+            print(f"\n>>> [SUCCESS] {linux_name} build succeeded for {device}!", flush=True)
         except Exception as exc:
             failures.append(f"{device} ({exc})")
-            print(f"\n>>> [FAILED] {port_name} for {device}: {exc}", flush=True)
+            print(f"\n>>> [FAILED] {linux_name} for {device}: {exc}", flush=True)
             print(">>> Stopping device batch after the first failure; later devices were not started.", flush=True)
             break
 
@@ -279,3 +279,36 @@ def build_port(
         uploads.close()
 
     return successes, failures
+
+
+def run_cli(args, sf_upload: bool, gofile_upload: bool) -> tuple[list[str], list[str], bool]:
+    """Execute or dry-run a Linux OS build from parsed CLI arguments."""
+    from shared.config import load_config, resolve_entry, select_devices
+
+    successes: list[str] = []
+    failures: list[str] = []
+    linux_data = load_config("linux")
+    target_arg = getattr(args, "linux", None) or getattr(args, "port", None) or ""
+    if target_arg.lower() == "all":
+        linux_keys = list(linux_data.keys())
+    else:
+        linux_keys = [
+            resolve_entry(linux_data, item.strip(), "Linux OS")
+            for item in target_arg.split(",") if item.strip()
+        ]
+
+    for l_key in linux_keys:
+        cfg = linux_data[l_key]
+        devices = select_devices(cfg.get("devices", {}), args.dev)
+        variant = args.variant or os.environ.get("BUILD_VARIANT") or cfg.get("default_variant", "userdebug")
+        if args.dry_run:
+            dry_run_linux(cfg, l_key, devices, variant)
+            continue
+
+        os.environ["BUILD_VARIANT"] = variant
+        ok, failed = build_linux(cfg, l_key, devices, variant, sf_upload=sf_upload, gofile_upload=gofile_upload)
+        successes.extend(f"{cfg['name']} - {d}" for d in ok)
+        failures.extend(f"{cfg['name']} - {d}" for d in failed)
+        if failures:
+            break
+    return successes, failures, bool(args.dry_run)

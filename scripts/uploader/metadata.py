@@ -27,7 +27,7 @@ def get_workspace_roots() -> list[Path]:
     for ws in sorted(_shared_workspaces()):
         add(Path(ws))
 
-    for mount_root in (Path("/mnt/kernel"), Path("/mnt/rom"), Path("/mnt/recovery"), Path("/mnt/port"), Path("/mnt/port-rom")):
+    for mount_root in (Path("/mnt/kernel"), Path("/mnt/rom"), Path("/mnt/recovery"), Path("/mnt/linux"), Path("/mnt/port_rom")):
         if mount_root.is_dir():
             try:
                 for sub in sorted(mount_root.iterdir()):
@@ -249,6 +249,8 @@ def record_links(entries: list[tuple[str, str, str]], remote_subdir: str) -> Non
         Path("/mnt/rom/.upload_links.log"),
         Path("/mnt/recovery/.upload_links.log"),
         Path("/mnt/kernel/.upload_links.log"),
+        Path("/mnt/linux/.upload_links.log"),
+        Path("/mnt/port_rom/.upload_links.log"),
         Path("/mnt/port/.upload_links.log"),
         Path("/mnt/port-rom/.upload_links.log"),
         Path("/tmp/.upload_links.log"),

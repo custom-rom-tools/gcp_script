@@ -154,7 +154,7 @@ def build_rom_device(
     patch_target = str(ver_cfg.get("patch_target") or "")
     if not patch_target:
         subdir = ver_cfg.get("upload_subdir_suffix") or ver_cfg.get("upload_subdir", "")
-        match = re.search(r"(?:/|^)(16|17)$", subdir)
+        match = re.search(r"(?:/|^)(\d{2})$", subdir)
         patch_target = match.group(1) if match else ""
     invoke_helper("patch.py", ["--target", patch_target, "--rom", label_prefix, "--dev", device], work_dir)
 
@@ -261,3 +261,126 @@ def build_rom_batch(
     failures.extend(uploads.finish())
     uploads.close()
     return successes, failures
+
+
+def run_cli(args, sf_upload: bool, gofile_upload: bool) -> tuple[list[str], list[str], bool]:
+    """Execute or dry-run a single or multi-ROM Android build from parsed CLI arguments."""
+    from builders.common import archive_failure_log, wipe_rom_workspace
+    from shared.config import load_config, resolve_entry, select_devices
+
+    successes: list[str] = []
+    failures: list[str] = []
+    rom_data = load_config("rom")
+
+    if args.rom.lower() == "all" or "," in args.rom:
+        version = str(args.ver) if args.ver else "16"
+        if args.rom.lower() == "all":
+            candidate_roms = [(k, cfg) for k, cfg in rom_data.items() if version in cfg.get("versions", {})]
+        else:
+            candidate_roms = []
+            for item in (t.strip() for t in args.rom.split(",") if t.strip()):
+                r_key = resolve_entry(rom_data, item, "ROM")
+                r_cfg = rom_data[r_key]
+                if version not in r_cfg.get("versions", {}):
+                    raise KeyError(f"ROM '{r_cfg['name']}' has no configured version for Android {version}.")
+                candidate_roms.append((r_key, r_cfg))
+        if not candidate_roms:
+            raise KeyError(f"No ROMs configured for Android version '{version}'.")
+
+        total_roms = len(candidate_roms)
+        for rom_idx, (r_key, r_cfg) in enumerate(candidate_roms, start=1):
+            rom_name = r_cfg.get("name", r_key)
+            ver_cfg = r_cfg["versions"][version]
+            devices_cfg = ver_cfg.get("devices", {})
+            devices = select_devices(devices_cfg, args.dev)
+            variant = args.variant or os.environ.get("BUILD_VARIANT") or r_cfg.get("default_variant", "userdebug")
+
+            if args.dry_run:
+                dry_run_rom(r_cfg, ver_cfg, devices, variant)
+                continue
+
+            banner(
+                f"[{rom_idx}/{total_roms}] BATCH PIPELINE: {rom_name} (Android {version})\n"
+                f" Devices   : {', '.join(devices)}\n"
+                f" Workspace : {ver_cfg['work_dir']}\n"
+                f" Target    : {ver_cfg.get('build_target', 'bacon')}"
+            )
+            work_dir = Path(ver_cfg["work_dir"])
+            rom_successes: list[str] = []
+            rom_failures: list[str] = []
+            try:
+                if len(devices) == 1:
+                    device = devices[0]
+                    try:
+                        build_rom_device(
+                            work_dir, ver_cfg, device, devices_cfg[device], variant,
+                            sf_upload=sf_upload, gofile_upload=gofile_upload, label_prefix=rom_name,
+                        )
+                        rom_successes.append(f"{rom_name} {version} - {device}")
+                    except Exception as exc:
+                        rom_failures.append(f"{rom_name} {version} - {device} ({exc})")
+                        print(f"\n>>> [ERROR] Failed to build {rom_name} for {device}: {exc}", flush=True)
+                else:
+                    ok, failed = build_rom_batch(
+                        work_dir, r_cfg, ver_cfg, devices, variant, sf_upload=sf_upload, gofile_upload=gofile_upload,
+                    )
+                    rom_successes.extend(f"{rom_name} {version} - {d}" for d in ok)
+                    rom_failures.extend(f"{rom_name} {version} - {d}" for d in failed)
+            except Exception as exc:
+                rom_failures.append(f"{rom_name} {version} ({exc})")
+                print(f"\n>>> [ERROR] Batch build aborted for {rom_name}: {exc}", flush=True)
+
+            successes.extend(rom_successes)
+            failures.extend(rom_failures)
+            if rom_failures:
+                archive_failure_log(disk_mount=ver_cfg.get("disk_mount", "/mnt/rom"), rom_key=r_key, version=version, work_dir=work_dir)
+                print(">>> Multi-ROM batch stopped after failure; preserving the source and output tree.", flush=True)
+                break
+            wipe_rom_workspace(disk_mount=ver_cfg.get("disk_mount", "/mnt/rom"), work_dir=work_dir)
+
+        return successes, failures, bool(args.dry_run)
+
+    rom_cfg = rom_data[resolve_entry(rom_data, args.rom, "ROM")]
+    versions = rom_cfg.get("versions", {})
+    if not versions:
+        raise KeyError(f"{rom_cfg['name']} has no configured versions.")
+    version = str(args.ver) if args.ver else next(iter(versions))
+    if version not in versions:
+        raise KeyError(f"Version '{version}' not configured for {rom_cfg['name']}. Available: {', '.join(versions)}")
+
+    ver_cfg = versions[version]
+    devices_cfg = ver_cfg.get("devices", {})
+    devices = select_devices(devices_cfg, args.dev)
+    variant = args.variant or os.environ.get("BUILD_VARIANT") or rom_cfg.get("default_variant", "userdebug")
+
+    rom_konly = bool(args.kernel_only)
+    build_target = "bootimage dtboimage" if rom_konly else ver_cfg.get("build_target", "bacon")
+    rom_upload_type = "kernel" if rom_konly else "rom"
+    subdir_override = f"{ver_cfg['upload_subdir_suffix']}/Kernel" if rom_konly else ""
+
+    if args.dry_run:
+        dry_run_rom(rom_cfg, ver_cfg, devices, variant, build_target_override=build_target)
+        return successes, failures, True
+
+    if len(devices) == 1:
+        device = devices[0]
+        try:
+            build_rom_device(
+                Path(ver_cfg["work_dir"]), ver_cfg, device, devices_cfg[device], variant,
+                build_target=build_target, upload_type=rom_upload_type,
+                upload_subdir=(f"{device}/{subdir_override}" if subdir_override else None),
+                sf_upload=sf_upload, gofile_upload=gofile_upload, label_prefix=rom_cfg["name"],
+            )
+            successes.append(f"{rom_cfg['name']} {version} - {device}" + (" (Kernel)" if rom_konly else ""))
+        except Exception as exc:
+            failures.append(f"{rom_cfg['name']} {version} - {device} ({exc})")
+            print(f"\n>>> [ERROR] Failed to build {rom_cfg['name']} for {device}: {exc}", flush=True)
+    else:
+        ok, failed = build_rom_batch(
+            Path(ver_cfg["work_dir"]), rom_cfg, ver_cfg, devices, variant,
+            sf_upload=sf_upload, gofile_upload=gofile_upload,
+            build_target=build_target, upload_type=rom_upload_type, upload_subdir_override=subdir_override,
+        )
+        successes.extend(f"{rom_cfg['name']} {version} - {d}" for d in ok)
+        failures.extend(f"{rom_cfg['name']} {version} - {d}" for d in failed)
+    return successes, failures, False

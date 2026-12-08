@@ -270,8 +270,8 @@ def submenu_disk_manager(vm: dict) -> None:
         print(f" {GREEN}2){NC} Create Shared General Disk       ({GENERAL_DISK}, 500GB -> /mnt/rom)")
         print(f" {GREEN}3){NC} Create Recovery Build Disk       ({DISK_PRESETS['recovery']['name']}, 300GB -> /mnt/recovery)")
         print(f" {GREEN}4){NC} Create Standalone Kernel Disk      ({DISK_PRESETS['kernel']['name']}, 100GB -> /mnt/kernel)")
-        print(f" {GREEN}5){NC} Create Linux OS Build Disk       ({DISK_PRESETS['port']['name']}, 350GB -> /mnt/port)")
-        print(f" {GREEN}6){NC} Create Port ROM Kitchen Disk     ({DISK_PRESETS['port_rom']['name']}, 350GB -> /mnt/port-rom)")
+        print(f" {GREEN}5){NC} Create Linux OS Build Disk       ({DISK_PRESETS['linux']['name']}, 350GB -> /mnt/linux)")
+        print(f" {GREEN}6){NC} Create Port ROM Kitchen Disk     ({DISK_PRESETS['port_rom']['name']}, 350GB -> /mnt/port_rom)")
         print(f" {GREEN}7){NC} Create Custom Disk (choose name & size)")
         print(f" {GREEN}8){NC} Attach Unattached Disk           {GREEN}9){NC} Detach Attached Disk")
         print(f" {GREEN}10){NC} Mount Attached Disk (/mnt/...)   {GREEN}11){NC} Format Secondary Disk (ext4)")
@@ -294,9 +294,9 @@ def submenu_disk_manager(vm: dict) -> None:
         elif choice == "4":
             create_disk_action(vm, DISK_PRESETS["kernel"]["name"], 100, "Dedicated 100GB Standalone Kernel Build Disk (/mnt/kernel)")
         elif choice == "5":
-            create_disk_action(vm, DISK_PRESETS["port"]["name"], 350, "Dedicated 350GB Linux OS Build Disk (/mnt/port)")
+            create_disk_action(vm, DISK_PRESETS["linux"]["name"], 350, "Dedicated 350GB Linux OS Build Disk (/mnt/linux)")
         elif choice == "6":
-            create_disk_action(vm, DISK_PRESETS["port_rom"]["name"], 350, "Dedicated 350GB Port ROM Kitchen Disk (/mnt/port-rom)")
+            create_disk_action(vm, DISK_PRESETS["port_rom"]["name"], 350, "Dedicated 350GB Port ROM Kitchen Disk (/mnt/port_rom)")
         elif choice == "7":
             d_name = read_input("\nEnter new disk name [q=quit]: ").strip()
             if d_name:
@@ -392,8 +392,8 @@ def submenu_swap_manager(vm: dict) -> None:
         print(f"\n {GREEN}1){NC} Create/Enable Swap on /mnt/rom        (32GB default)")
         print(f" {GREEN}2){NC} Create/Enable Swap on /mnt/recovery   (16GB default)")
         print(f" {GREEN}3){NC} Create/Enable Swap on /mnt/kernel     (16GB default)")
-        print(f" {GREEN}4){NC} Create/Enable Swap on /mnt/port       (24GB default)")
-        print(f" {GREEN}5){NC} Create/Enable Swap on /mnt/port-rom   (24GB default)")
+        print(f" {GREEN}4){NC} Create/Enable Swap on /mnt/linux      (24GB default)")
+        print(f" {GREEN}5){NC} Create/Enable Swap on /mnt/port_rom   (24GB default)")
         print(f" {GREEN}6){NC} Create/Enable Swap on Boot Disk (/)   (8GB persistent)")
         print(f" {YELLOW}7){NC} Turn OFF all swap (keep files)")
         print(f" {RED}8){NC} Delete Specific Swapfile               {RED}9){NC} Turn OFF & Delete ALL Swapfiles")
@@ -406,7 +406,7 @@ def submenu_swap_manager(vm: dict) -> None:
         if choice in ("r", "reload", "refresh"):
             continue
         if choice in ("1", "2", "3", "4", "5"):
-            mounts = {"1": ("/mnt/rom", 32), "2": ("/mnt/recovery", 16), "3": ("/mnt/kernel", 16), "4": ("/mnt/port", 24), "5": ("/mnt/port-rom", 24)}
+            mounts = {"1": ("/mnt/rom", 32), "2": ("/mnt/recovery", 16), "3": ("/mnt/kernel", 16), "4": ("/mnt/linux", 24), "5": ("/mnt/port_rom", 24)}
             mp, default_sz = mounts[choice]
             sz = _prompt_size(default_sz)
             if sz > 0:

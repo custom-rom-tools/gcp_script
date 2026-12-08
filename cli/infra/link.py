@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-import os
 import re
+import tempfile
 from pathlib import Path
 
 from cli.infra.ssh import is_vm_running, vm_exec
@@ -41,8 +41,10 @@ def _write_metadata_links(vm: dict, deduped_oldest_first: list[str]) -> None:
     try:
         from cli.infra.gcloud import run_gcloud
         val = "\n".join(deduped_oldest_first[-100:]) + ("\n" if deduped_oldest_first else "")
-        tmp_path = f"/tmp/gcp_links_{os.getpid()}.txt"
-        Path(tmp_path).write_text(val, encoding="utf-8")
+        tmp_path: Path | None = None
+        with tempfile.NamedTemporaryFile(mode="w", suffix=".txt", prefix="gcp_links_", delete=False, encoding="utf-8") as fh:
+            fh.write(val)
+            tmp_path = Path(fh.name)
         try:
             args = [
                 "compute", "instances", "add-metadata", vm["instance"],
@@ -52,10 +54,8 @@ def _write_metadata_links(vm: dict, deduped_oldest_first: list[str]) -> None:
                 args.append(f"--project={vm['project']}")
             run_gcloud(args, check=False, timeout=15)
         finally:
-            try:
-                Path(tmp_path).unlink(missing_ok=True)
-            except OSError:
-                pass
+            if tmp_path is not None:
+                tmp_path.unlink(missing_ok=True)
     except Exception:
         pass
 
@@ -81,7 +81,7 @@ def sync_links_from_vm(vm: dict) -> list[str]:
         cmd = (
             "for f in ~/.upload_links.log /mnt/rom/.upload_links.log "
             "/mnt/recovery/.upload_links.log /mnt/kernel/.upload_links.log "
-            "/mnt/port/.upload_links.log /mnt/port-rom/.upload_links.log /tmp/.upload_links.log; do "
+            "/mnt/linux/.upload_links.log /mnt/port_rom/.upload_links.log /mnt/port/.upload_links.log /mnt/port-rom/.upload_links.log /tmp/.upload_links.log; do "
             "  [ -s \"$f\" ] && cat \"$f\"; "
             "done 2>/dev/null"
         )
@@ -103,7 +103,7 @@ def sync_links_from_vm(vm: dict) -> list[str]:
         b64 = base64.b64encode(payload.encode("utf-8")).decode("ascii")
         update_cmd = (
             f"printf '%s' '{b64}' | base64 -d > ~/.upload_links.log; "
-            "for d in /mnt/rom /mnt/recovery /mnt/kernel /mnt/port /mnt/port-rom /tmp; do "
+            "for d in /mnt/rom /mnt/recovery /mnt/kernel /mnt/linux /mnt/port_rom /tmp; do "
             "  [ -d \"$d\" ] && [ -w \"$d\" ] && cp -f ~/.upload_links.log \"$d/.upload_links.log\" 2>/dev/null || true; "
             "done"
         )

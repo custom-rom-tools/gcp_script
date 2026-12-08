@@ -6,7 +6,6 @@ Main interactive dashboard and headless CLI entrypoint for ROM, recovery, and ke
 
 from __future__ import annotations
 
-import argparse
 import importlib
 import sys
 from pathlib import Path
@@ -15,6 +14,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+from cli import targets as cli_targets  # noqa: E402
 from cli.infra import (  # noqa: E402
     billing,
     disk,
@@ -28,6 +28,11 @@ from cli.infra import (  # noqa: E402
     tool,
     vm as vm_svc,
 )
+from cli.targets import android as target_android  # noqa: E402
+from cli.targets import kernel as target_kernel  # noqa: E402
+from cli.targets import linux as target_linux  # noqa: E402
+from cli.targets import port_rom as target_port_rom  # noqa: E402
+from cli.targets import recovery as target_recovery  # noqa: E402
 from cli.ui import (  # noqa: E402
     build_menu,
     ops_menu,
@@ -37,7 +42,6 @@ from cli.ui import (  # noqa: E402
     vm_menu,
 )
 from shared import config as shared_config  # noqa: E402
-from shared.config import load_config, resolve_entry  # noqa: E402
 
 
 def reload_all() -> None:
@@ -45,7 +49,8 @@ def reload_all() -> None:
     for module in (
         shared_config,
         gcloud, ssh, vm_svc, disk, swap, monitor, download, link, billing, tool, runner,
-        prompts, build_menu, vm_menu, storage_menu, ops_menu, setup_menu,
+        prompts, target_android, target_port_rom, target_linux, target_kernel, target_recovery,
+        cli_targets, build_menu, vm_menu, storage_menu, ops_menu, setup_menu,
     ):
         importlib.reload(module)
 
@@ -72,10 +77,10 @@ def run_build_dashboard(vm: dict) -> None:
         prompts.print_section("[BUILD TARGETS]")
         print(f"   {prompts.GREEN}1){prompts.NC} Android 16 ROMs")
         print(f"   {prompts.GREEN}2){prompts.NC} Android 17 ROMs")
-        print(f"   {prompts.GREEN}3){prompts.NC} Port ROMs (A16 OEM Kitchen, /mnt/port-rom)")
+        print(f"   {prompts.GREEN}3){prompts.NC} Port ROMs (A16 OEM Kitchen, /mnt/port_rom)")
         print(f"   {prompts.GREEN}4){prompts.NC} Recovery (/mnt/recovery)")
         print(f"   {prompts.GREEN}5){prompts.NC} Kernel (Standalone AnyKernel3, /mnt/kernel)")
-        print(f"   {prompts.GREEN}6){prompts.NC} Linux OS (Ubuntu Touch / Sailfish OS, /mnt/port)")
+        print(f"   {prompts.GREEN}6){prompts.NC} Linux OS (Ubuntu Touch / Sailfish OS, /mnt/linux)")
         print()
         prompts.print_section("[DOWNLOADS TO MAC]")
         print(f"   {prompts.GREEN}7){prompts.NC} Download ROM (.zip)")
@@ -122,12 +127,12 @@ def run_build_dashboard(vm: dict) -> None:
             continue
 
         actions = {
-            "1": lambda: build_menu.submenu_android_builds(vm, "16"),
-            "2": lambda: build_menu.submenu_android_builds(vm, "17"),
-            "3": lambda: build_menu.submenu_oem_port_builds(vm),
-            "4": lambda: build_menu.submenu_recovery_builds(vm),
-            "5": lambda: build_menu.submenu_kernel_builds(vm),
-            "6": lambda: build_menu.submenu_port_builds(vm),
+            "1": lambda: target_android.submenu_android_builds(vm, "16"),
+            "2": lambda: target_android.submenu_android_builds(vm, "17"),
+            "3": lambda: target_port_rom.submenu_port_rom_builds(vm),
+            "4": lambda: target_recovery.submenu_recovery_builds(vm),
+            "5": lambda: target_kernel.submenu_kernel_builds(vm),
+            "6": lambda: target_linux.submenu_linux_builds(vm),
             "7": lambda: ops_menu.submenu_download_rom(vm),
             "8": lambda: ops_menu.submenu_download_port_rom(vm),
             "9": lambda: ops_menu.submenu_download_recovery(vm),
@@ -160,172 +165,6 @@ def run_build_dashboard(vm: dict) -> None:
         else:
             print(f"{prompts.RED}Invalid choice.{prompts.NC}")
             prompts.pause()
-
-
-def _add_upload_args(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--sf", action="store_true", help="Upload to SourceForge")
-    parser.add_argument("--no-sf", action="store_true", help="Do not upload to SourceForge")
-    parser.add_argument("--gofile", action="store_true", default=True, help="Upload to Gofile.io")
-    parser.add_argument("--no-gofile", action="store_true", help="Do not upload to Gofile.io")
-    parser.add_argument("--shutdown", action="store_true", help="Power off VM when done")
-    parser.add_argument("--no-shutdown", action="store_true", help="Keep VM alive when done")
-    parser.add_argument("--format", action="store_true", help="Wipe and format disk before starting")
-    parser.add_argument("--detach", action="store_true", help="Launch build without attaching live tmux")
-
-
-def _dispatch_options(args: argparse.Namespace) -> dict:
-    return {
-        "sf_upload": bool(args.sf) and not args.no_sf,
-        "gofile_upload": not bool(args.no_gofile),
-        "auto_shutdown": bool(args.shutdown) and not args.no_shutdown,
-        "format_disk": bool(args.format),
-        "attach_live": not bool(args.detach),
-    }
-
-
-def _cli_build(vm: dict) -> None:
-    rom_data = load_config("rom")
-    default_rom = next(iter(rom_data), "evolution")
-
-    parser = argparse.ArgumentParser(prog="./gcp_menu.sh build")
-    parser.add_argument("--rom", default=default_rom, help="ROM key, comma-separated list, or all")
-    parser.add_argument("--ver", "--version", default="16", help="Android version (16 or 17)")
-    parser.add_argument("--dev", "--device", default="all", help="Device code or all")
-    parser.add_argument("--type", "--variant", default="", help="Variant: userdebug, user, eng")
-    parser.add_argument("--kernel-only", action="store_true", help="Build only bootimage+dtboimage from ROM source")
-    _add_upload_args(parser)
-    args = parser.parse_args(sys.argv[2:])
-
-    rom_key = str(args.rom).lower()
-    if rom_key != "all" and "," not in rom_key:
-        try:
-            rom_key = resolve_entry(rom_data, rom_key, "ROM")
-        except KeyError:
-            sys.exit(f"Unknown ROM '{args.rom}'. Choose from: {', '.join(rom_data)}")
-
-    rom_cfg = rom_data.get(rom_key, {})
-    if rom_cfg:
-        versions = rom_cfg.get("versions", {})
-        if str(args.ver) not in versions:
-            sys.exit(f"Unknown version '{args.ver}' for {rom_key}. Choose from: {', '.join(versions)}")
-    variant = args.type or rom_cfg.get("default_variant", "userdebug")
-
-    runner.dispatch_build(
-        vm=vm, target_type="rom", name=rom_key, version=str(args.ver),
-        device=args.dev, variant=variant, rom_kernel_only=bool(args.kernel_only),
-        **_dispatch_options(args),
-    )
-
-
-def _cli_recovery(vm: dict) -> None:
-    recovery_data = load_config("recovery")
-    default_flavor = next(iter(recovery_data), "ofrp")
-
-    parser = argparse.ArgumentParser(prog="./gcp_menu.sh recovery")
-    parser.add_argument("--flavor", "--recovery", default=default_flavor, help="Recovery flavor or all")
-    parser.add_argument("--dev", "--device", default="sm7125", help="Device or all")
-    parser.add_argument("--type", "--variant", default="", help="Variant: eng, userdebug, user")
-    _add_upload_args(parser)
-    args = parser.parse_args(sys.argv[2:])
-
-    flavor = str(args.flavor).lower()
-    if flavor != "all":
-        try:
-            flavor = resolve_entry(recovery_data, flavor, "recovery flavor")
-        except KeyError:
-            sys.exit(f"Unknown recovery '{args.flavor}'. Choose from: {', '.join(recovery_data)}, all")
-    cfg = recovery_data.get(flavor, recovery_data.get(default_flavor, {}))
-    if not cfg:
-        sys.exit("No recovery configuration found.")
-    variant = args.type or cfg.get("default_variant", "eng")
-
-    runner.dispatch_build(
-        vm=vm, target_type="recovery", name=flavor, device=args.dev,
-        variant=variant, **_dispatch_options(args),
-    )
-
-
-def _cli_kernel(vm: dict) -> None:
-    kernel_data = load_config("kernel")
-    default_kernel = next(iter(kernel_data), "atoll")
-
-    parser = argparse.ArgumentParser(prog="./gcp_menu.sh kernel")
-    parser.add_argument("--kernel", default=default_kernel, help="Kernel key from configs/kernel.json")
-    parser.add_argument("--ver", "--version", default="16", help="Android version (16 or 17)")
-    parser.add_argument("--dev", "--device", default="sm7125", help="Device tag (sm7125, RMX2170, RMX2061, RMX3081)")
-    parser.add_argument("--flavor", "--kernel-flavor", default="custom", help="ksu, sukisu, custom, stock, all")
-    parser.add_argument("--type", "--variant", default="release", help="Build label (unused for standalone kernel)")
-    _add_upload_args(parser)
-    args = parser.parse_args(sys.argv[2:])
-
-    try:
-        kernel_key = resolve_entry(kernel_data, str(args.kernel), "kernel")
-    except KeyError:
-        kernel_key = str(args.kernel).lower()
-    kernel_cfg = kernel_data.get(kernel_key, {})
-    versions = kernel_cfg.get("versions", {})
-    version = str(args.ver)
-    if version not in versions:
-        sys.exit(f"Unknown kernel version '{version}'. Choose from: {', '.join(versions)}")
-    variant = args.type or kernel_cfg.get("default_variant", "release")
-
-    runner.dispatch_build(
-        vm=vm, target_type="kernel", name=kernel_key, version=version,
-        device=args.dev, variant=variant, kernel_flavor=args.flavor, **_dispatch_options(args),
-    )
-
-
-def _cli_port(vm: dict, forced_target: str = "") -> None:
-    port_data = load_config("port")
-    default_port = next(iter(port_data), "ubuntu")
-
-    parser = argparse.ArgumentParser(prog="./gcp_menu.sh port")
-    parser.add_argument("--port", "--os", default=forced_target or default_port, help="Linux port target: ubuntu, sailfish, all")
-    parser.add_argument("--dev", "--device", default="RMX2170", help="Target device (RMX2170)")
-    parser.add_argument("--type", "--variant", default="", help="Variant: userdebug, user, eng")
-    _add_upload_args(parser)
-    args = parser.parse_args(sys.argv[2:])
-
-    p_key = str(args.port).lower()
-    if p_key != "all" and "," not in p_key:
-        try:
-            p_key = resolve_entry(port_data, p_key, "Linux port")
-        except KeyError:
-            sys.exit(f"Unknown Linux port '{args.port}'. Choose from: {', '.join(port_data)}, all")
-
-    cfg = port_data.get(p_key, port_data.get(default_port, {}))
-    variant = args.type or cfg.get("default_variant", "userdebug")
-    runner.dispatch_build(
-        vm=vm, target_type="port", name=p_key, version="",
-        device=args.dev, variant=variant, **_dispatch_options(args),
-    )
-
-
-def _cli_port_rom(vm: dict, forced_oem: str = "") -> None:
-    oem_data = load_config("oem_port")
-    default_oem = next(iter(oem_data), "oxygenos")
-
-    parser = argparse.ArgumentParser(prog="./gcp_menu.sh port-rom")
-    parser.add_argument("--rom", "--oem", default=forced_oem or default_oem, help="OEM ROM: oxygenos, coloros, realmeui, hyperos, oneui")
-    parser.add_argument("--dev", "--device", default="RMX2170", help="Target device (RMX2170)")
-    parser.add_argument("--type", "--variant", default="", help="Variant: userdebug, user, eng")
-    parser.add_argument("--donor", default="auto", help="Donor A16 preset/URL/path (default: auto)")
-    parser.add_argument("--base", default="auto", help="RMX2170 A16 base ROM key/zip/dir (default: auto)")
-    parser.add_argument("--enforcing", action="store_true", help="Keep SELinux enforcing on boot.img (default: permissive bring-up)")
-    _add_upload_args(parser)
-    args = parser.parse_args(sys.argv[2:])
-
-    try:
-        o_key = resolve_entry(oem_data, str(args.rom), "OEM Port ROM")
-    except KeyError:
-        sys.exit(f"Unknown OEM Port ROM '{args.rom}'. Choose from: {', '.join(oem_data)}")
-    cfg = oem_data[o_key]
-    variant = args.type or cfg.get("default_variant", "userdebug")
-    runner.dispatch_build(
-        vm=vm, target_type="port-rom", name=o_key, version="16",
-        device=args.dev, variant=variant, donor_input=args.donor,
-        base_source=args.base, permissive=not args.enforcing, **_dispatch_options(args),
-    )
 
 
 def _print_help() -> None:
@@ -373,18 +212,8 @@ def main() -> None:
         chosen = vm_menu.run_cluster_menu()
         if chosen and chosen.get("instance"):
             print(f">>> Selected VM: {chosen['instance']} {chosen['zone']}")
-    elif command in ("build", "build-rom"):
-        _cli_build(vm)
-    elif command in ("recovery", "build-recovery"):
-        _cli_recovery(vm)
-    elif command in ("kernel", "build-kernel"):
-        _cli_kernel(vm)
-    elif command in ("port", "build-port", "linux", "ubuntu", "sailfish", "halium", "hybris"):
-        forced = "" if command in ("port", "build-port", "linux") else command
-        _cli_port(vm, forced_target=forced)
-    elif command in ("port-rom", "oem-port", "oxygenos", "coloros", "realmeui", "hyperos", "oneui", "nothingos", "originos", "pixel", "helloui", "magicos"):
-        forced = "" if command in ("port-rom", "oem-port") else command
-        _cli_port_rom(vm, forced_oem=forced)
+    elif cli_targets.dispatch_cli_target(command, vm):
+        return
     elif command == "start":
         vm_svc.start_vm(vm)
     elif command == "stop":
@@ -450,7 +279,7 @@ def main() -> None:
     elif command in ("upload-env", "env"):
         tool.upload_env_file(vm, sys.argv[2] if len(sys.argv) > 2 else ".env")
     elif command in ("upload-key", "key"):
-        tool.upload_sf_key(vm, sys.argv[2] if len(sys.argv) > 2 else "~/.ssh/crave_sf")
+        tool.upload_sf_key(vm, sys.argv[2] if len(sys.argv) > 2 else "~/.ssh/sf_key")
     elif command in ("git-config", "dummy-git"):
         tool.configure_dummy_git(vm)
     elif command in ("timezone", "tz"):
@@ -481,11 +310,11 @@ def main() -> None:
             for idx, arg in enumerate(rest):
                 if arg in ("--os", "--target") and idx + 1 < len(rest):
                     os_filter = rest[idx + 1].lower()
-            artifact = "port-ubuntu" if os_filter in ("ubuntu", "ut", "halium") else (
-                "port-sailfish" if os_filter in ("sailfish", "sfos", "hybris") else "port"
+            artifact = "linux-ubuntu" if os_filter in ("ubuntu", "ut", "halium") else (
+                "linux-sailfish" if os_filter in ("sailfish", "sfos", "hybris") else "linux"
             )
         elif command == "download-port-rom":
-            artifact = "port-rom"
+            artifact = "port_rom"
         else:
             artifact = command.rsplit("-", 1)[-1]
         selection = None

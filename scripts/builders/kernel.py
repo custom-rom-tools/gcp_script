@@ -329,3 +329,57 @@ def build_standalone_kernel(
         raise RuntimeError(f"Upload failed for {zip_name}")
 
     return zip_path
+
+
+def run_cli(args, sf_upload: bool, gofile_upload: bool) -> tuple[list[str], list[str], bool]:
+    """Execute or dry-run a standalone kernel build from parsed CLI arguments."""
+    from shared.config import load_config, ordered_devices, resolve_device, resolve_entry
+
+    successes: list[str] = []
+    failures: list[str] = []
+    kern_data = load_config("kernel")
+    kern_cfg = kern_data[resolve_entry(kern_data, args.kernel, "kernel")]
+    versions = kern_cfg.get("versions", {})
+    if not versions:
+        raise KeyError(f"{kern_cfg['name']} has no configured versions.")
+
+    version = str(args.ver) if args.ver else next(iter(versions))
+    if version not in versions:
+        raise KeyError(f"Version '{version}' not configured for {kern_cfg['name']}. Available: {', '.join(versions)}")
+    ver_cfg = versions[version]
+    devices_cfg = ver_cfg.get("devices", {})
+    if not args.dev or args.dev.lower() == "all":
+        devices = ["sm7125"] if "sm7125" in devices_cfg else ordered_devices(devices_cfg)
+    else:
+        devices = [resolve_device(devices_cfg, args.dev)]
+
+    flavors = resolve_kernel_flavors(ver_cfg, kern_cfg, args.kernel_flavor)
+    if args.dry_run:
+        print(f"=== [DRY-RUN] Kernel Configuration Valid: {kern_cfg['name']} ===")
+        print(f" Mode      : {kern_cfg.get('build_mode', 'standalone_anykernel3')}")
+        print(f" Version   : Android {version}")
+        print(f" Kernel    : {kern_cfg['kernel_repo_url']}")
+        print(f" Defconfig : {kern_cfg.get('defconfig', 'atoll_defconfig')}")
+        print(f" Devices   : {devices} (AnyKernel3 supports RMX2061/RMX2170/RMX3081)")
+        print(f" Work Dir  : {ver_cfg['work_dir']}")
+        for f_key, f_cfg in flavors:
+            print(f"  * Flavor [{f_key}]: {f_cfg['name']} | branch={f_cfg['kernel_branch']} | zip={f_cfg.get('zip_prefix', 'Atoll-Kernel')}-A{version}-*.zip")
+        for device in devices:
+            print(f"  - Upload {device} -> {device.upper()}/{ver_cfg['upload_subdir']}")
+        return successes, failures, True
+
+    for f_key, f_cfg in flavors:
+        for device in devices:
+            try:
+                build_standalone_kernel(
+                    Path(ver_cfg["work_dir"]), kern_cfg, ver_cfg, version, device,
+                    flavor_key=f_key, flavor_cfg=f_cfg, sf_upload=sf_upload, gofile_upload=gofile_upload,
+                )
+                successes.append(f"{f_cfg['name']} A{version} - {device}")
+            except Exception as exc:
+                failures.append(f"{f_cfg['name']} A{version} - {device} ({exc})")
+                print(f"\n>>> [ERROR] Failed to build {f_cfg['name']} for {device}: {exc}", flush=True)
+                break
+        if failures:
+            break
+    return successes, failures, False

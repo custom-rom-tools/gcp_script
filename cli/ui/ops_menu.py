@@ -111,34 +111,12 @@ def submenu_download_kernel(vm: dict) -> None:
 
 
 def submenu_download_port_rom(vm: dict) -> None:
-    _download_with_pause(vm, "port-rom", "OEM Port ROM builds")
+    _download_with_pause(vm, "port_rom", "Port ROM builds")
 
 
 def submenu_download_linux(vm: dict) -> None:
-    while True:
-        clear_screen()
-        print_header("DOWNLOAD LINUX OS BUILDS (/mnt/port)")
-        print(" Select Linux OS target to download:\n")
-        print(f"   {GREEN}1){NC} Ubuntu Touch (Halium 11.0)")
-        print(f"   {GREEN}2){NC} Sailfish OS (Hybris 18.1)")
-        print(f"   {GREEN}3){NC} All Linux OS Builds")
-        print(f"\n   {CYAN}0){NC} Back\n   {RED}q){NC} Quit")
-        print_divider()
-
-        choice = read_input(" Select option [0-3, q, default: 3]: ").strip().lower() or "3"
-        if choice == "0":
-            return
-        if choice == "1":
-            _download_with_pause(vm, "port-ubuntu", "Ubuntu Touch builds")
-            return
-        if choice == "2":
-            _download_with_pause(vm, "port-sailfish", "Sailfish OS builds")
-            return
-        if choice == "3":
-            _download_with_pause(vm, "port", "Linux OS builds")
-            return
-        print(f"{RED}Invalid choice.{NC}")
-        pause()
+    from cli.targets.linux import submenu_download_linux as _linux_dl
+    _linux_dl(vm, _download_with_pause)
 
 
 submenu_download_port = submenu_download_linux
@@ -179,8 +157,8 @@ def run_downloads_menu(vm: dict) -> None:
         if choice == "1" and _ensure_vm_online(vm, "download cooked ROMs"):
             download_artifacts(vm, "rom")
             pause()
-        elif choice == "2" and _ensure_vm_online(vm, "download OEM Port ROMs"):
-            download_artifacts(vm, "port-rom")
+        elif choice == "2" and _ensure_vm_online(vm, "download Port ROMs"):
+            download_artifacts(vm, "port_rom")
             pause()
         elif choice == "3" and _ensure_vm_online(vm, "download recovery builds"):
             download_artifacts(vm, "recovery")
@@ -250,7 +228,7 @@ def show_farm_specs(vm: dict) -> None:
     print(f" Allocated CPU     : {GREEN}{f'{vcpus} vCPU' if vcpus else 'Unavailable'}{NC}")
     print(f" Allocated Memory  : {GREEN}{f'{memory_gb} GB RAM' if memory_gb else 'Unavailable'}{NC}")
     print(" Boot Disk         : 30 GB (OS + ccache)")
-    print(f" General Disk      : {vm.get('general_disk') or 'not configured'} -> /mnt/rom, /mnt/recovery, /mnt/kernel, /mnt/port, /mnt/port-rom")
+    print(f" General Disk      : {vm.get('general_disk') or 'not configured'} -> /mnt/rom, /mnt/recovery, /mnt/kernel, /mnt/linux, /mnt/port_rom")
     print_divider()
 
 
@@ -271,7 +249,7 @@ def _print_build_dashboard(vm: dict) -> dict:
         print_kv("Target Build", data["target"], BOLD, width=16)
     print_kv("Watchdog", data.get("watchdog", "INACTIVE"), GREEN if "BUSY" in data.get("watchdog", "") else YELLOW, width=16)
     print_kv("Net Speed", data.get("net_speed", "N/A"), CYAN, width=16)
-    print_kv("Log Path", f"{data.get('log_path') or 'none'} ({data.get('log_size', 'N/A')})", WHITE if False else CYAN, width=16)
+    print_kv("Log Path", f"{data.get('log_path') or 'none'} ({data.get('log_size', 'N/A')})", CYAN, width=16)
     if data.get("progress") and data["progress"] != "N/A":
         print_kv("Progress", data["progress"], GREEN, width=16)
 

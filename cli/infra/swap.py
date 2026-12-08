@@ -6,7 +6,7 @@ import shlex
 
 from cli.infra.ssh import is_vm_running, vm_exec
 
-SWAP_PATHS = ("/mnt/rom/swapfile", "/mnt/recovery/swapfile", "/mnt/kernel/swapfile", "/mnt/port/swapfile", "/mnt/port-rom/swapfile", "/swapfile")
+SWAP_PATHS = ("/mnt/rom/swapfile", "/mnt/recovery/swapfile", "/mnt/kernel/swapfile", "/mnt/linux/swapfile", "/mnt/port_rom/swapfile", "/mnt/port/swapfile", "/mnt/port-rom/swapfile", "/swapfile")
 
 
 def get_swap_status(vm: dict) -> str:
@@ -50,9 +50,10 @@ def _create_swapfile(vm: dict, path: str, size_gb: int, fstab: bool = False) -> 
     if not is_vm_running(vm):
         return False
     quoted = shlex.quote(path)
+    fstab_line = shlex.quote(f"{path} none swap sw,nofail 0 0")
     fstab_cmd = (
-        f"if ! grep -q {quoted} /etc/fstab 2>/dev/null; then "
-        f"echo '{path} none swap sw,nofail 0 0' | sudo tee -a /etc/fstab >/dev/null; fi && "
+        f"if ! grep -Fq {quoted} /etc/fstab 2>/dev/null; then "
+        f"printf '%s\\n' {fstab_line} | sudo tee -a /etc/fstab >/dev/null; fi && "
     ) if fstab else ""
     cmd = (
         f"sudo swapoff {quoted} 2>/dev/null || true && "
@@ -109,6 +110,9 @@ def delete_swapfile_at(vm: dict, path: str) -> bool:
     cmd = (
         f"sudo swapoff {quoted} 2>/dev/null || true; "
         f"sudo rm -f {quoted}; "
-        f"sudo sed -i '\\\\|{path}|d' /etc/fstab 2>/dev/null || true"
+        f"if [ -f /etc/fstab ]; then "
+        f"tmp_fstab=$(mktemp) && grep -Fv {quoted} /etc/fstab > \"$tmp_fstab\" && "
+        f"sudo mv \"$tmp_fstab\" /etc/fstab && sudo chmod 644 /etc/fstab; "
+        f"fi"
     )
     return vm_exec(vm, cmd, check=False, timeout=60).returncode == 0

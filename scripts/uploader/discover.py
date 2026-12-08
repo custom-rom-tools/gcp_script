@@ -6,7 +6,7 @@ import re
 import time
 from pathlib import Path
 
-from shared.config import load_config, load_rom_flavor_names
+from shared.config import collect_configured_devices, load_port_rom_keys, load_rom_flavor_names
 from uploader.metadata import (
     detect_twrp_version,
     generate_md5sum,
@@ -17,40 +17,7 @@ from uploader.metadata import (
 
 def _load_config_devices() -> tuple[list[str], str]:
     """Load device codes and default recovery device from JSON configs."""
-    devices: list[str] = []
-    default_recovery = ""
-    try:
-        for rom_cfg in load_config("rom").values():
-            for ver_cfg in (rom_cfg.get("versions") or {}).values():
-                for code in ver_cfg.get("devices") or {}:
-                    if code not in devices:
-                        devices.append(code)
-    except Exception:
-        pass
-    try:
-        for rec_cfg in load_config("recovery").values():
-            for code in rec_cfg.get("devices") or {}:
-                if code not in devices:
-                    devices.append(code)
-                if not default_recovery:
-                    default_recovery = code
-    except Exception:
-        pass
-    try:
-        for port_cfg in load_config("port").values():
-            for code in port_cfg.get("devices") or {}:
-                if code not in devices:
-                    devices.append(code)
-    except Exception:
-        pass
-    try:
-        for oem_cfg in load_config("oem_port").values():
-            for code in oem_cfg.get("devices") or {}:
-                if code not in devices:
-                    devices.append(code)
-    except Exception:
-        pass
-    return devices, default_recovery
+    return collect_configured_devices()
 
 
 def get_build_sort_key(file_path: Path) -> tuple[str, float]:
@@ -199,9 +166,14 @@ def discover_candidates(search_dir: Path, build_type: str, remote_subdir: str = 
                 z for z in all_zips
                 if not any(ign in z.name.lower() for ign in ("target_files", "target-files", "symbols", "ota_update"))
             ]
-            if kernel_zips:
-                kernel_zips.sort(key=get_build_sort_key, reverse=True)
-                candidates.append(kernel_zips[0])
+            kernel_branded = [
+                z for z in kernel_zips
+                if any(k in z.name.lower() for k in ("kernel", "atoll", "ksu", "sukisu", "anykernel"))
+            ]
+            chosen_kernel_zips = kernel_branded or kernel_zips
+            if chosen_kernel_zips:
+                chosen_kernel_zips.sort(key=get_build_sort_key, reverse=True)
+                candidates.append(chosen_kernel_zips[0])
             else:
                 all_imgs = _glob_product_files(search_dir, ".img")
                 imgs = [
@@ -220,27 +192,28 @@ def discover_candidates(search_dir: Path, build_type: str, remote_subdir: str = 
                     dtbo_imgs.sort(key=get_build_sort_key, reverse=True)
                     candidates.append(dtbo_imgs[0])
 
-        case "port":
+        case "linux" | "port":
             all_zips = _glob_product_files(search_dir, ".zip")
-            port_zips = [
+            linux_zips = [
                 z for z in all_zips
                 if any(k in z.name.lower() for k in ("ubuntutouch", "halium", "sailfish", "hybris"))
                 and not any(ign in z.name.lower() for ign in ("target_files", "target-files", "symbols", "ota_update"))
             ]
-            if port_zips:
-                port_zips.sort(key=get_build_sort_key, reverse=True)
-                candidates.append(port_zips[0])
+            if linux_zips:
+                linux_zips.sort(key=get_build_sort_key, reverse=True)
+                candidates.append(linux_zips[0])
             else:
                 for img_name in ("halium-boot.img", "hybris-boot.img", "boot.img", "dtbo.img"):
                     img_path = search_dir / img_name
                     if img_path.is_file() and img_path.stat().st_size > 0:
                         candidates.append(img_path)
 
-        case "port-rom":
+        case "port_rom" | "port-rom":
             all_zips = _glob_product_files(search_dir, ".zip")
+            oem_tokens = tuple({*load_port_rom_keys(), "pixelui", "-port-"})
             oem_zips = [
                 z for z in all_zips
-                if any(k in z.name.lower() for k in ("oxygenos", "coloros", "realmeui", "hyperos", "oneui", "nothingos", "originos", "pixelui", "helloui", "magicos", "-port-"))
+                if any(k in z.name.lower() for k in oem_tokens)
                 and not any(ign in z.name.lower() for ign in ("target_files", "target-files", "symbols", "ota_update"))
             ]
             chosen_zips = oem_zips or [z for z in all_zips if is_rom_zip(z)]

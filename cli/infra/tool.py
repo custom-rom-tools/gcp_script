@@ -43,8 +43,12 @@ def upload_env_file(vm: dict, local_path: str = ".env") -> bool:
     return True
 
 
-def upload_sf_key(vm: dict, key_path: str = "~/.ssh/crave_sf") -> bool:
+def upload_sf_key(vm: dict, key_path: str = "~/.ssh/sf_key") -> bool:
     key = Path(key_path).expanduser()
+    if not key.is_file() and key_path == "~/.ssh/sf_key":
+        legacy = Path("~/.ssh/crave_sf").expanduser()
+        if legacy.is_file():
+            key = legacy
     if not key.is_file():
         print(f">>> Error: SourceForge SSH key not found at {key}")
         return False
@@ -52,13 +56,13 @@ def upload_sf_key(vm: dict, key_path: str = "~/.ssh/crave_sf") -> bool:
         print(">>> Error: Target VM is offline.")
         return False
 
-    print(f">>> Pushing {key.name} to ~/.ssh/crave_sf on {vm['instance']}...")
+    print(f">>> Pushing {key.name} to ~/.ssh/sf_key on {vm['instance']}...")
     vm_exec(vm, "mkdir -p ~/.ssh && chmod 700 ~/.ssh", check=False, timeout=15)
-    res = vm_push(vm, [key], "~/.ssh/crave_sf")
+    res = vm_push(vm, [key], "~/.ssh/sf_key")
     if res.returncode != 0:
         print((res.stderr or res.stdout or "").strip())
         return False
-    vm_exec(vm, "chmod 600 ~/.ssh/crave_sf", check=False, timeout=15)
+    vm_exec(vm, "chmod 600 ~/.ssh/sf_key", check=False, timeout=15)
     print(">>> SourceForge SSH key deployed successfully.")
     return True
 
@@ -66,7 +70,12 @@ def upload_sf_key(vm: dict, key_path: str = "~/.ssh/crave_sf") -> bool:
 def get_git_identity(vm: dict) -> tuple[str, str]:
     if not is_vm_running(vm):
         return "", ""
-    res = vm_exec(vm, "git config --global --get user.name || true; git config --global --get user.email || true", check=False, timeout=15)
+    cmd = (
+        "printf '%s\\n%s\\n' "
+        "\"$(git config --global --get user.name 2>/dev/null || true)\" "
+        "\"$(git config --global --get user.email 2>/dev/null || true)\""
+    )
+    res = vm_exec(vm, cmd, check=False, timeout=15)
     lines = (res.stdout or "").replace("\r", "").splitlines()
     return (lines[0].strip() if lines else "", lines[1].strip() if len(lines) > 1 else "")
 
