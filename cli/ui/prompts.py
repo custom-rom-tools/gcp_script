@@ -185,6 +185,10 @@ def load_recovery_devices(recovery_key: str) -> dict:
     return load_config("recovery").get(recovery_key, {}).get("devices", {})
 
 
+def load_port_devices(port_key: str) -> dict:
+    return load_config("port").get(port_key, {}).get("devices", {})
+
+
 def load_kernel_devices(kernel_key: str, version: str) -> dict:
     versions = load_config("kernel").get(kernel_key, {}).get("versions", {})
     ver_cfg = versions.get(str(version)) or next(iter(versions.values()), {})
@@ -275,6 +279,31 @@ def prompt_recovery_device(recovery_label: str, recovery_key: str) -> str:
     if choice == "0":
         return ""
     return index.get(choice, "")
+
+
+def prompt_port_device(port_label: str, port_key: str) -> str:
+    entries = _ordered_device_items(load_port_devices(port_key))
+    print()
+    print_divider()
+    print(f"{BOLD}{f'SELECT TARGET DEVICE ({port_label})'.center(65)}{NC}")
+    print_divider()
+
+    index: dict[str, str] = {}
+    for num, (code, info) in enumerate(entries, 1):
+        print(f"   {GREEN}{num}){NC} {_device_label(code, info)}")
+        index[str(num)] = code
+    if len(entries) > 1:
+        all_num = len(entries) + 1
+        print(f"   {GREEN}{all_num}){NC} {YELLOW}All Devices sequentially{NC}")
+        index[str(all_num)] = "all"
+    max_num = len(index)
+    print(f"\n   {CYAN}0){NC} Back")
+    print(f"   {RED}q){NC} Quit")
+    print(f"{CYAN}{'-' * 65}{NC}")
+
+    def_dev = entries[0][0] if entries else "RMX2170"
+    choice = read_input(f" Select device [0-{max_num}, q, default: 1 ({def_dev})]: ").strip().lower() or "1"
+    return "" if choice == "0" else index.get(choice, "")
 
 
 def prompt_kernel_flavor(version: str, kernel_key: str = "atoll") -> str:

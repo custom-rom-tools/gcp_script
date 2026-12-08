@@ -74,39 +74,41 @@ def run_build_dashboard(vm: dict) -> None:
         print(f"   {prompts.GREEN}2){prompts.NC} Android 17 ROMs")
         print(f"   {prompts.GREEN}3){prompts.NC} Recovery (/mnt/recovery)")
         print(f"   {prompts.GREEN}4){prompts.NC} Kernel (Standalone AnyKernel3, /mnt/kernel)")
+        print(f"   {prompts.GREEN}5){prompts.NC} Linux Ports (Ubuntu Touch / Sailfish OS, /mnt/port)")
         print()
         prompts.print_section("[DOWNLOADS TO MAC]")
-        print(f"   {prompts.GREEN}5){prompts.NC} Download ROM (.zip)")
-        print(f"   {prompts.GREEN}6){prompts.NC} Download Recovery (.img/.zip)")
-        print(f"   {prompts.GREEN}7){prompts.NC} Download Kernel (.zip/.img)")
-        print(f"   {prompts.GREEN}8){prompts.NC} Download Build Log (.log)")
+        print(f"   {prompts.GREEN}6){prompts.NC} Download ROM (.zip)")
+        print(f"   {prompts.GREEN}7){prompts.NC} Download Recovery (.img/.zip)")
+        print(f"   {prompts.GREEN}8){prompts.NC} Download Kernel (.zip/.img)")
+        print(f"   {prompts.GREEN}9){prompts.NC} Download Linux Port (.zip/.img)")
+        print(f"  {prompts.GREEN}10){prompts.NC} Download Build Log (.log)")
         print()
         prompts.print_section("[MONITOR]")
-        print(f"   {prompts.GREEN}9){prompts.NC} {prompts.GREEN}Live Build Progress (tmux){prompts.NC}")
-        print(f"  {prompts.GREEN}10){prompts.NC} {prompts.WHITE}Build Status & Error Logs{prompts.NC}")
-        print(f"  {prompts.GREEN}11){prompts.NC} {prompts.RED}Stop Active Build{prompts.NC}")
-        print(f"  {prompts.GREEN}12){prompts.NC} Live System Monitor (htop/top/net)")
+        print(f"  {prompts.GREEN}11){prompts.NC} {prompts.GREEN}Live Build Progress (tmux){prompts.NC}")
+        print(f"  {prompts.GREEN}12){prompts.NC} {prompts.WHITE}Build Status & Error Logs{prompts.NC}")
+        print(f"  {prompts.GREEN}13){prompts.NC} {prompts.RED}Stop Active Build{prompts.NC}")
+        print(f"  {prompts.GREEN}14){prompts.NC} Live System Monitor (htop/top/net)")
         print()
         prompts.print_section("[VM MANAGEMENT]")
-        print(f"  {prompts.GREEN}13){prompts.NC} {prompts.WHITE}VM Status & Info{prompts.NC}")
-        print(f"  {prompts.GREEN}14){prompts.NC} {prompts.GREEN}Start VM{prompts.NC}")
-        print(f"  {prompts.GREEN}15){prompts.NC} {prompts.RED}Stop VM{prompts.NC}")
-        print(f"  {prompts.GREEN}16){prompts.NC} {prompts.YELLOW}Restart VM{prompts.NC}")
-        print(f"  {prompts.GREEN}17){prompts.NC} Disk Manager")
-        print(f"  {prompts.GREEN}18){prompts.NC} Swap Manager")
-        print(f"  {prompts.GREEN}19){prompts.NC} Machine Type Switcher")
-        print(f"  {prompts.GREEN}20){prompts.NC} {prompts.GREEN}SSH Console{prompts.NC}")
+        print(f"  {prompts.GREEN}15){prompts.NC} {prompts.WHITE}VM Status & Info{prompts.NC}")
+        print(f"  {prompts.GREEN}16){prompts.NC} {prompts.GREEN}Start VM{prompts.NC}")
+        print(f"  {prompts.GREEN}17){prompts.NC} {prompts.RED}Stop VM{prompts.NC}")
+        print(f"  {prompts.GREEN}18){prompts.NC} {prompts.YELLOW}Restart VM{prompts.NC}")
+        print(f"  {prompts.GREEN}19){prompts.NC} Disk Manager")
+        print(f"  {prompts.GREEN}20){prompts.NC} Swap Manager")
+        print(f"  {prompts.GREEN}21){prompts.NC} Machine Type Switcher")
+        print(f"  {prompts.GREEN}22){prompts.NC} {prompts.GREEN}SSH Console{prompts.NC}")
         print()
         prompts.print_section("[TOOLS]")
-        print(f"  {prompts.GREEN}21){prompts.NC} Setup & Tools")
-        print(f"  {prompts.GREEN}22){prompts.NC} Upload Links (works while VM stopped)")
+        print(f"  {prompts.GREEN}23){prompts.NC} Setup & Tools")
+        print(f"  {prompts.GREEN}24){prompts.NC} Upload Links (works while VM stopped)")
         print()
         print(f"   {prompts.CYAN}0){prompts.NC} Back")
         print(f"   {prompts.YELLOW}r){prompts.NC} Reload")
         print(f"   {prompts.RED}q){prompts.NC} Quit")
         prompts.print_divider()
 
-        choice = prompts.read_input(" Select option [0-22, r, q, default: r]: ").strip().lower() or "r"
+        choice = prompts.read_input(" Select option [0-24, r, q, default: r]: ").strip().lower() or "r"
         if choice in ("q", "quit", "exit"):
             print("Goodbye!")
             sys.exit(0)
@@ -122,27 +124,29 @@ def run_build_dashboard(vm: dict) -> None:
             "2": lambda: build_menu.submenu_android_builds(vm, "17"),
             "3": lambda: build_menu.submenu_recovery_builds(vm),
             "4": lambda: build_menu.submenu_kernel_builds(vm),
-            "5": lambda: ops_menu.submenu_download_rom(vm),
-            "6": lambda: ops_menu.submenu_download_recovery(vm),
-            "7": lambda: ops_menu.submenu_download_kernel(vm),
-            "8": lambda: ops_menu.submenu_download_log(vm),
-            "9": lambda: ops_menu.submenu_live_tmux(vm),
-            "10": lambda: ops_menu.submenu_build_status(vm),
-            "11": lambda: ops_menu.submenu_stop_build(vm),
-            "12": lambda: ops_menu.submenu_live_monitor(vm),
-            "13": lambda: ops_menu.submenu_vm_info(vm),
-            "17": lambda: storage_menu.submenu_disk_manager(vm),
-            "18": lambda: storage_menu.submenu_swap_manager(vm),
-            "19": lambda: vm_menu.submenu_machine_type(vm),
-            "20": lambda: ops_menu.submenu_ssh_console(vm),
-            "21": lambda: setup_menu.run_tools_menu(vm),
-            "22": lambda: ops_menu.submenu_upload_links(vm),
+            "5": lambda: build_menu.submenu_port_builds(vm),
+            "6": lambda: ops_menu.submenu_download_rom(vm),
+            "7": lambda: ops_menu.submenu_download_recovery(vm),
+            "8": lambda: ops_menu.submenu_download_kernel(vm),
+            "9": lambda: ops_menu.submenu_download_port(vm),
+            "10": lambda: ops_menu.submenu_download_log(vm),
+            "11": lambda: ops_menu.submenu_live_tmux(vm),
+            "12": lambda: ops_menu.submenu_build_status(vm),
+            "13": lambda: ops_menu.submenu_stop_build(vm),
+            "14": lambda: ops_menu.submenu_live_monitor(vm),
+            "15": lambda: ops_menu.submenu_vm_info(vm),
+            "19": lambda: storage_menu.submenu_disk_manager(vm),
+            "20": lambda: storage_menu.submenu_swap_manager(vm),
+            "21": lambda: vm_menu.submenu_machine_type(vm),
+            "22": lambda: ops_menu.submenu_ssh_console(vm),
+            "23": lambda: setup_menu.run_tools_menu(vm),
+            "24": lambda: ops_menu.submenu_upload_links(vm),
         }
         if choice in actions:
             actions[choice]()
-        elif choice in ("14", "15", "16"):
+        elif choice in ("16", "17", "18"):
             prompts.clear_screen()
-            {"14": vm_svc.start_vm, "15": vm_svc.stop_vm, "16": vm_svc.restart_vm}[choice](vm)
+            {"16": vm_svc.start_vm, "17": vm_svc.stop_vm, "18": vm_svc.restart_vm}[choice](vm)
             prompts.pause()
         elif choice == "0":
             new_vm = vm_menu.run_cluster_menu()
@@ -267,18 +271,45 @@ def _cli_kernel(vm: dict) -> None:
     )
 
 
+def _cli_port(vm: dict, forced_target: str = "") -> None:
+    port_data = load_config("port")
+    default_port = next(iter(port_data), "ubuntu")
+
+    parser = argparse.ArgumentParser(prog="./gcp_menu.sh port")
+    parser.add_argument("--port", "--os", default=forced_target or default_port, help="Linux port target: ubuntu, sailfish, all")
+    parser.add_argument("--dev", "--device", default="RMX2170", help="Target device (RMX2170)")
+    parser.add_argument("--type", "--variant", default="", help="Variant: userdebug, user, eng")
+    _add_upload_args(parser)
+    args = parser.parse_args(sys.argv[2:])
+
+    p_key = str(args.port).lower()
+    if p_key != "all" and "," not in p_key:
+        try:
+            p_key = resolve_entry(port_data, p_key, "Linux port")
+        except KeyError:
+            sys.exit(f"Unknown Linux port '{args.port}'. Choose from: {', '.join(port_data)}, all")
+
+    cfg = port_data.get(p_key, port_data.get(default_port, {}))
+    variant = args.type or cfg.get("default_variant", "userdebug")
+    runner.dispatch_build(
+        vm=vm, target_type="port", name=p_key, version="",
+        device=args.dev, variant=variant, **_dispatch_options(args),
+    )
+
+
 def _print_help() -> None:
     print("Usage:")
     print("  ./gcp_menu.sh                         Interactive dashboard")
     print("  ./gcp_menu.sh build                   Build a ROM (defaults: evox/16/all)")
     print("  ./gcp_menu.sh recovery                Build a recovery (defaults: ofrp/sm7125)")
     print("  ./gcp_menu.sh kernel                  Build standalone kernel zip (defaults: A16/sm7125)")
+    print("  ./gcp_menu.sh port                    Build Linux port (ubuntu / sailfish / all)")
     print("  ./gcp_menu.sh start | stop | restart | status")
     print("  ./gcp_menu.sh ssh                     Open an SSH shell on the VM")
     print("  ./gcp_menu.sh tmux                    Attach to the live build session")
     print("  ./gcp_menu.sh htop | top | net        Live process/network monitor")
     print("  ./gcp_menu.sh vms                     Switch active VM")
-    print("  ./gcp_menu.sh download-rom|recovery|kernel|log [--all | --pick 1,3]")
+    print("  ./gcp_menu.sh download-rom|recovery|kernel|port|log [--all | --pick 1,3]")
     print("  ./gcp_menu.sh create-disk [name] [size]")
     print("  ./gcp_menu.sh delete-disk [name]")
     print("  ./gcp_menu.sh attach-disk | detach-disk [name]")
@@ -316,6 +347,9 @@ def main() -> None:
         _cli_recovery(vm)
     elif command in ("kernel", "build-kernel"):
         _cli_kernel(vm)
+    elif command in ("port", "build-port", "ubuntu", "sailfish", "halium", "hybris"):
+        forced = "" if command in ("port", "build-port") else command
+        _cli_port(vm, forced_target=forced)
     elif command == "start":
         vm_svc.start_vm(vm)
     elif command == "stop":
@@ -405,7 +439,7 @@ def main() -> None:
         monitor.scan_log_for_errors(vm)
     elif command in ("stop-build", "kill", "cancel-build"):
         monitor.stop_active_build(vm)
-    elif command in ("download-rom", "download-recovery", "download-kernel", "download-log"):
+    elif command in ("download-rom", "download-recovery", "download-kernel", "download-port", "download-log"):
         artifact = command.rsplit("-", 1)[-1]
         selection = None
         rest = sys.argv[2:]

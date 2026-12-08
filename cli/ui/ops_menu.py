@@ -110,6 +110,10 @@ def submenu_download_kernel(vm: dict) -> None:
     _download_with_pause(vm, "kernel", "kernel builds")
 
 
+def submenu_download_port(vm: dict) -> None:
+    _download_with_pause(vm, "port", "Linux port builds")
+
+
 def submenu_download_log(vm: dict) -> None:
     _download_with_pause(vm, "log", "build logs")
 
@@ -133,11 +137,12 @@ def run_downloads_menu(vm: dict) -> None:
         print(f"   {GREEN}1){NC} Download Cooked ROMs (.zip)")
         print(f"   {GREEN}2){NC} Download Recoveries (OrangeFox / TWRP .zip/.img)")
         print(f"   {GREEN}3){NC} Download Standalone Kernels (AnyKernel3 / boot / dtbo)")
-        print(f"   {GREEN}4){NC} Download Build Logs (.log)")
+        print(f"   {GREEN}4){NC} Download Linux Ports (Ubuntu Touch / Sailfish OS)")
+        print(f"   {GREEN}5){NC} Download Build Logs (.log)")
         print(f"\n   {CYAN}0){NC} Back   {RED}q){NC} Quit")
         print_divider()
 
-        choice = read_input(" Select option [0-4, q, default: 0]: ").strip().lower() or "0"
+        choice = read_input(" Select option [0-5, q, default: 0]: ").strip().lower() or "0"
         if choice == "0":
             return
         if choice == "1" and _ensure_vm_online(vm, "download cooked ROMs"):
@@ -149,7 +154,10 @@ def run_downloads_menu(vm: dict) -> None:
         elif choice == "3" and _ensure_vm_online(vm, "download kernel builds"):
             download_artifacts(vm, "kernel")
             pause()
-        elif choice == "4" and _ensure_vm_online(vm, "download build logs"):
+        elif choice == "4" and _ensure_vm_online(vm, "download Linux port builds"):
+            download_artifacts(vm, "port")
+            pause()
+        elif choice == "5" and _ensure_vm_online(vm, "download build logs"):
             logs = list_available_build_logs(vm)
             if not logs:
                 download_artifacts(vm, "log")
@@ -165,7 +173,7 @@ def run_downloads_menu(vm: dict) -> None:
                 for i in parse_selection(sel, len(logs)):
                     download_single_log(vm, logs[i]["path"])
             pause()
-        elif choice not in ("1", "2", "3", "4"):
+        elif choice not in ("1", "2", "3", "4", "5"):
             print(f"{RED}Invalid choice.{NC}")
             pause()
 
@@ -209,7 +217,7 @@ def show_farm_specs(vm: dict) -> None:
     print(f" Allocated CPU     : {GREEN}{f'{vcpus} vCPU' if vcpus else 'Unavailable'}{NC}")
     print(f" Allocated Memory  : {GREEN}{f'{memory_gb} GB RAM' if memory_gb else 'Unavailable'}{NC}")
     print(" Boot Disk         : 30 GB (OS + ccache)")
-    print(f" General Disk      : {vm.get('general_disk') or 'not configured'} -> /mnt/rom, /mnt/recovery, /mnt/kernel")
+    print(f" General Disk      : {vm.get('general_disk') or 'not configured'} -> /mnt/rom, /mnt/recovery, /mnt/kernel, /mnt/port")
     print_divider()
 
 

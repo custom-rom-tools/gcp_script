@@ -17,12 +17,18 @@ PATTERNS = {
         "recovery*.img", "*.img", "*sha256*", "*md5*",
     ],
     "kernel": ["*-AnyKernel3-*.zip", "*Atoll-Kernel*.zip", "*KSU*.zip", "*SukiSU*.zip", "*.zip", "boot.img", "dtbo.img", "*sha256*", "*md5*"],
+    "port": [
+        "UbuntuTouch*.zip", "SailfishOS*.zip", "*.zip",
+        "halium-boot.img", "hybris-boot.img", "boot.img", "dtbo.img",
+        "system.img", "vendor.img", "odm.img", "*sha256*", "*md5*",
+    ],
 }
 
 ARTIFACT_NAMES = {
     "rom": "ROM ZIPs",
     "recovery": "Recovery Builds",
     "kernel": "Kernel Builds",
+    "port": "Linux Port Builds",
     "log": "Build Log",
 }
 
@@ -40,8 +46,12 @@ def find_remote_artifacts(vm: dict, artifact_type: str) -> list[tuple[str, str]]
         roots = "/mnt/recovery /mnt/rom /tmp"
         path_filter = "-path '*/out/target/product/*'"
         name_filter = ""
+    elif artifact_type == "port":
+        roots = "/mnt/port /mnt/rom /tmp"
+        path_filter = "-path '*/out/target/product/*'"
+        name_filter = "-not -iname '*target_files*' -not -iname '*symbols*' -not -iname 'ota*'"
     else:
-        roots = "/mnt/rom /mnt/recovery /mnt/kernel /tmp"
+        roots = "/mnt/rom /mnt/recovery /mnt/kernel /mnt/port /tmp"
         path_filter = "-path '*/out/target/product/*'"
         name_filter = "-not -iname '*target_files*' -not -iname '*symbols*' -not -iname 'ota*'"
     cmd = (
@@ -118,8 +128,8 @@ def download_log_smart(vm: dict, remote_path: str = "", local_dir: Path | None =
         res = vm_exec(
             vm,
             "ls -t /mnt/rom/build.log.failed /mnt/recovery/build.log.failed "
-            "/mnt/kernel/build.log.failed /mnt/rom/build.log "
-            "/mnt/recovery/build.log /mnt/kernel/build.log /tmp/build.log 2>/dev/null | head -n 1",
+            "/mnt/kernel/build.log.failed /mnt/port/build.log.failed /mnt/rom/build.log "
+            "/mnt/recovery/build.log /mnt/kernel/build.log /mnt/port/build.log /tmp/build.log 2>/dev/null | head -n 1",
             check=False, timeout=15,
         )
         target_remote = (res.stdout or "").strip()

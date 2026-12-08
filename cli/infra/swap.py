@@ -6,7 +6,7 @@ import shlex
 
 from cli.infra.ssh import is_vm_running, vm_exec
 
-SWAP_PATHS = ("/mnt/rom/swapfile", "/mnt/recovery/swapfile", "/mnt/kernel/swapfile", "/swapfile")
+SWAP_PATHS = ("/mnt/rom/swapfile", "/mnt/recovery/swapfile", "/mnt/kernel/swapfile", "/mnt/port/swapfile", "/swapfile")
 
 
 def get_swap_status(vm: dict) -> str:

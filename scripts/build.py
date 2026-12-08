@@ -41,17 +41,19 @@ from builders.common import (  # noqa: E402
     wipe_rom_workspace,
 )
 from builders.kernel import build_standalone_kernel, resolve_kernel_flavors  # noqa: E402
+from builders.port import build_port, dry_run_port  # noqa: E402
 from builders.recovery import build_recovery_flavor, recovery_lunch_targets  # noqa: E402
 from builders.rom import build_rom_batch, build_rom_device, dry_run_rom  # noqa: E402
 from shared.config import load_config, ordered_devices, resolve_device, resolve_entry  # noqa: E402
 
 
 def parse_args(argv: list[str]) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Unified Android ROM, Recovery & Kernel Build Runner")
+    parser = argparse.ArgumentParser(description="Unified Android ROM, Recovery, Kernel & Linux Port Build Runner")
     parser.add_argument("--rom", default=None, help="ROM name or comma-separated list / all")
     parser.add_argument("--ver", "--version", default=None, help="Android version")
     parser.add_argument("--kernel", default=None, help="Kernel name (atoll)")
     parser.add_argument("--recovery", "--flavor", default=None, help="Recovery flavor: ofrp, twrp, all")
+    parser.add_argument("--port", "--os", default=None, help="Linux port target: ubuntu, sailfish, all")
     parser.add_argument("--dev", "--device", default=None, help="Target device code or all")
     parser.add_argument("--variant", "--type", default=None, help="Build variant: userdebug, user, eng")
     parser.add_argument("--kernel-flavor", default=None, help="Kernel flavor: ksu, sukisu, stock, custom, all")
@@ -197,6 +199,35 @@ def _run_kernel(args: argparse.Namespace, sf_upload: bool, gofile_upload: bool) 
     return successes, failures, False
 
 
+def _run_port(args: argparse.Namespace, sf_upload: bool, gofile_upload: bool) -> tuple[list[str], list[str], bool]:
+    successes: list[str] = []
+    failures: list[str] = []
+    port_data = load_config("port")
+    if args.port.lower() == "all":
+        port_keys = list(port_data.keys())
+    else:
+        port_keys = [
+            resolve_entry(port_data, item.strip(), "Linux port")
+            for item in args.port.split(",") if item.strip()
+        ]
+
+    for p_key in port_keys:
+        cfg = port_data[p_key]
+        devices = _select_devices(cfg.get("devices", {}), args.dev)
+        variant = args.variant or os.environ.get("BUILD_VARIANT") or cfg.get("default_variant", "userdebug")
+        if args.dry_run:
+            dry_run_port(cfg, p_key, devices, variant)
+            continue
+
+        os.environ["BUILD_VARIANT"] = variant
+        ok, failed = build_port(cfg, p_key, devices, variant, sf_upload=sf_upload, gofile_upload=gofile_upload)
+        successes.extend(f"{cfg['name']} - {d}" for d in ok)
+        failures.extend(f"{cfg['name']} - {d}" for d in failed)
+        if failures:
+            break
+    return successes, failures, bool(args.dry_run)
+
+
 def _run_rom(args: argparse.Namespace, sf_upload: bool, gofile_upload: bool) -> tuple[list[str], list[str], bool]:
     successes: list[str] = []
     failures: list[str] = []
@@ -324,8 +355,8 @@ def main(argv: list[str] | None = None) -> int:
     successes: list[str] = []
     failures: list[str] = []
 
-    if sum([bool(args.rom), bool(args.recovery), bool(args.kernel)]) != 1:
-        print("Error: specify exactly one of --rom, --recovery or --kernel.")
+    if sum([bool(args.rom), bool(args.recovery), bool(args.kernel), bool(args.port)]) != 1:
+        print("Error: specify exactly one of --rom, --recovery, --kernel, or --port.")
         return 2
 
     try:
@@ -335,6 +366,10 @@ def main(argv: list[str] | None = None) -> int:
                 return code
         elif args.kernel:
             successes, failures, early_return = _run_kernel(args, sf_upload, gofile_upload)
+            if early_return:
+                return report_summary([], [])
+        elif args.port:
+            successes, failures, early_return = _run_port(args, sf_upload, gofile_upload)
             if early_return:
                 return report_summary([], [])
         else:

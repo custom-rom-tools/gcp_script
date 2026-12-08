@@ -270,14 +270,15 @@ def submenu_disk_manager(vm: dict) -> None:
         print(f" {GREEN}2){NC} Create Shared General Disk       ({GENERAL_DISK}, 500GB -> /mnt/rom)")
         print(f" {GREEN}3){NC} Create Recovery Build Disk       ({DISK_PRESETS['recovery']['name']}, 300GB -> /mnt/recovery)")
         print(f" {GREEN}4){NC} Create Standalone Kernel Disk      ({DISK_PRESETS['kernel']['name']}, 100GB -> /mnt/kernel)")
-        print(f" {GREEN}5){NC} Create Custom Disk (choose name & size)")
-        print(f" {GREEN}6){NC} Attach Unattached Disk           {GREEN}7){NC} Detach Attached Disk")
-        print(f" {GREEN}8){NC} Mount Attached Disk (/mnt/...)   {GREEN}9){NC} Format Secondary Disk (ext4)")
-        print(f" {RED}10){NC} Delete Data Disk Permanently")
+        print(f" {GREEN}5){NC} Create Linux Port Build Disk     ({DISK_PRESETS['port']['name']}, 350GB -> /mnt/port)")
+        print(f" {GREEN}6){NC} Create Custom Disk (choose name & size)")
+        print(f" {GREEN}7){NC} Attach Unattached Disk           {GREEN}8){NC} Detach Attached Disk")
+        print(f" {GREEN}9){NC} Mount Attached Disk (/mnt/...)   {GREEN}10){NC} Format Secondary Disk (ext4)")
+        print(f" {RED}11){NC} Delete Data Disk Permanently")
         print(f"\n   {CYAN}0){NC} Back   {YELLOW}r){NC} Reload   {RED}q){NC} Quit")
         print_divider()
 
-        choice = read_input(" Select option [0-10, r, q, default: 0]: ").strip().lower() or "0"
+        choice = read_input(" Select option [0-11, r, q, default: 0]: ").strip().lower() or "0"
         if choice == "0":
             return
         if choice in ("r", "reload", "refresh"):
@@ -292,20 +293,22 @@ def submenu_disk_manager(vm: dict) -> None:
         elif choice == "4":
             create_disk_action(vm, DISK_PRESETS["kernel"]["name"], 100, "Dedicated 100GB Standalone Kernel Build Disk (/mnt/kernel)")
         elif choice == "5":
+            create_disk_action(vm, DISK_PRESETS["port"]["name"], 350, "Dedicated 350GB Linux Port Build Disk (/mnt/port)")
+        elif choice == "6":
             d_name = read_input("\nEnter new disk name [q=quit]: ").strip()
             if d_name:
                 sz_in = read_input("Enter disk size in GB [default: 500, q=quit]: ").strip()
                 sz = int(sz_in) if sz_in.isdigit() and int(sz_in) > 0 else 500
                 create_disk_action(vm, d_name, sz, f"Custom disk {d_name}")
-        elif choice == "6":
-            attach_disk_action(vm)
         elif choice == "7":
-            detach_disk_action(vm)
+            attach_disk_action(vm)
         elif choice == "8":
-            mount_disk_action(vm)
+            detach_disk_action(vm)
         elif choice == "9":
-            format_disk_action(vm)
+            mount_disk_action(vm)
         elif choice == "10":
+            format_disk_action(vm)
+        elif choice == "11":
             delete_disk_action(vm)
         else:
             print(f"{RED}Invalid choice.{NC}")
@@ -386,37 +389,38 @@ def submenu_swap_manager(vm: dict) -> None:
         print(f"\n {GREEN}1){NC} Create/Enable Swap on /mnt/rom        (32GB default)")
         print(f" {GREEN}2){NC} Create/Enable Swap on /mnt/recovery   (16GB default)")
         print(f" {GREEN}3){NC} Create/Enable Swap on /mnt/kernel     (16GB default)")
-        print(f" {GREEN}4){NC} Create/Enable Swap on Boot Disk (/)   (8GB persistent)")
-        print(f" {YELLOW}5){NC} Turn OFF all swap (keep files)")
-        print(f" {RED}6){NC} Delete Specific Swapfile               {RED}7){NC} Turn OFF & Delete ALL Swapfiles")
+        print(f" {GREEN}4){NC} Create/Enable Swap on /mnt/port       (24GB default)")
+        print(f" {GREEN}5){NC} Create/Enable Swap on Boot Disk (/)   (8GB persistent)")
+        print(f" {YELLOW}6){NC} Turn OFF all swap (keep files)")
+        print(f" {RED}7){NC} Delete Specific Swapfile               {RED}8){NC} Turn OFF & Delete ALL Swapfiles")
         print(f"\n   {CYAN}0){NC} Back   {YELLOW}r){NC} Reload   {RED}q){NC} Quit")
         print_divider()
 
-        choice = read_input(" Select option [0-7, r, q, default: 0]: ").strip().lower() or "0"
+        choice = read_input(" Select option [0-8, r, q, default: 0]: ").strip().lower() or "0"
         if choice == "0":
             return
         if choice in ("r", "reload", "refresh"):
             continue
-        if choice in ("1", "2", "3"):
-            mounts = {"1": ("/mnt/rom", 32), "2": ("/mnt/recovery", 16), "3": ("/mnt/kernel", 16)}
+        if choice in ("1", "2", "3", "4"):
+            mounts = {"1": ("/mnt/rom", 32), "2": ("/mnt/recovery", 16), "3": ("/mnt/kernel", 16), "4": ("/mnt/port", 24)}
             mp, default_sz = mounts[choice]
             sz = _prompt_size(default_sz)
             if sz > 0:
                 print(f">>> Creating {sz}GB swapfile at {mp}/swapfile...")
                 print("✔ Swap active!" if create_swap(vm, sz, mp) else "✖ Failed to create swapfile.")
                 pause()
-        elif choice == "4":
+        elif choice == "5":
             sz = _prompt_size(8)
             if sz > 0:
                 print(f">>> Creating persistent {sz}GB boot swapfile at /swapfile...")
                 print("✔ Boot swap active!" if create_boot_swap(vm, sz) else "✖ Failed to create boot swapfile.")
                 pause()
-        elif choice == "5":
+        elif choice == "6":
             print("✔ All swap disabled." if disable_all_swap(vm, delete_file=False) else "✖ Failed to disable swap.")
             pause()
-        elif choice == "6":
-            submenu_delete_swap(vm)
         elif choice == "7":
+            submenu_delete_swap(vm)
+        elif choice == "8":
             if read_input(" Permanently turn off & DELETE all swapfiles? [y/N, default: N]: ").strip().lower() in ("y", "yes"):
                 print("✔ All swapfiles removed." if disable_all_swap(vm, delete_file=True) else "✖ Failed.")
                 pause()
