@@ -186,6 +186,7 @@ def _print_help() -> None:
     print("  ./gcp_menu.sh swap | swap-create [size] [path] | swap-off")
     print("  ./gcp_menu.sh links                   Show upload links")
     print("  ./gcp_menu.sh setup                   Run VM environment setup")
+    print("  ./gcp_menu.sh upload-env | upload-key | test-notify")
     print("  ./gcp_menu.sh machine-type [type]")
     print("  ./gcp_menu.sh format-disk <disk_name>")
     print("  ./gcp_menu.sh info                    Farm specifications")
@@ -207,6 +208,10 @@ def main() -> None:
         return
 
     command = sys.argv[1].lower()
+    if command in ("test-notify", "notify-test", "notify"):
+        from shared import notify
+        sys.exit(notify.main(["--test"]))
+
     vm = vm_svc.get_active_vm()
 
     if command in ("cluster", "menu-cluster", "vms", "switch-vm", "select-vm"):

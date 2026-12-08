@@ -110,6 +110,13 @@ while true; do
             log_msg "Idle threshold reached (${IDLE_THRESHOLD_MINUTES}m). Powering off VM to pause compute billing..."
             echo "SHUTTING_DOWN: Idle for ${IDLE_THRESHOLD_MINUTES} minutes" > "$STATUS_FILE" 2>/dev/null || true
             wall ">>> GCP Auto-Idle Watchdog: Instance idle for ${IDLE_THRESHOLD_MINUTES} minutes. Powering down to pause compute billing..." 2>/dev/null || true
+            for _notify_py in /home/*/.gcp_farm/shared/notify.py /root/.gcp_farm/shared/notify.py; do
+                if [ -f "$_notify_py" ]; then
+                    PYTHONPATH="$(dirname "$(dirname "$_notify_py")")" timeout 15 python3 "$_notify_py" \
+                        --message "Auto-Idle Watchdog: VM $(hostname) was idle for ${IDLE_THRESHOLD_MINUTES} minutes and is powering off to stop billing." >/dev/null 2>&1 || true
+                    break
+                fi
+            done
             sync
             systemctl poweroff --force --force 2>/dev/null || /sbin/poweroff -f 2>/dev/null || shutdown -h now 2>/dev/null || true
             exit 0
