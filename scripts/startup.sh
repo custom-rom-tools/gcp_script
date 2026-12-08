@@ -24,7 +24,7 @@ mount_secondary_disk() {
 # 1. Mount dedicated build disks if attached
 mount_secondary_disk /mnt/kernel google-kernel-disk google-rom-kernel
 mount_secondary_disk /mnt/recovery google-recovery-disk google-rom-recovery
-mount_secondary_disk /mnt/linux google-linux-disk google-rom-linux google-port-disk google-rom-port
+mount_secondary_disk /mnt/linux google-linux-disk google-rom-linux
 mount_secondary_disk /mnt/port_rom google-port-rom-disk google-rom-port-rom
 mount_secondary_disk /mnt/rom google-rom-disk google-rom-general google-rom-a16 google-rom-a17
 

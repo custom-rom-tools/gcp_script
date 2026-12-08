@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+
 from cli.infra.ssh import is_vm_running
 from cli.infra.tool import (
     configure_dummy_git,
@@ -35,11 +37,12 @@ def submenu_upload_env(vm: dict) -> None:
 
 def submenu_upload_sf_key(vm: dict) -> None:
     clear_screen()
-    print_header("UPLOAD SOURCEFORGE SSH KEY (~/.ssh/sf_key)", vm["instance"])
+    default_path = os.environ.get("SF_KEY_PATH", "").strip() or "~/.ssh/sf_key"
+    print_header(f"UPLOAD SOURCEFORGE SSH KEY ({default_path})", vm["instance"])
     if not require_vm_running(vm, "upload SF SSH key"):
         pause()
         return
-    path = read_input("\nEnter path to SourceForge SSH private key [default: ~/.ssh/sf_key, q=quit]: ").strip() or "~/.ssh/sf_key"
+    path = read_input(f"\nEnter path to SourceForge SSH private key [default: {default_path}, q=quit]: ").strip() or default_path
     upload_sf_key(vm, path)
     pause()
 

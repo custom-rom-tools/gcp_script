@@ -197,9 +197,9 @@ def _runner_script(command: str, branch: str, mount_point: str, variant: str,
 
     return f"""#!/usr/bin/env bash
 export BUILD_VARIANT={shlex.quote(variant)}
-export SF_UPLOAD={'true' if sf_upload else 'false'}
-export SKIP_GOFILE={'false' if gofile_upload else 'true'}
-export AUTO_SHUTDOWN=false
+export DEFAULT_SF_UPLOAD={'true' if sf_upload else 'false'}
+export DEFAULT_GOFILE_UPLOAD={'true' if gofile_upload else 'false'}
+export DEFAULT_AUTO_SHUTDOWN=false
 export WRAPPER_SHUTDOWN={'true' if auto_shutdown else 'false'}
 export DEVICE={shlex.quote(device)}
 export PYTHONPATH="$HOME/.gcp_farm:$HOME/.gcp_farm/scripts:/tmp:/tmp/scripts:${{PYTHONPATH:-}}"
@@ -389,7 +389,7 @@ def _watch_failed_build_log(vm: dict, mount_point: str) -> None:
 
 def _target_work_folder(target_type: str, name: str, version: str = "") -> str:
     raw = (target_type or "rom").lower()
-    cfg_map = {"port-rom": "port_rom", "oem-port": "port_rom", "oem_port": "port_rom", "port": "linux"}
+    cfg_map = {"port-rom": "port_rom"}
     cfg_type = cfg_map.get(raw, raw)
     folder = get_work_folder(cfg_type, name, version)
     return Path(folder).name if folder else name.lower()
@@ -432,15 +432,15 @@ def _is_same_build_source(
         p_type == "recovery" or any(r in p_clean for r in ("recovery", "ofrp", "fox", "twrp"))
     ):
         return True
-    if (t_type in ("linux", "port") or mount_point == "/mnt/linux") and (
-        p_type in ("linux", "port") or any(p in p_clean for p in ("linux", "port", "ubuntu", "sailfish", "halium", "hybris"))
+    if (t_type == "linux" or mount_point == "/mnt/linux") and (
+        p_type == "linux" or any(p in p_clean for p in ("linux", "ubuntu", "sailfish", "halium", "hybris"))
     ):
         return True
     if (t_type in ("port_rom", "port-rom") or mount_point == "/mnt/port_rom") and (
-        p_type in ("port_rom", "port-rom") or any(o in p_clean for o in ("port_rom", "port-rom", "oem_port", "oem-port", *load_port_rom_keys()))
+        p_type in ("port_rom", "port-rom") or any(o in p_clean for o in ("port_rom", "port-rom", *load_port_rom_keys()))
     ):
         return True
-    if t_name and t_name in p_clean and (not t_ver or t_ver in p_clean or t_type in ("recovery", "linux", "port", "port_rom", "port-rom")):
+    if t_name and t_name in p_clean and (not t_ver or t_ver in p_clean or t_type in ("recovery", "linux", "port_rom", "port-rom")):
         return True
     if disk_mode not in ("general", "shared-recovery"):
         if not p_id or any(k in p_clean for k in (t_type, t_name, f"aosp-{t_ver}", f"rom a{t_ver}")):

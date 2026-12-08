@@ -10,7 +10,7 @@ from shutil import which
 
 from cli.infra.gcloud import check_gcloud_auth, login_gcloud
 from cli.infra.ssh import restore_terminal_state
-from shared.config import DEVICE_ORDER, ordered_devices
+from shared.config import DEVICE_ORDER, env_truthy, ordered_devices
 
 CYAN = "\033[1;36m"
 GREEN = "\033[1;32m"
@@ -163,7 +163,7 @@ def device_label(code: str, info: dict) -> str:
     return f"{code} ({model})" if model and model.upper() != code.upper() else code
 
 
-def prompt_simple_device(title: str, devices: dict, *, default_fallback: str = "RMX2170") -> str:
+def prompt_simple_device(title: str, devices: dict, *, default_fallback: str = "") -> str:
     entries = ordered_device_items(devices)
     print()
     print_divider()
@@ -183,51 +183,55 @@ def prompt_simple_device(title: str, devices: dict, *, default_fallback: str = "
     print(f"   {RED}q){NC} Quit")
     print(f"{CYAN}{'-' * 65}{NC}")
 
-    def_dev = entries[0][0] if entries else default_fallback
+    def_dev = entries[0][0] if entries else (default_fallback or (DEVICE_ORDER[0] if DEVICE_ORDER else ""))
     choice = read_input(f" Select device [0-{max_num}, q, default: 1 ({def_dev})]: ").strip().lower() or "1"
     return "" if choice == "0" else index.get(choice, "")
 
 
 def prompt_build_variant(default: str = "userdebug") -> str:
-    recovery = default == "eng"
+    env_var = os.environ.get("BUILD_VARIANT", "").strip().lower()
+    if env_var in ("userdebug", "user", "eng"):
+        default = env_var
+    labels = {"userdebug": "Recommended / Debug", "user": "Official Release", "eng": "Engineering / Recovery"}
+    variants = [default] + [v for v in ("userdebug", "user", "eng") if v != default]
+    mapping = {str(idx): v for idx, v in enumerate(variants, 1)}
     print(f"\n{BOLD}Select Build Variant:{NC}")
-    if recovery:
-        print(f"  {GREEN}1){NC} eng        (Recommended)\n  {GREEN}2){NC} userdebug  (Debug)\n  {GREEN}3){NC} user       (Release)")
-        mapping = {"1": "eng", "2": "userdebug", "3": "user"}
-        prompt = " Select variant [1-3, 0/q, default: 1 (eng)]: "
-    else:
-        print(f"  {GREEN}1){NC} userdebug  (Recommended)\n  {GREEN}2){NC} user       (Official Release)\n  {GREEN}3){NC} eng        (Debug)")
-        mapping = {"1": "userdebug", "2": "user", "3": "eng"}
-        prompt = " Select variant [1-3, 0/q, default: 1 (userdebug)]: "
+    for idx, v in enumerate(variants, 1):
+        tag = "Default" if v == default else labels[v]
+        print(f"  {GREEN}{idx}){NC} {v:<10} ({tag})")
     print(f"\n   {CYAN}0){NC} Back\n   {RED}q){NC} Quit")
 
-    raw = read_input(prompt).strip().lower()
+    raw = read_input(f" Select variant [1-3, 0/q, default: 1 ({default})]: ").strip().lower()
     if raw == "0":
         return ""
     if raw in ("", "1"):
-        return default if raw == "" else mapping["1"]
+        return default
     return mapping.get(raw, raw if raw in ("userdebug", "user", "eng") else default)
 
 
-def prompt_build_options(default_shutdown: bool = False) -> dict | None:
+def prompt_build_options(default_shutdown: bool | None = None) -> dict | None:
+    sf_default = env_truthy("DEFAULT_SF_UPLOAD", False)
+    gofile_default = env_truthy("DEFAULT_GOFILE_UPLOAD", True)
+    shut_default = env_truthy("DEFAULT_AUTO_SHUTDOWN", True) if default_shutdown is None else default_shutdown
+
+    def _ask(label: str, default: bool) -> bool | None:
+        yn = "Y/n, default: Y" if default else "y/N, default: N"
+        raw = read_input(f" {label} [{yn}, q=quit]: ").strip().lower()
+        if raw in ("q", "quit", "exit"):
+            return None
+        if not raw:
+            return default
+        return raw not in ("n", "no") if default else raw in ("y", "yes")
+
     print(f"\n{BOLD}Build options (or 'q' to quit):{NC}")
-    sf_in = read_input(" Upload to SourceForge too? [y/N, default: N, e=abort]: ").strip().lower()
-    if sf_in in ("q", "quit", "exit"):
+    if (sf_upload := _ask("Upload to SourceForge too?", sf_default)) is None:
         return None
-    gofile_in = read_input(" Upload to Gofile.io too? [Y/n, default: Y, e=abort]: ").strip().lower()
-    if gofile_in in ("q", "quit", "exit"):
+    if (gofile_upload := _ask("Upload to Gofile.io too?", gofile_default)) is None:
         return None
-    prompt = (
-        " Power off immediately when build ends? [Y/n, default: Y, e=abort]: "
-        if default_shutdown
-        else " Power off immediately when build ends? [y/N, default: N, e=abort]: "
-    )
-    shut_in = read_input(prompt).strip().lower()
-    if shut_in in ("q", "quit", "exit"):
+    if (auto_shutdown := _ask("Power off immediately when build ends?", shut_default)) is None:
         return None
-    auto_shutdown = (shut_in not in ("n", "no")) if default_shutdown else (shut_in in ("y", "yes"))
     return {
-        "sf_upload": sf_in in ("y", "yes"),
-        "gofile_upload": gofile_in not in ("n", "no"),
+        "sf_upload": sf_upload,
+        "gofile_upload": gofile_upload,
         "auto_shutdown": auto_shutdown,
     }

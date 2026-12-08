@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import os
 import random
 import shlex
 from pathlib import Path
@@ -43,12 +44,9 @@ def upload_env_file(vm: dict, local_path: str = ".env") -> bool:
     return True
 
 
-def upload_sf_key(vm: dict, key_path: str = "~/.ssh/sf_key") -> bool:
-    key = Path(key_path).expanduser()
-    if not key.is_file() and key_path == "~/.ssh/sf_key":
-        legacy = Path("~/.ssh/crave_sf").expanduser()
-        if legacy.is_file():
-            key = legacy
+def upload_sf_key(vm: dict, key_path: str = "") -> bool:
+    resolved_path = key_path or os.environ.get("SF_KEY_PATH", "").strip() or "~/.ssh/sf_key"
+    key = Path(resolved_path).expanduser()
     if not key.is_file():
         print(f">>> Error: SourceForge SSH key not found at {key}")
         return False

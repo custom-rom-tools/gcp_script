@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 
 from cli.infra.disk import resolve_build_disk
@@ -68,7 +69,7 @@ def _run_recovery_build(vm: dict, name: str, label: str, device: str) -> None:
     variant = prompt_build_variant(default="eng")
     if not variant:
         return
-    opts = prompt_build_options(default_shutdown=False)
+    opts = prompt_build_options()
     if opts is None:
         return
 
@@ -168,7 +169,7 @@ def run_cli(vm: dict, add_upload_args, dispatch_options) -> None:
     cfg = recovery_data.get(flavor, recovery_data.get(default_flavor, {}))
     if not cfg:
         sys.exit("No recovery configuration found.")
-    variant = args.type or cfg.get("default_variant", "eng")
+    variant = args.type or os.environ.get("BUILD_VARIANT", "").strip().lower() or cfg.get("default_variant", "eng")
 
     dispatch_build(
         vm=vm, target_type="recovery", name=flavor, device=args.dev,

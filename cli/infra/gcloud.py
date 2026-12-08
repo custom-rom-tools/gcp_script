@@ -10,7 +10,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from shared.config import find_repo_root, load_config
+from shared.config import find_repo_root, load_config, load_env_files
 
 REPO_ROOT = find_repo_root()
 CACHE_DIR = Path(tempfile.gettempdir())
@@ -23,21 +23,7 @@ _DISCOVER_CACHE: dict[str, tuple[float, list[dict]]] = {}
 
 def load_local_env() -> None:
     """Load local .env or ~/.build_env into os.environ if present."""
-    for path in (Path.cwd() / ".env", REPO_ROOT / ".env", Path.home() / ".build_env"):
-        if not path.is_file():
-            continue
-        try:
-            for line in path.read_text(encoding="utf-8").splitlines():
-                line = line.strip()
-                if not line or line.startswith("#") or "=" not in line:
-                    continue
-                key, value = line.split("=", 1)
-                key = key.strip()
-                value = value.strip().strip("'\"")
-                if key and value and key not in os.environ:
-                    os.environ[key] = value
-        except OSError:
-            pass
+    load_env_files((Path.cwd() / ".env", REPO_ROOT / ".env", Path.home() / ".build_env"))
 
 
 def load_vm_preset() -> dict:
@@ -164,7 +150,7 @@ def get_default_project() -> str:
     """Resolve the active GCP project ID from .env, local cache, or gcloud config."""
     load_local_env()
     project = os.environ.get("GCP_PROJECT", "").strip()
-    if project:
+    if project and project != "project-":
         return project
     now = time.time()
     if _PROJECT_CACHE["value"] and (now - float(_PROJECT_CACHE["checked"]) < 300.0):

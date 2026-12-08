@@ -28,7 +28,7 @@ def rom_lunch_targets(ver_cfg: dict, device: str, variant: str) -> list[str]:
     suffix = ver_cfg.get("lunch_suffix", "")
     primary = f"{prefix}_{device}-{suffix}-{variant}" if suffix else f"{prefix}_{device}-{variant}"
     targets = [primary]
-    if ver_cfg.get("fallback_lunch_without_suffix"):
+    if suffix and ver_cfg.get("fallback_lunch_without_suffix", False):
         fallback = f"{prefix}_{device}-{variant}"
         if fallback not in targets:
             targets.append(fallback)
@@ -68,7 +68,11 @@ def compile_rom(
     installclean: bool = False,
 ) -> None:
     nproc = os.cpu_count() or 16
-    lunch_chain = " || ".join(f"lunch {shlex.quote(t)}" for t in lunch_targets)
+    if len(lunch_targets) == 1:
+        lunch_step = f"lunch {shlex.quote(lunch_targets[0])}"
+    else:
+        checks = [f"lunch {shlex.quote(t)}" for t in lunch_targets]
+        lunch_step = " || ".join(checks[:-1]) + f" || {{ echo '>>> [LUNCH FALLBACK] Retrying with {lunch_targets[-1]}'; {checks[-1]}; }}"
     commands = [
         "set -o pipefail",
         "source build/envsetup.sh",
@@ -80,7 +84,7 @@ def compile_rom(
         'ccache -M 15G >/dev/null 2>&1 || true',
         'ccache -o max_size=15G >/dev/null 2>&1 || true',
         "export SOONG_INCREMENTAL_ANALYSIS=true",
-        f"{{ {lunch_chain}; }}",
+        f"{{ {lunch_step}; }}",
     ]
     if installclean:
         commands.append("m installclean")

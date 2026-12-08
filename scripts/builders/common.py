@@ -10,7 +10,7 @@ import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 
-from shared.config import find_repo_root
+from shared.config import env_truthy, find_repo_root, load_env_files
 
 REPO_ROOT = find_repo_root()
 SCRIPT_DIR = REPO_ROOT / "scripts"
@@ -44,28 +44,7 @@ class UploadQueue:
 
 def load_env() -> None:
     """Load persistent variables from ~/.build_env or local .env files."""
-    for path in (Path.home() / ".build_env", REPO_ROOT / ".env", Path.cwd() / ".env"):
-        if not path.is_file():
-            continue
-        try:
-            for line in path.read_text(encoding="utf-8").splitlines():
-                line = line.strip()
-                if not line or line.startswith("#") or "=" not in line:
-                    continue
-                key, value = line.split("=", 1)
-                key = key.strip()
-                value = value.strip().strip("'\"")
-                if key and key not in os.environ:
-                    os.environ[key] = value
-        except OSError:
-            pass
-
-
-def env_truthy(name: str, default: bool = False) -> bool:
-    value = os.environ.get(name)
-    if value is None:
-        return default
-    return value.strip().lower() in ("1", "true", "yes", "on")
+    load_env_files((Path.home() / ".build_env", REPO_ROOT / ".env", Path.cwd() / ".env"))
 
 
 def banner(title: str, char: str = "=") -> None:
@@ -212,8 +191,8 @@ def upload_artifacts(
         "--gofile" if gofile_upload else "--no-gofile",
     ]
     env = {
-        "SF_UPLOAD": "true" if sf_upload else "false",
-        "SKIP_GOFILE": "false" if gofile_upload else "true",
+        "DEFAULT_SF_UPLOAD": "true" if sf_upload else "false",
+        "DEFAULT_GOFILE_UPLOAD": "true" if gofile_upload else "false",
     }
     print(f"\n>>> Uploading artifacts to {remote_subdir}...", flush=True)
     rc = run_command(" ".join(uploader_cmd), cwd=work_dir, check=False, env=env)
@@ -230,8 +209,6 @@ def get_recorded_upload_links() -> list[str]:
         Path("/mnt/kernel/.upload_links.log"),
         Path("/mnt/linux/.upload_links.log"),
         Path("/mnt/port_rom/.upload_links.log"),
-        Path("/mnt/port/.upload_links.log"),
-        Path("/mnt/port-rom/.upload_links.log"),
         Path("/tmp/.upload_links.log"),
     )
     all_lines: list[str] = []

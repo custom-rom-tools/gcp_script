@@ -9,6 +9,10 @@ from cli.infra.billing import budget_amount, get_billing_overview
 from cli.infra.gcloud import get_default_project
 from cli.infra.vm import (
     ACTIVE_VM_FILE,
+    DEFAULT_GENERAL_DISK,
+    DEFAULT_MACHINE_TYPE,
+    DEFAULT_ZONE,
+    MACHINE_TYPE_DETAILS,
     MACHINE_TYPES,
     create_new_vm,
     delete_vm_instance,
@@ -62,9 +66,14 @@ def _render_machine_table(current_mt: str = "") -> list[str]:
         print(f" {BOLD}{heading}:{NC}")
         rows = []
         for mt in members:
-            arch, profile, ram, cost, note = MACHINE_SPEC_CATALOG.get(mt, ("", "", "", "", ""))
+            if mt in MACHINE_SPEC_CATALOG:
+                arch, profile, ram, cost, note = MACHINE_SPEC_CATALOG[mt]
+                cost_col = f"~{cost}"
+            else:
+                price, detail_note = MACHINE_TYPE_DETAILS.get(mt, ("", ""))
+                arch, profile, ram, cost_col, note = "", "", "", price, detail_note
             marker = f"{GREEN}*{NC} " if current_mt and mt == current_mt else ""
-            rows.append([f"{marker}{GREEN}{idx:>2}){NC}", mt, arch, profile, ram, f"~{cost}", f"({note})" if note else ""])
+            rows.append([f"{marker}{GREEN}{idx:>2}){NC}", mt, arch, profile, ram, cost_col, f"({note})" if note else ""])
             ordered.append(mt)
             idx += 1
         print_table(
@@ -178,20 +187,33 @@ def submenu_create_vm(project: str) -> dict | None:
     new_vm = read_input(f"\nEnter VM name [default: {default_name}, q=quit]: ").strip() or default_name
 
     print("\n Select Region & Zone (Lowest-cost Tier 1 regions):")
-    print(f"   {GREEN}1){NC} us-east1-b    (South Carolina)\n   {GREEN}2){NC} us-central1-a (Iowa)\n   {GREEN}3){NC} us-west1-b    (Oregon)\n   {GREEN}4){NC} Custom zone")
-    z_choice = read_input("Choose zone 1-4 [default: 1 (us-east1-b), q=quit]: ").strip()
-    zone_map = {"1": "us-east1-b", "2": "us-central1-a", "3": "us-west1-b"}
-    new_zone = (read_input("Enter custom GCP zone [default: us-east1-b]: ").strip() or "us-east1-b") if z_choice == "4" else zone_map.get(z_choice or "1", "us-east1-b")
+    zone_choices = ["us-east1-b", "us-central1-a", "us-west1-b"]
+    if DEFAULT_ZONE not in zone_choices:
+        zone_choices.insert(0, DEFAULT_ZONE)
+    zone_desc = {"us-east1-b": "South Carolina", "us-central1-a": "Iowa", "us-west1-b": "Oregon"}
+    zone_map: dict[str, str] = {}
+    default_z_idx = "1"
+    for zi, zn in enumerate(zone_choices, 1):
+        zone_map[str(zi)] = zn
+        if zn == DEFAULT_ZONE:
+            default_z_idx = str(zi)
+        desc_str = f"({zone_desc[zn]})" if zn in zone_desc else "(Configured default)"
+        print(f"   {GREEN}{zi}){NC} {zn:<15} {desc_str}")
+    custom_z_idx = str(len(zone_choices) + 1)
+    print(f"   {GREEN}{custom_z_idx}){NC} Custom zone")
+    z_choice = read_input(f"Choose zone 1-{custom_z_idx} [default: {default_z_idx} ({DEFAULT_ZONE}), q=quit]: ").strip() or default_z_idx
+    new_zone = (read_input(f"Enter custom GCP zone [default: {DEFAULT_ZONE}]: ").strip() or DEFAULT_ZONE) if z_choice == custom_z_idx else zone_map.get(z_choice, DEFAULT_ZONE)
 
     print("\n Machine Type:\n")
     ordered = _render_machine_table()
-    mt_choice = read_input(f"Choose machine type 1-{len(ordered)} [default: 4 (t2d-standard-16), q=quit]: ").strip() or "4"
-    new_mt = ordered[int(mt_choice) - 1] if mt_choice.isdigit() and 1 <= int(mt_choice) <= len(ordered) else "t2d-standard-16"
+    default_mt_idx = str(ordered.index(DEFAULT_MACHINE_TYPE) + 1) if DEFAULT_MACHINE_TYPE in ordered else "1"
+    mt_choice = read_input(f"Choose machine type 1-{len(ordered)} [default: {default_mt_idx} ({DEFAULT_MACHINE_TYPE}), q=quit]: ").strip() or default_mt_idx
+    new_mt = ordered[int(mt_choice) - 1] if mt_choice.isdigit() and 1 <= int(mt_choice) <= len(ordered) else DEFAULT_MACHINE_TYPE
 
     attach_disk = read_input("\nAttach data disk? [y/N, default: N, e=abort]: ").strip().lower() in ("y", "yes")
     new_disk = ""
     if attach_disk:
-        new_disk = read_input("Data disk name [default: gcp-general-disk, q=quit]: ").strip() or "gcp-general-disk"
+        new_disk = read_input(f"Data disk name [default: {DEFAULT_GENERAL_DISK}, q=quit]: ").strip() or DEFAULT_GENERAL_DISK
 
     print(f"\n{YELLOW}Ready to create VM:{NC}\n  Instance: {BOLD}{new_vm}{NC} | Zone: {BOLD}{new_zone}{NC} | Type: {BOLD}{new_mt}{NC}")
     if attach_disk:

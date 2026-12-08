@@ -129,8 +129,9 @@ def discover_candidates(search_dir: Path, build_type: str, remote_subdir: str = 
     candidates: list[Path] = []
     sub_lower = remote_subdir.lower()
 
-    match build_type.lower():
-        case "recovery":
+    b_type = build_type.lower()
+
+    if b_type == "recovery":
             all_zips = _glob_product_files(search_dir, ".zip")
             rec_flavor = ""
             if any(k in sub_lower for k in ("orangefox", "ofrp")):
@@ -160,79 +161,79 @@ def discover_candidates(search_dir: Path, build_type: str, remote_subdir: str = 
                 chosen.sort(key=lambda x: x.stat().st_mtime, reverse=True)
                 candidates.append(chosen[0])
 
-        case "kernel":
-            all_zips = _glob_product_files(search_dir, ".zip")
-            kernel_zips = [
-                z for z in all_zips
-                if not any(ign in z.name.lower() for ign in ("target_files", "target-files", "symbols", "ota_update"))
+    elif b_type == "kernel":
+        all_zips = _glob_product_files(search_dir, ".zip")
+        kernel_zips = [
+            z for z in all_zips
+            if not any(ign in z.name.lower() for ign in ("target_files", "target-files", "symbols", "ota_update"))
+        ]
+        kernel_branded = [
+            z for z in kernel_zips
+            if any(k in z.name.lower() for k in ("kernel", "atoll", "ksu", "sukisu", "anykernel"))
+        ]
+        chosen_kernel_zips = kernel_branded or kernel_zips
+        if chosen_kernel_zips:
+            chosen_kernel_zips.sort(key=get_build_sort_key, reverse=True)
+            candidates.append(chosen_kernel_zips[0])
+        else:
+            all_imgs = _glob_product_files(search_dir, ".img")
+            imgs = [
+                i for i in all_imgs
+                if i.name.lower() == "boot.img"
+                or i.stem.lower().startswith(("boot-", "boot_"))
             ]
-            kernel_branded = [
-                z for z in kernel_zips
-                if any(k in z.name.lower() for k in ("kernel", "atoll", "ksu", "sukisu", "anykernel"))
-            ]
-            chosen_kernel_zips = kernel_branded or kernel_zips
-            if chosen_kernel_zips:
-                chosen_kernel_zips.sort(key=get_build_sort_key, reverse=True)
-                candidates.append(chosen_kernel_zips[0])
-            else:
-                all_imgs = _glob_product_files(search_dir, ".img")
-                imgs = [
-                    i for i in all_imgs
-                    if i.name.lower() == "boot.img"
-                    or i.stem.lower().startswith(("boot-", "boot_"))
-                ]
-                if not imgs:
-                    skip = ("recovery", "dtbo", "logo", "vbmeta", "super", "vendor_boot", "init_boot")
-                    imgs = [i for i in all_imgs if not any(s in i.name.lower() for s in skip)]
-                if imgs:
-                    imgs.sort(key=get_build_sort_key, reverse=True)
-                    candidates.append(imgs[0])
-                dtbo_imgs = [i for i in all_imgs if i.name.lower() == "dtbo.img"]
-                if dtbo_imgs:
-                    dtbo_imgs.sort(key=get_build_sort_key, reverse=True)
-                    candidates.append(dtbo_imgs[0])
+            if not imgs:
+                skip = ("recovery", "dtbo", "logo", "vbmeta", "super", "vendor_boot", "init_boot")
+                imgs = [i for i in all_imgs if not any(s in i.name.lower() for s in skip)]
+            if imgs:
+                imgs.sort(key=get_build_sort_key, reverse=True)
+                candidates.append(imgs[0])
+            dtbo_imgs = [i for i in all_imgs if i.name.lower() == "dtbo.img"]
+            if dtbo_imgs:
+                dtbo_imgs.sort(key=get_build_sort_key, reverse=True)
+                candidates.append(dtbo_imgs[0])
 
-        case "linux" | "port":
-            all_zips = _glob_product_files(search_dir, ".zip")
-            linux_zips = [
-                z for z in all_zips
-                if any(k in z.name.lower() for k in ("ubuntutouch", "halium", "sailfish", "hybris"))
-                and not any(ign in z.name.lower() for ign in ("target_files", "target-files", "symbols", "ota_update"))
-            ]
-            if linux_zips:
-                linux_zips.sort(key=get_build_sort_key, reverse=True)
-                candidates.append(linux_zips[0])
-            else:
-                for img_name in ("halium-boot.img", "hybris-boot.img", "boot.img", "dtbo.img"):
-                    img_path = search_dir / img_name
-                    if img_path.is_file() and img_path.stat().st_size > 0:
-                        candidates.append(img_path)
+    elif b_type == "linux":
+        all_zips = _glob_product_files(search_dir, ".zip")
+        linux_zips = [
+            z for z in all_zips
+            if any(k in z.name.lower() for k in ("ubuntutouch", "halium", "sailfish", "hybris"))
+            and not any(ign in z.name.lower() for ign in ("target_files", "target-files", "symbols", "ota_update"))
+        ]
+        if linux_zips:
+            linux_zips.sort(key=get_build_sort_key, reverse=True)
+            candidates.append(linux_zips[0])
+        else:
+            for img_name in ("halium-boot.img", "hybris-boot.img", "boot.img", "dtbo.img"):
+                img_path = search_dir / img_name
+                if img_path.is_file() and img_path.stat().st_size > 0:
+                    candidates.append(img_path)
 
-        case "port_rom" | "port-rom":
-            all_zips = _glob_product_files(search_dir, ".zip")
-            oem_tokens = tuple({*load_port_rom_keys(), "pixelui", "-port-"})
-            oem_zips = [
-                z for z in all_zips
-                if any(k in z.name.lower() for k in oem_tokens)
-                and not any(ign in z.name.lower() for ign in ("target_files", "target-files", "symbols", "ota_update"))
-            ]
-            chosen_zips = oem_zips or [z for z in all_zips if is_rom_zip(z)]
-            if chosen_zips:
-                chosen_zips.sort(key=get_build_sort_key, reverse=True)
-                candidates.append(chosen_zips[0])
+    elif b_type in ("port_rom", "port-rom"):
+        all_zips = _glob_product_files(search_dir, ".zip")
+        oem_tokens = tuple({*load_port_rom_keys(), "pixelui", "-port-"})
+        oem_zips = [
+            z for z in all_zips
+            if any(k in z.name.lower() for k in oem_tokens)
+            and not any(ign in z.name.lower() for ign in ("target_files", "target-files", "symbols", "ota_update"))
+        ]
+        chosen_zips = oem_zips or [z for z in all_zips if is_rom_zip(z)]
+        if chosen_zips:
+            chosen_zips.sort(key=get_build_sort_key, reverse=True)
+            candidates.append(chosen_zips[0])
 
-        case "rom" | _:
-            all_zips = _glob_product_files(search_dir, ".zip")
-            zips = [z for z in all_zips if is_rom_zip(z)]
-            compact_sub = sub_lower.replace(" ", "")
-            rom_flavor = next((r.replace(" ", "") for r in load_rom_flavor_names() if r.replace(" ", "") in compact_sub), "")
-            if rom_flavor:
-                zips = [z for z in zips if rom_flavor in z.name.lower()] or zips
-            if zips:
-                branded = [z for z in zips if not any(ota in z.stem.lower() for ota in ("-ota", "_ota"))]
-                chosen = branded or zips
-                chosen.sort(key=get_build_sort_key, reverse=True)
-                candidates.append(chosen[0])
+    else:
+        all_zips = _glob_product_files(search_dir, ".zip")
+        zips = [z for z in all_zips if is_rom_zip(z)]
+        compact_sub = sub_lower.replace(" ", "")
+        rom_flavor = next((r.replace(" ", "") for r in load_rom_flavor_names() if r.replace(" ", "") in compact_sub), "")
+        if rom_flavor:
+            zips = [z for z in zips if rom_flavor in z.name.lower()] or zips
+        if zips:
+            branded = [z for z in zips if not any(ota in z.stem.lower() for ota in ("-ota", "_ota"))]
+            chosen = branded or zips
+            chosen.sort(key=get_build_sort_key, reverse=True)
+            candidates.append(chosen[0])
 
     return candidates
 
