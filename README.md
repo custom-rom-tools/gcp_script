@@ -18,15 +18,11 @@ build pipelines, VM lifecycle and storage helpers all live together under
 * **Boot disk (`30-50 GB pd-standard`)**:
   * Ubuntu 22.04 LTS, toolchains, `repo`, Ninja, Python and a persistent ccache
     (5 GB cap) on the boot disk.
-* **Build data disks (`pd-balanced SSD`)**:
+* **Build data disks (`pd-balanced SSD`, 4 disks total)**:
   * `gcp-rom-disk` (500 GB) -> `/mnt/rom` (Android ROM builds)
-  * `gcp-port-rom-disk` (350 GB) -> `/mnt/port_rom` (Android 16 Port ROM Kitchen)
   * `gcp-recovery-disk` (300 GB) -> `/mnt/recovery` (OrangeFox, TWRP)
   * `gcp-kernel-disk` (100 GB) -> `/mnt/kernel` (Standalone AnyKernel3 kernel)
-  * `gcp-linux-disk` (350 GB) -> `/mnt/linux` (Ubuntu Touch / Sailfish OS)
-  * `gcp-general-disk` (500 GB) -> shared fallback for any build. Its guest
-    device name is `rom-general`; it is deliberately left unmounted at boot and
-    mounted on demand at the target mountpoint.
+  * `gcp-general-disk` (500 GB) -> shared fallback for any build (mounted on demand at `/mnt/rom`, `/mnt/recovery`, `/mnt/kernel`, `/mnt/linux`, or `/mnt/port_rom`; guest device name `rom-general`).
   * Workspaces stay isolated: `/mnt/rom/evox`, `/mnt/port_rom/nothingos`,
     `/mnt/recovery/ofrp`, `/mnt/kernel/atoll`, `/mnt/linux/halium-11.0`.
 * **Memory & swap**:

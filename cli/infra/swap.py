@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import shlex
 
-from cli.infra.ssh import is_vm_running, vm_exec
+from cli.infra.ssh import is_vm_running, vm_exec, vm_exec_stream
 
 SWAP_PATHS = ("/mnt/rom/swapfile", "/mnt/recovery/swapfile", "/mnt/kernel/swapfile", "/mnt/linux/swapfile", "/mnt/port_rom/swapfile", "/swapfile")
 
@@ -66,7 +66,8 @@ def _create_swapfile(vm: dict, path: str, size_gb: int, fstab: bool = False) -> 
         f"{fstab_cmd}"
         "sudo sysctl -w vm.swappiness=20 >/dev/null 2>&1 || true"
     )
-    return vm_exec(vm, cmd, check=False, timeout=300).returncode == 0
+    print(f">>> Creating {int(size_gb)}GB swapfile at {path}...", flush=True)
+    return vm_exec_stream(vm, cmd, timeout=300) == 0
 
 
 def create_swap(vm: dict, size_gb: int = 32, target_dir: str = "/mnt/rom") -> bool:

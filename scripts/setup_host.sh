@@ -11,8 +11,8 @@ export DEBIAN_FRONTEND=noninteractive
 echo "============================================================"
 echo " [1/5] Installing Android Build Packages on 30GB Boot Disk..."
 echo "============================================================"
-sudo apt-get update -y
-sudo apt-get install -y \
+sudo DEBIAN_FRONTEND=noninteractive apt-get update -y
+sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
     bc \
     bison \
     build-essential \
@@ -28,21 +28,15 @@ sudo apt-get install -y \
     htop \
     imagemagick \
     jq \
-    lib32ncurses5-dev \
-    lib32readline-dev \
-    lib32z1-dev \
     libc6-dev-i386 \
     libelf-dev \
     libgl1-mesa-dev \
-    libncurses5 \
-    libncurses5-dev \
-    libsdl1.2-dev \
+    libncurses-dev \
     libssl-dev \
     libxml2 \
     libxml2-utils \
     lzop \
     ninja-build \
-    openjdk-17-jdk \
     pngcrush \
     python3 \
     python3-pip \
@@ -61,7 +55,15 @@ sudo apt-get install -y \
     e2fsprogs \
     brotli
 
-sudo apt-get install -y erofs-utils android-sdk-libsparse-utils 2>/dev/null || true
+_avail_opt=()
+for _opt_pkg in openjdk-17-jdk libsdl1.2-dev libncurses5 libncurses5-dev lib32ncurses5-dev lib32ncurses-dev lib32readline-dev lib32z1-dev erofs-utils android-sdk-libsparse-utils; do
+    if apt-cache show "$_opt_pkg" >/dev/null 2>&1; then
+        _avail_opt+=("$_opt_pkg")
+    fi
+done
+if [ "${#_avail_opt[@]}" -gt 0 ]; then
+    sudo DEBIAN_FRONTEND=noninteractive apt-get install -y "${_avail_opt[@]}" || true
+fi
 
 echo "============================================================"
 echo " [2/5] Installing Google repo Tool on 30GB Boot Disk..."
@@ -135,7 +137,7 @@ chmod 700 "$HOME/.ssh"
 echo "============================================================"
 echo " [4/5] Checking Secondary ROM Storage Disk (Optional)..."
 echo "============================================================"
-# Mount ROM disk to /mnt/rom, Recovery disk to /mnt/recovery, Kernel disk to /mnt/kernel, Linux OS disk to /mnt/linux, and Port ROM disk to /mnt/port_rom.
+# Mount ROM disk to /mnt/rom, Recovery disk to /mnt/recovery, and Kernel disk to /mnt/kernel.
 FOUND_SECONDARY=0
 
 mount_secondary_disk() {
@@ -144,17 +146,22 @@ mount_secondary_disk() {
     for disk_id in "$@"; do
         local dev_path="/dev/disk/by-id/$disk_id"
         if [ -b "$dev_path" ]; then
+            local real_dev
+            real_dev=$(readlink -f "$dev_path" 2>/dev/null || echo "$dev_path")
             FOUND_SECONDARY=1
             echo "Detected ${label} disk: $dev_path -> $mount_pt"
-            if ! blkid "$dev_path" 2>/dev/null | grep -q 'TYPE="ext4"'; then
+            if [ -z "$(findmnt -rn -S "$real_dev" 2>/dev/null || true)" ] && \
+               ! sudo blkid "$real_dev" 2>/dev/null | grep -q 'TYPE="ext4"'; then
                 echo "Formatting $dev_path with ext4..."
-                sudo mkfs.ext4 -m 1 -F "$dev_path"
+                sudo mkfs.ext4 -m 1 -F "$real_dev"
+            else
+                echo "Existing ext4 filesystem detected on $dev_path (skipping format)."
             fi
             sudo mkdir -p "$mount_pt"
             if ! mountpoint -q "$mount_pt"; then
-                sudo mount -o discard,defaults,noatime,nofail "$dev_path" "$mount_pt"
+                sudo mount -o discard,defaults,noatime,nofail "$real_dev" "$mount_pt"
             fi
-            sudo resize2fs "$dev_path" 2>/dev/null || true
+            sudo resize2fs "$real_dev" 2>/dev/null || true
             sudo chown "$USER:$USER" "$mount_pt"
             echo "${label} storage mounted successfully at $mount_pt."
             break
@@ -162,11 +169,9 @@ mount_secondary_disk() {
     done
 }
 
-mount_secondary_disk "Port ROM Kitchen" /mnt/port_rom google-port-rom-disk google-rom-port-rom
-mount_secondary_disk "Linux OS" /mnt/linux google-linux-disk google-rom-linux
 mount_secondary_disk "Kernel" /mnt/kernel google-kernel-disk google-rom-kernel
 mount_secondary_disk "Recovery" /mnt/recovery google-recovery-disk google-rom-recovery
-mount_secondary_disk "ROM & Kernel" /mnt/rom google-rom-disk google-rom-general google-rom-a16 google-rom-a17
+mount_secondary_disk "ROM & General" /mnt/rom google-rom-disk google-general-disk google-rom-general
 
 if [ "$FOUND_SECONDARY" -eq 0 ]; then
     echo "No secondary ROM disk attached at the moment."
@@ -222,7 +227,7 @@ if ! grep -q "GCP-TMUX-STYLE-V17" /etc/tmux.conf 2>/dev/null; then
   install_host_asset "host/tmux.conf" "$TMP_TMUX" 644 "$HOME/tmux.conf"
   printf '\n' | sudo tee -a /etc/tmux.conf > /dev/null
   cat "$TMP_TMUX" | sudo tee -a /etc/tmux.conf > /dev/null
-  rm -f "$TMP_TMUX"
+  sudo rm -f "$TMP_TMUX"
 fi
 
 echo "============================================================"

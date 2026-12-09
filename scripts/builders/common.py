@@ -156,6 +156,14 @@ def repo_init(work_dir: Path, url: str, branch: str, *, git_lfs: bool = False) -
         cwd=work_dir,
         label=f">>> Initializing repo {url} [{branch}]",
     )
+    cloned_repo = work_dir / ".repo" / "repo" / "repo"
+    if cloned_repo.is_file():
+        subprocess.run(
+            f"cmp -s {shlex.quote(str(cloned_repo))} /usr/local/bin/repo || "
+            f"sudo install -m 755 {shlex.quote(str(cloned_repo))} /usr/local/bin/repo 2>/dev/null || true",
+            shell=True,
+            check=False,
+        )
 
 
 def upload_artifacts(

@@ -207,6 +207,30 @@ def vm_exec(vm: dict, cmd_str: str, check: bool = True, timeout: int | None = No
         raise
 
 
+def vm_exec_stream(vm: dict, cmd_str: str, timeout: int | None = None) -> int:
+    """Run a non-interactive VM command while streaming live stdout/stderr to the terminal."""
+    ip = get_vm_ip(vm)
+    user = _ssh_user(vm)
+    if ip and _ssh_identity_available():
+        cmd = ["ssh", *_ssh_opts(), f"{user}@{ip}", cmd_str]
+        try:
+            res = subprocess.run(cmd, check=False, timeout=timeout)
+            if res.returncode != 255:
+                return res.returncode
+        except subprocess.TimeoutExpired:
+            return 124
+
+    gcloud_cmd = [
+        "gcloud", "compute", "ssh", vm["instance"],
+        f"--zone={vm['zone']}",
+        f"--command={cmd_str}",
+    ] + gcloud_scope(vm)
+    try:
+        return subprocess.run(gcloud_cmd, check=False, timeout=timeout).returncode
+    except subprocess.TimeoutExpired:
+        return 124
+
+
 def vm_exec_tty(vm: dict, cmd_str: str = "bash -l") -> int:
     """Run an interactive PTY command on the VM and restore the local terminal."""
     ip = get_vm_ip(vm)

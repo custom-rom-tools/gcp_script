@@ -15,7 +15,7 @@ from cli.infra.download import (
     parse_selection,
     pull_one_artifact,
 )
-from cli.infra.gcloud import REPO_ROOT, check_gcloud_auth, login_gcloud
+from cli.infra.gcloud import REPO_ROOT, check_gcloud_auth, load_vm_preset, login_gcloud
 from cli.infra.link import sync_links_from_vm
 from cli.infra.monitor import (
     collect_build_status,
@@ -29,10 +29,10 @@ from cli.infra.monitor import (
 )
 from cli.infra.runner import attach_tmux_session, net_speed_setup_cmd
 from cli.infra.ssh import is_vm_running, vm_exec_tty
-from cli.infra.vm import get_vm_info, get_vm_ip, start_vm
+from cli.infra.vm import get_vm_info, get_vm_ip, machine_type_core_count, start_vm
 from cli.ui.prompts import (
     BOLD, CYAN, GREEN, NC, RED, YELLOW,
-    clear_screen, pause, print_divider, print_header, print_kv, print_thin_divider, read_input,
+    clear_screen, pause, print_divider, print_header, print_kv, print_menu_footer, print_thin_divider, read_input,
 )
 
 
@@ -74,7 +74,7 @@ def download_artifacts(vm: dict, artifact_type: str, target_path: str = "", sele
         print(f"\nAvailable {ARTIFACT_NAMES.get(artifact_type, artifact_type)} on VM:")
         for idx, (size, path) in enumerate(artifacts, 1):
             print(f"  {idx}) [{size}] {path}")
-        print("\n  0) Back   a) All   q) Quit")
+        print_menu_footer(extra_items=(("a", "All", GREEN),))
         selection = read_input(f"\nSelect files [1-{len(artifacts)}, comma-separated, or 'a' for ALL, default: 1]: ").strip() or "1"
         if selection == "0":
             return False
@@ -148,7 +148,7 @@ def run_downloads_menu(vm: dict) -> None:
         print(f"   {GREEN}4){NC} Download Standalone Kernels (AnyKernel3 / boot / dtbo)")
         print(f"   {GREEN}5){NC} Download Linux OS (Ubuntu Touch / Sailfish OS)")
         print(f"   {GREEN}6){NC} Download Build Logs (.log)")
-        print(f"\n   {CYAN}0){NC} Back   {RED}q){NC} Quit")
+        print_menu_footer()
         print_divider()
 
         choice = read_input(" Select option [0-6, q, default: 0]: ").strip().lower() or "0"
@@ -178,7 +178,7 @@ def run_downloads_menu(vm: dict) -> None:
             for idx, entry in enumerate(logs, 1):
                 sz = f"{entry['size'] / 1024:.1f}KB" if entry["size"] < 1024 * 1024 else f"{entry['size'] / (1024 * 1024):.1f}MB"
                 print(f"  {idx}) [{sz}] {entry['path']}")
-            print("\n  0) Back   a) All   q) Quit")
+            print_menu_footer(extra_items=(("a", "All", GREEN),))
             sel = read_input(f"\nSelect logs [1-{len(logs)}, comma-separated, 'a' for ALL, default: 1]: ").strip() or "1"
             if sel != "0":
                 for i in parse_selection(sel, len(logs)):
@@ -206,7 +206,7 @@ def submenu_upload_links(vm: dict) -> None:
                     print(f"     {CYAN}{url_m.group(1)}{NC}")
                 else:
                     print(f" {GREEN}{idx:2d}){NC} {line}")
-        print(f"\n   {CYAN}0){NC} Back   {YELLOW}r){NC} Reload   {RED}q){NC} Quit")
+        print_menu_footer(show_reload=True)
         print_divider()
         choice = read_input(" Select [r, 0/q, default: 0]: ").strip().lower() or "0"
         if choice == "0":
@@ -216,9 +216,16 @@ def submenu_upload_links(vm: dict) -> None:
 def show_farm_specs(vm: dict) -> None:
     info = get_vm_info(vm)
     machine = ((info.get("machineType", "") or "").rstrip("/").split("/")[-1]) if info else "unknown"
-    match = re.search(r"-(\d+)$", machine)
-    vcpus = int(match.group(1)) if match else None
-    memory_gb = vcpus * 4 if vcpus else None
+    vcpus = machine_type_core_count(machine)
+    custom_mem = re.search(r"-custom-\d+-(\d+)$", machine)
+    if custom_mem:
+        memory_gb = int(custom_mem.group(1)) // 1024
+    elif vcpus:
+        mult = 8 if "highmem" in machine else (1 if "highcpu" in machine else 4)
+        memory_gb = vcpus * mult
+    else:
+        memory_gb = None
+    boot_size = load_vm_preset()["disks"]["boot"]["size_gb"]
     print_divider()
     print(f"{BOLD} GCP Build Farm Specifications & Architecture{NC}")
     print_divider()
@@ -227,7 +234,7 @@ def show_farm_specs(vm: dict) -> None:
     print(f" Machine Type      : {BOLD}{machine}{NC}")
     print(f" Allocated CPU     : {GREEN}{f'{vcpus} vCPU' if vcpus else 'Unavailable'}{NC}")
     print(f" Allocated Memory  : {GREEN}{f'{memory_gb} GB RAM' if memory_gb else 'Unavailable'}{NC}")
-    print(" Boot Disk         : 30 GB (OS + ccache)")
+    print(f" Boot Disk         : {boot_size} GB (OS + ccache)")
     print(f" General Disk      : {vm.get('general_disk') or 'not configured'} -> /mnt/rom, /mnt/recovery, /mnt/kernel, /mnt/linux, /mnt/port_rom")
     print_divider()
 
@@ -291,7 +298,7 @@ def _submenu_alternate_logs(vm: dict) -> None:
             elif "failed" in name:
                 tag = f" {RED}[Archived Failure]{NC}"
             print(f"  {GREEN}{idx}){NC} {p}{tag}")
-        print(f"\n   {CYAN}0){NC} Back   {RED}q){NC} Quit")
+        print_menu_footer()
         print_divider()
         choice = read_input(f"Select log [1-{len(logs)}, 0/q]: ").strip().lower()
         if choice == "0":
@@ -341,7 +348,7 @@ def submenu_build_status(vm: dict) -> None:
         print(f"\n {GREEN}1){NC} Power on VM to view full interactive dashboard & live logs")
         if local_logs:
             print(f" {GREEN}2){NC} View most recent local build log ({local_logs[0].name})")
-        print(f"\n   {CYAN}0){NC} Back   {RED}q){NC} Quit")
+        print_menu_footer()
         print_divider()
         choice = read_input(" Select option [default: 1]: ").strip().lower()
         if choice == "0":
@@ -365,7 +372,7 @@ def submenu_build_status(vm: dict) -> None:
         print(f" {GREEN}3){NC} Scan Log for Errors (grep FAILED)")
         print(f" {GREEN}4){NC} Choose / View Alternate Build Log")
         print(f" {GREEN}5){NC} Stop Active Build")
-        print(f"\n   {CYAN}0){NC} Back   {YELLOW}r){NC} Reload   {RED}q){NC} Quit")
+        print_menu_footer(show_reload=True)
         print_divider()
 
         choice = read_input(" Select option [0-5, r, q, default: r]: ").strip().lower() or "r"
@@ -387,6 +394,9 @@ def submenu_build_status(vm: dict) -> None:
             _submenu_alternate_logs(vm)
         elif choice == "5":
             submenu_stop_build(vm)
+        else:
+            print(f"{RED}Invalid choice.{NC}")
+            pause()
 
 
 def _net_speed_cmd() -> str:
@@ -410,7 +420,7 @@ def submenu_live_monitor(vm: dict) -> None:
         print(f" {GREEN}1){NC} {GREEN}htop{NC}      - Interactive colour CPU & RAM monitor")
         print(f" {GREEN}2){NC} {CYAN}top{NC}       - Standard UNIX process monitor")
         print(f" {GREEN}3){NC} {YELLOW}net speed{NC} - Live VM Download / Upload speed (MB/s)")
-        print(f"\n   {CYAN}0){NC} Back   {YELLOW}r){NC} Reload   {RED}q){NC} Quit")
+        print_menu_footer(show_reload=True)
         print_divider()
 
         choice = read_input(" Select monitor [0-3, r, q, default: 0]: ").strip().lower() or "0"
@@ -465,7 +475,7 @@ def submenu_vm_info(vm: dict) -> None:
             print(" Unable to retrieve instance information from GCP.")
         print()
         show_farm_specs(vm)
-        print(f"\n   {CYAN}0){NC} Back   {YELLOW}r){NC} Reload   {RED}q){NC} Quit")
+        print_menu_footer(show_reload=True)
         print_divider()
         if (read_input(" Select [r, 0/q, default: 0]: ").strip().lower() or "0") == "0":
             return

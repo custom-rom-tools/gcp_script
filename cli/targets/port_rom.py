@@ -49,7 +49,8 @@ def prompt_port_rom_inputs(
 ) -> tuple[str, str, bool] | None:
     """Prompt for verified donor A16 preset/URL, RMX2170 A16 base source, and SELinux boot mode."""
     presets = (oem_cfg or {}).get("donor_presets") or []
-    print(f"\n{BOLD}Donor & Base Setup ({oem_label}):{NC}")
+    clear_screen()
+    print_header(f"DONOR & BASE SETUP ({oem_label})")
     donor = ""
     if presets:
         print(f" {BOLD}Verified Snapdragon/ARM64 A16 Donor Sources:{NC}")
@@ -76,16 +77,20 @@ def prompt_port_rom_inputs(
     if not donor or donor.lower() in ("0", "b", "back"):
         return None
 
-    print(f"\n {BOLD}RMX2170 A16 Base (kernel + dtbo + vendor + odm):{NC}")
-    print(f"   {GREEN}1){NC} Auto-reuse or build from A16 tree ({default_base_rom})")
-    print(f"   {GREEN}2){NC} Use custom A16 base .zip / folder path on VM")
-    base_choice = read_input(" Select base option [1-2, default: 1]: ").strip().lower() or "1"
-    if base_choice == "2":
-        base_source = read_input(" Enter RMX2170 A16 base .zip or image folder path on VM: ").strip()
-        if not base_source:
-            return None
-    else:
-        base_source = default_base_rom
+    while True:
+        print(f"\n {BOLD}RMX2170 A16 Base (kernel + dtbo + vendor + odm):{NC}")
+        print(f"   {GREEN}1){NC} Auto-reuse or build from A16 tree ({default_base_rom})")
+        print(f"   {GREEN}2){NC} Use custom A16 base .zip / folder path on VM")
+        base_choice = read_input(" Select base option [1-2, default: 1]: ").strip().lower() or "1"
+        if base_choice == "2":
+            base_source = read_input(" Enter RMX2170 A16 base .zip or image folder path on VM: ").strip()
+            if not base_source:
+                return None
+            break
+        if base_choice == "1":
+            base_source = default_base_rom
+            break
+        print(f"{RED}Invalid base selection.{NC}")
 
     selinux_ans = read_input(" Patch boot.img SELinux permissive for initial bring-up? [Y/n, default: Y]: ").strip().lower()
     permissive = selinux_ans not in ("n", "no")
@@ -93,6 +98,7 @@ def prompt_port_rom_inputs(
 
 
 def _run_port_rom_build(vm: dict, oem_key: str, oem_cfg: dict, device: str) -> None:
+    clear_screen()
     if not check_build_slot(vm):
         pause()
         return

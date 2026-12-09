@@ -6,7 +6,7 @@ import argparse
 import os
 import sys
 
-from cli.infra.disk import resolve_build_disk
+from cli.infra.disk import DISK_PRESETS, resolve_build_disk
 from cli.infra.runner import check_build_slot, dispatch_build
 from cli.ui.prompts import (
     BOLD, CYAN, GREEN, MAGENTA, NC, PREFERRED_DEVICE_ORDER, RED, YELLOW,
@@ -43,61 +43,74 @@ def load_kernel_flavors(kernel_key: str, version: str) -> dict:
 
 def prompt_kernel_flavor(version: str, kernel_key: str = "atoll") -> str:
     flavors = load_kernel_flavors(kernel_key, version)
-    print()
-    print_divider()
-    print(f"{BOLD}{f'SELECT KERNEL BRANCH / FLAVOR (Android {version})'.center(65)}{NC}")
-    print_divider()
-
     items = list(flavors.items())
-    index: dict[str, str] = {}
-    num = 1
-    for f_key, f_cfg in items:
-        branch = f_cfg.get("kernel_branch", "")
-        print(f"   {GREEN}{num}){NC} {BOLD}{f_cfg.get('name', f_key)}{NC}  {CYAN}[{branch}]{NC}")
-        index[str(num)] = f_key
-        num += 1
+    while True:
+        clear_screen()
+        print_divider()
+        print(f"{BOLD}{f'SELECT KERNEL BRANCH / FLAVOR (Android {version})'.center(65)}{NC}")
+        print_divider()
 
-    if len(items) > 1:
-        names = " + ".join(cfg.get("name", k) for k, cfg in items)
-        print(f"   {MAGENTA}{num}){NC} {YELLOW}All Flavors sequentially ({names}){NC}")
-        index[str(num)] = "custom" if set(flavors) >= {"ksu", "sukisu"} else "all"
-        default_num = str(num)
-    else:
-        default_num = "1"
-        num -= 1
+        index: dict[str, str] = {}
+        num = 1
+        for f_key, f_cfg in items:
+            branch = f_cfg.get("kernel_branch", "")
+            print(f"   {GREEN}{num}){NC} {BOLD}{f_cfg.get('name', f_key)}{NC}  {CYAN}[{branch}]{NC}")
+            index[str(num)] = f_key
+            num += 1
 
-    print(f"\n   {CYAN}0){NC} Back")
-    print(f"   {RED}q){NC} Quit")
-    print(f"{CYAN}{'-' * 65}{NC}")
-    choice = read_input(f" Select flavor [0-{num}, q, default: {default_num}]: ").strip().lower() or default_num
-    return "" if choice == "0" else index.get(choice, "")
+        if len(items) > 1:
+            names = " + ".join(cfg.get("name", k) for k, cfg in items)
+            print(f"   {MAGENTA}{num}){NC} {YELLOW}All Flavors sequentially ({names}){NC}")
+            index[str(num)] = "custom" if set(flavors) >= {"ksu", "sukisu"} else "all"
+            default_num = str(num)
+        else:
+            default_num = "1"
+            num -= 1
+
+        print(f"\n   {CYAN}0){NC} Back")
+        print(f"   {RED}q){NC} Quit")
+        print(f"{CYAN}{'-' * 65}{NC}")
+        choice = read_input(f" Select flavor [0-{num}, q, default: {default_num}]: ").strip().lower() or default_num
+        if choice == "0":
+            return ""
+        if choice in index:
+            return index[choice]
+        print(f"{RED}Invalid flavor choice.{NC}")
+        pause()
 
 
 def prompt_kernel_device(version: str, kernel_key: str = "atoll") -> str:
     entries = ordered_device_items(load_kernel_devices(kernel_key, version))
-    print()
-    print_divider()
-    print(f"{BOLD}{f'SELECT KERNEL TARGET (Android {version})'.center(65)}{NC}")
-    print_divider()
+    while True:
+        clear_screen()
+        print_divider()
+        print(f"{BOLD}{f'SELECT KERNEL TARGET (Android {version})'.center(65)}{NC}")
+        print_divider()
 
-    index: dict[str, str] = {}
-    for idx, (code, info) in enumerate(entries, 1):
-        label = device_label(code, info)
-        if code == "sm7125":
-            label = f"Unified sm7125 ({', '.join(PREFERRED_DEVICE_ORDER)}) - Recommended"
-        print(f"   {GREEN}{idx}){NC} {label}")
-        index[str(idx)] = code
+        index: dict[str, str] = {}
+        for idx, (code, info) in enumerate(entries, 1):
+            label = device_label(code, info)
+            if code == "sm7125":
+                label = f"Unified sm7125 ({', '.join(PREFERRED_DEVICE_ORDER)}) - Recommended"
+            print(f"   {GREEN}{idx}){NC} {label}")
+            index[str(idx)] = code
 
-    print(f"\n   {CYAN}0){NC} Back")
-    print(f"   {RED}q){NC} Quit")
-    print(f"{CYAN}{'-' * 65}{NC}")
+        print(f"\n   {CYAN}0){NC} Back")
+        print(f"   {RED}q){NC} Quit")
+        print(f"{CYAN}{'-' * 65}{NC}")
 
-    def_kern = entries[0][0] if entries else "sm7125"
-    choice = read_input(f" Select target [0-{len(entries)}, q, default: 1 ({def_kern})]: ").strip().lower() or "1"
-    return "" if choice == "0" else index.get(choice, "")
+        def_kern = entries[0][0] if entries else "sm7125"
+        choice = read_input(f" Select target [0-{len(entries)}, q, default: 1 ({def_kern})]: ").strip().lower() or "1"
+        if choice == "0":
+            return ""
+        if choice in index:
+            return index[choice]
+        print(f"{RED}Invalid target choice.{NC}")
+        pause()
 
 
 def submenu_atoll_kernel(vm: dict, version: str = "16") -> None:
+    clear_screen()
     if not check_build_slot(vm):
         pause()
         return
@@ -138,7 +151,7 @@ def submenu_kernel_builds(vm: dict) -> None:
     while True:
         clear_screen()
         print_header("STANDALONE KERNEL BUILDS MENU (AnyKernel3 / /mnt/kernel)")
-        print(" Builds flashable AnyKernel3 .zip using dedicated gcp-kernel-disk:\n")
+        print(f" Builds flashable AnyKernel3 .zip using dedicated {DISK_PRESETS['kernel']['name']}:\n")
         for idx, ver in enumerate(versions, 1):
             print(f"   {GREEN}{idx}){NC} Android {ver} Kernel (Realme sm7125 Unified AnyKernel3)")
         print(f"\n   {CYAN}0){NC} Back\n   {RED}q){NC} Quit")

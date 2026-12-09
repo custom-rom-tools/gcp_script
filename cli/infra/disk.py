@@ -10,7 +10,7 @@ import time
 from typing import Callable
 
 from cli.infra.gcloud import REPO_ROOT, invalidate_vm_cache, load_local_env, run_gcloud
-from cli.infra.ssh import is_vm_running, vm_exec
+from cli.infra.ssh import is_vm_running, vm_exec, vm_exec_stream
 from cli.infra.vm import ensure_vm_online, get_vm_info, start_vm_with_failover
 from shared.config import load_config
 
@@ -27,12 +27,8 @@ def load_disk_presets() -> dict:
     key_map = (
         ("general", "general"),
         ("rom", "rom"),
-        ("a16", "rom_a16"),
-        ("a17", "rom_a17"),
         ("recovery", "recovery"),
         ("kernel", "kernel"),
-        ("linux", "linux"),
-        ("port_rom", "port_rom"),
     )
     presets = {}
     for preset_key, json_key in key_map:
@@ -54,32 +50,16 @@ GENERAL_DISK = DISK_PRESETS["general"]["name"]
 GENERAL_DEV_NAME = DISK_PRESETS["general"]["device_name"]
 
 
-def _port_rom_aliases() -> tuple[str, ...]:
-    from shared.config import load_port_rom_names
-    return ("port_rom", "port-rom", *load_port_rom_names())
-
-
-def _port_rom_canonical_tokens() -> tuple[str, ...]:
-    from shared.config import load_port_rom_keys
-    return ("port_rom", "port-rom", *(k for k in load_port_rom_keys() if k != "pixel"))
-
-
 def normalize_disk_name(target_disk: str, vm: dict | None = None) -> str:
     target = (target_disk or "").strip()
     lower = target.lower()
-    if lower in ("a16", "16", "aosp-16"):
-        return DISK_PRESETS["a16"]["name"]
-    if lower in ("a17", "17", "aosp-17"):
-        return DISK_PRESETS["a17"]["name"]
+    if lower in ("rom", "a16", "16", "aosp-16", "a17", "17", "aosp-17"):
+        return DISK_PRESETS["rom"]["name"]
     if lower in ("recovery", "rec", "ofrp", "twrp"):
         return DISK_PRESETS["recovery"]["name"]
     if lower in ("kernel", "kern", "atoll"):
         return DISK_PRESETS["kernel"]["name"]
-    if lower in _port_rom_aliases():
-        return DISK_PRESETS["port_rom"]["name"]
-    if lower in ("linux", "halium", "hybris", "ubuntu", "sailfish", "ut", "sfos"):
-        return DISK_PRESETS["linux"]["name"]
-    if lower in ("general", "shared", "gcp-general"):
+    if lower in ("general", "shared", "gcp-general", "linux", "halium", "hybris", "ubuntu", "sailfish", "ut", "sfos", "port_rom", "port-rom"):
         return (vm or {}).get("general_disk") or GENERAL_DISK
     return target
 
@@ -90,68 +70,39 @@ def get_disk_meta(target_disk: str, vm: dict | None = None) -> dict:
     lower = disk_name.lower()
     tokens = {tok for tok in re.split(r"[-_\s]+", lower) if tok}
 
-    kern_preset = DISK_PRESETS.get("kernel", {})
-    if lower == kern_preset.get("name", "gcp-kernel-disk").lower() or "kernel" in lower or lower in ("kern", "atoll"):
+    def _from_preset(preset_key: str, role: str, *, is_general: bool = False) -> dict:
+        p = DISK_PRESETS[preset_key]
         return {
-            "name": disk_name, "device_name": kern_preset.get("device_name", "rom-kernel"),
-            "default_mount": "/mnt/kernel", "size_gb": kern_preset.get("size_gb", 100),
-            "disk_type": kern_preset.get("type", "pd-balanced"),
-            "description": "Dedicated 100GB storage for Standalone Kernel builds (/mnt/kernel)",
-            "is_general": False, "role": "kernel",
+            "name": disk_name,
+            "device_name": p["device_name"],
+            "default_mount": p["default_mount"],
+            "size_gb": p["size_gb"],
+            "disk_type": p["type"],
+            "description": p.get("role", ""),
+            "is_general": is_general,
+            "role": role,
         }
 
-    rec_preset = DISK_PRESETS.get("recovery", {})
-    if lower == rec_preset.get("name", "gcp-recovery-disk").lower() or "recovery" in lower or lower in ("rec", "ofrp", "twrp"):
-        return {
-            "name": disk_name, "device_name": rec_preset.get("device_name", "rom-recovery"),
-            "default_mount": "/mnt/recovery", "size_gb": rec_preset.get("size_gb", 300),
-            "disk_type": rec_preset.get("type", "pd-balanced"),
-            "description": "Dedicated 300GB storage for Recovery builds (/mnt/recovery)",
-            "is_general": False, "role": "recovery",
-        }
+    kern_preset = DISK_PRESETS["kernel"]
+    if lower == kern_preset["name"].lower() or "kernel" in lower or lower in ("kern", "atoll"):
+        return _from_preset("kernel", "kernel")
 
-    port_rom_preset = DISK_PRESETS.get("port_rom", {})
-    if (
-        lower == port_rom_preset.get("name", "gcp-port-rom-disk").lower()
-        or bool(tokens & set(_port_rom_aliases()))
-        or any(k in lower for k in _port_rom_canonical_tokens())
-    ):
-        return {
-            "name": disk_name, "device_name": port_rom_preset.get("device_name", "rom-port-rom"),
-            "default_mount": "/mnt/port_rom", "size_gb": port_rom_preset.get("size_gb", 350),
-            "disk_type": port_rom_preset.get("type", "pd-balanced"),
-            "description": "Dedicated 350GB storage for Port ROM Kitchen (/mnt/port_rom)",
-            "is_general": False, "role": "port_rom",
-        }
+    rec_preset = DISK_PRESETS["recovery"]
+    if lower == rec_preset["name"].lower() or "recovery" in lower or lower in ("rec", "ofrp", "twrp"):
+        return _from_preset("recovery", "recovery")
 
-    linux_preset = DISK_PRESETS["linux"]
-    if (
-        lower == linux_preset["name"].lower()
-        or "linux" in tokens
-        or any(k in lower for k in ("halium", "hybris", "ubuntu", "sailfish", "linux"))
-    ):
-        return {
-            "name": disk_name, "device_name": linux_preset["device_name"],
-            "default_mount": linux_preset["default_mount"], "size_gb": linux_preset["size_gb"],
-            "disk_type": linux_preset["type"],
-            "description": f"Dedicated {linux_preset['size_gb']}GB storage for Linux OS builds ({linux_preset['default_mount']})",
-            "is_general": False, "role": "linux",
-        }
+    rom_preset = DISK_PRESETS["rom"]
+    if lower == rom_preset["name"].lower() or lower == "rom":
+        return _from_preset("rom", "rom")
 
-    gen_preset = DISK_PRESETS.get("general", {})
-    if lower in ("gcp-general-disk", "gcp-rom-disk", "general", "rom", "shared", general_name.lower()) or "rom" in tokens:
-        return {
-            "name": disk_name, "device_name": gen_preset.get("device_name", GENERAL_DEV_NAME),
-            "default_mount": "/mnt/rom", "size_gb": gen_preset.get("size_gb", 500),
-            "disk_type": gen_preset.get("type", "pd-balanced"),
-            "description": "Dedicated 500GB storage for ROM builds (/mnt/rom)",
-            "is_general": True, "role": "rom",
-        }
+    gen_preset = DISK_PRESETS["general"]
+    if lower in (gen_preset["name"].lower(), general_name.lower(), "general", "shared") or "rom" in tokens:
+        return _from_preset("general", "rom", is_general=True)
 
     device_name = re.sub(r"[^a-z0-9-]+", "-", disk_name.lower()).strip("-") or disk_name
     return {
         "name": disk_name, "device_name": device_name, "default_mount": "",
-        "size_gb": 100, "disk_type": "pd-balanced",
+        "size_gb": DISK_PRESETS["kernel"]["size_gb"], "disk_type": DISK_PRESETS["general"]["type"],
         "description": f"Custom secondary storage disk {disk_name}",
         "is_general": False, "role": "custom",
     }
@@ -164,12 +115,8 @@ def get_disk_role_label(target_disk: str, vm: dict | None = None) -> str:
         return "Kernel Storage -> /mnt/kernel"
     if role == "recovery" or mp == "/mnt/recovery":
         return "Recovery Storage -> /mnt/recovery"
-    if role == "port_rom" or mp == "/mnt/port_rom":
-        return "Port ROM Kitchen -> /mnt/port_rom"
-    if role == "linux" or mp == "/mnt/linux":
-        return "Linux OS Storage -> /mnt/linux"
     if role == "rom" or mp == "/mnt/rom":
-        return "ROM Storage -> /mnt/rom"
+        return "ROM & Shared Storage -> /mnt/rom"
     return "Custom Secondary Disk"
 
 
@@ -260,33 +207,35 @@ def non_boot_disk_names(vm: dict) -> list[str]:
 
 
 def resolve_build_disk(vm: dict, target_category: str) -> dict:
-    """Resolve which disk a ROM, recovery, Linux OS, Port ROM, or standalone kernel build should use."""
+    """Resolve which of the 4 configured disks a target build should use."""
+    from shared.config import load_port_rom_names
     cat = (target_category or "").lower()
+    rom_disk = DISK_PRESETS["rom"]["name"]
+    general = vm.get("general_disk") or GENERAL_DISK
+
     category_map = (
         (("kernel", "kern", "atoll", "standalone-kernel"), DISK_PRESETS["kernel"]["name"], "/mnt/kernel", "specific", "shared-kernel"),
         (("recovery", "rec", "ofrp", "twrp"), DISK_PRESETS["recovery"]["name"], "/mnt/recovery", "specific", "shared-recovery"),
-        (_port_rom_aliases(), DISK_PRESETS["port_rom"]["name"], "/mnt/port_rom", "specific", "shared-port-rom"),
-        (("linux", "halium", "hybris", "ubuntu", "sailfish", "ut", "sfos"), DISK_PRESETS["linux"]["name"], "/mnt/linux", "specific", "shared-linux"),
+        (("port_rom", "port-rom", *load_port_rom_names()), None, "/mnt/port_rom", "general", "shared-port-rom"),
+        (("linux", "halium", "hybris", "ubuntu", "sailfish", "ut", "sfos"), None, "/mnt/linux", "general", "shared-linux"),
     )
-    specific, mount_point, mode, shared_mode = DISK_PRESETS.get("rom", {}).get("name", "gcp-rom-disk"), "/mnt/rom", "rom", None
+    specific, mount_point, mode, shared_mode = rom_disk, "/mnt/rom", "rom", None
     for keys, preset_disk, mp, primary_mode, fallback_mode in category_map:
         if cat in keys:
             specific, mount_point, mode, shared_mode = preset_disk, mp, primary_mode, fallback_mode
             break
 
     existing = {d.get("name") for d in list_disks(vm)}
-    general = vm.get("general_disk") or GENERAL_DISK
-    if specific in existing:
+    if specific and specific in existing:
         return {"disk": specific, "mount_point": mount_point, "mode": mode}
     if general in existing:
         return {"disk": general, "mount_point": mount_point, "mode": "general"}
-    for r_name in ("gcp-rom-disk", "gcp-rom-a16-disk", "gcp-rom-a17-disk"):
-        if r_name in existing:
-            return {"disk": r_name, "mount_point": mount_point, "mode": "rom"}
+    if rom_disk in existing:
+        return {"disk": rom_disk, "mount_point": mount_point, "mode": "rom"}
 
     if shared_mode:
         attached = [d["name"] for d in secondary_disks(vm)]
-        for r_name in ("gcp-rom-disk", GENERAL_DISK, "gcp-rom-a16-disk", "gcp-rom-a17-disk"):
+        for r_name in (general, rom_disk):
             if r_name in attached:
                 return {"disk": r_name, "mount_point": mount_point, "mode": shared_mode}
 
@@ -486,14 +435,20 @@ def create_and_attach_disk(
     if meta["is_general"]:
         actual_dev = get_attached_device_name(vm, disk_name, dev_name)
         resolve_cmd = build_vm_resolve_dev_cmd(disk_name, dev_name, actual_dev)
-        vm_exec(vm, f"""{resolve_cmd}
+        print(f">>> Checking & initializing ext4 filesystem on {disk_name}...")
+        rc = vm_exec_stream(vm, f"""{resolve_cmd}
 if ! sudo blkid "$REAL_DEV" 2>/dev/null | grep -q 'TYPE="ext4"'; then
+    echo ">>> Formatting $REAL_DEV as ext4..."
     sudo mkfs.ext4 -F -m 1 -E lazy_itable_init=0,lazy_journal_init=0 "$REAL_DEV"
     TMP_MP=$(mktemp -d /tmp/gcp_init.XXXXXX)
     sudo mount "$REAL_DEV" "$TMP_MP" && sudo chown $USER:$USER "$TMP_MP" && sudo umount "$TMP_MP"
     rmdir "$TMP_MP" 2>/dev/null || true
+else
+    echo ">>> Existing ext4 filesystem preserved on $REAL_DEV."
 fi
-""", check=False, timeout=240)
+""", timeout=240)
+        if rc != 0:
+            print(f">>> Warning: Disk initialization returned exit {rc}.")
         print(f">>> General disk '{disk_name}' is initialized and ready!")
         return True
 
@@ -551,10 +506,10 @@ sudo umount "$TMP_MP"
 rmdir "$TMP_MP" 2>/dev/null || true
 sudo blkid "$REAL_DEV" | grep -q 'TYPE="ext4"'
 """
-    res = vm_exec(vm, cmd, check=False, timeout=600)
-    if res.returncode != 0:
-        print(f">>> Error: Failed to format {disk_name}:")
-        print((res.stderr or res.stdout or "").strip()[-1000:])
+    print(f">>> Unmounting and formatting '{disk_name}' as clean ext4...")
+    rc = vm_exec_stream(vm, cmd, timeout=600)
+    if rc != 0:
+        print(f">>> Error: Failed to format {disk_name} (exit {rc}).")
         return False
     if meta.get("default_mount"):
         if not mount_disk_on_vm(vm, disk_name, meta["default_mount"]):

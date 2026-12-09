@@ -38,31 +38,38 @@ def load_recovery_devices(recovery_key: str) -> dict:
 
 def prompt_recovery_device(recovery_label: str, recovery_key: str) -> str:
     entries = ordered_device_items(load_recovery_devices(recovery_key))
-    print()
-    print_divider()
-    print(f"{BOLD}{f'SELECT TARGET DEVICE ({recovery_label})'.center(65)}{NC}")
-    print_divider()
+    while True:
+        clear_screen()
+        print_divider()
+        print(f"{BOLD}{f'SELECT TARGET DEVICE ({recovery_label})'.center(65)}{NC}")
+        print_divider()
 
-    index: dict[str, str] = {}
-    num = 1
-    for code, info in entries:
-        suffix = f"   {YELLOW}[Recommended - Unified sm7125 tree]{NC}" if code == "sm7125" else ""
-        print(f"   {GREEN}{num}){NC} {device_label(code, info)}{suffix}")
-        index[str(num)] = code
-        num += 1
+        index: dict[str, str] = {}
+        num = 1
+        for code, info in entries:
+            suffix = f"   {YELLOW}[Recommended - Unified sm7125 tree]{NC}" if code == "sm7125" else ""
+            print(f"   {GREEN}{num}){NC} {device_label(code, info)}{suffix}")
+            index[str(num)] = code
+            num += 1
 
-    print(f"   {GREEN}{num}){NC} {YELLOW}All Specific Variants sequentially{NC}")
-    index[str(num)] = "all"
-    print(f"\n   {CYAN}0){NC} Back")
-    print(f"   {RED}q){NC} Quit")
-    print(f"{CYAN}{'-' * 65}{NC}")
+        print(f"   {GREEN}{num}){NC} {YELLOW}All Specific Variants sequentially{NC}")
+        index[str(num)] = "all"
+        print(f"\n   {CYAN}0){NC} Back")
+        print(f"   {RED}q){NC} Quit")
+        print(f"{CYAN}{'-' * 65}{NC}")
 
-    def_dev = entries[0][0] if entries else "sm7125"
-    choice = read_input(f" Select device [0-{num}, q, default: 1 ({def_dev})]: ").strip().lower() or "1"
-    return "" if choice == "0" else index.get(choice, "")
+        def_dev = entries[0][0] if entries else "sm7125"
+        choice = read_input(f" Select device [0-{num}, q, default: 1 ({def_dev})]: ").strip().lower() or "1"
+        if choice == "0":
+            return ""
+        if choice in index:
+            return index[choice]
+        print(f"{RED}Invalid device choice.{NC}")
+        pause()
 
 
 def _run_recovery_build(vm: dict, name: str, label: str, device: str) -> None:
+    clear_screen()
     if not check_build_slot(vm):
         pause()
         return

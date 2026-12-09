@@ -20,7 +20,7 @@ from cli.infra.tool import (
 from cli.ui.ops_menu import require_vm_running
 from cli.ui.prompts import (
     BOLD, CYAN, GREEN, NC, RED, YELLOW,
-    clear_screen, pause, print_divider, print_header, read_input,
+    clear_screen, pause, print_divider, print_header, print_menu_footer, read_input,
 )
 
 
@@ -71,7 +71,7 @@ def submenu_timezone(vm: dict) -> None:
     print(f"\n   Current Timezone : {GREEN}{current_tz}{NC}\n   VM Local Time    : {CYAN}{current_time}{NC}\n")
     print(" Select Timezone Preset:\n   1) Asia/Kolkata    (IST - India Standard Time)\n   2) UTC             (Coordinated Universal Time)")
     print("   3) America/New_York\n   4) America/Los_Angeles\n   5) Europe/London\n   6) Custom Timezone (e.g. Asia/Tokyo, Asia/Singapore)")
-    print("\n   0) Back   q) Quit")
+    print_menu_footer()
     print_divider()
 
     presets = {"1": "Asia/Kolkata", "2": "UTC", "3": "America/New_York", "4": "America/Los_Angeles", "5": "Europe/London"}
@@ -120,7 +120,7 @@ def run_tools_menu(vm: dict) -> None:
         print(f"   {GREEN}6){NC} Configure Google Source Auth (.gitcookies)")
         print(f"   {GREEN}7){NC} Change VM Timezone (IST / UTC / Custom)")
         print(f"   {GREEN}8){NC} Test Telegram / Discord Notifications (.env)")
-        print(f"\n   {CYAN}0){NC} Back   {RED}q){NC} Quit")
+        print_menu_footer()
         print_divider()
 
         choice = read_input(" Select option [0-8, q, default: 0]: ").strip().lower() or "0"
@@ -138,7 +138,7 @@ def run_tools_menu(vm: dict) -> None:
         elif choice == "5":
             clear_screen()
             print_header("CONFIGURE DUMMY GIT IDENTITY", vm["instance"])
-            if is_vm_running(vm):
+            if require_vm_running(vm, "configure Git identity"):
                 cur_n, cur_e = get_git_identity(vm)
                 if cur_n or cur_e:
                     print(f" Current Identity: {cur_n} <{cur_e}>\n")
