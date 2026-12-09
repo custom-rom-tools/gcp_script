@@ -68,6 +68,23 @@ def print_kv(label: str, value: str, color: str = CYAN, width: int = 14) -> None
     print(f" {BOLD}{label:<{width}}{NC}: {color}{value}{NC}", flush=True)
 
 
+def print_menu_footer(
+    *,
+    show_reload: bool = False,
+    extra_items: tuple[tuple[str, str, str], ...] = (),
+    leading_newline: bool = True,
+) -> None:
+    """Render consistent stacked menu navigation (`0) Back`, optional `r) Reload`, `q) Quit`)."""
+    if leading_newline:
+        print()
+    for key, label, color in extra_items:
+        print(f"   {color}{key}){NC} {label}")
+    print(f"   {CYAN}0){NC} Back")
+    if show_reload:
+        print(f"   {YELLOW}r){NC} Reload")
+    print(f"   {RED}q){NC} Quit")
+
+
 def print_table(
     headers: list[str],
     rows: list[list[str]],
@@ -165,27 +182,34 @@ def device_label(code: str, info: dict) -> str:
 
 def prompt_simple_device(title: str, devices: dict, *, default_fallback: str = "") -> str:
     entries = ordered_device_items(devices)
-    print()
-    print_divider()
-    print(f"{BOLD}{f'SELECT TARGET DEVICE ({title})'.center(65)}{NC}")
-    print_divider()
-
     index: dict[str, str] = {}
-    for num, (code, info) in enumerate(entries, 1):
-        print(f"   {GREEN}{num}){NC} {device_label(code, info)}")
+    for num, (code, _info) in enumerate(entries, 1):
         index[str(num)] = code
     if len(entries) > 1:
-        all_num = len(entries) + 1
-        print(f"   {GREEN}{all_num}){NC} {YELLOW}All Devices sequentially{NC}")
-        index[str(all_num)] = "all"
+        index[str(len(entries) + 1)] = "all"
     max_num = len(index)
-    print(f"\n   {CYAN}0){NC} Back")
-    print(f"   {RED}q){NC} Quit")
-    print(f"{CYAN}{'-' * 65}{NC}")
-
     def_dev = entries[0][0] if entries else (default_fallback or (DEVICE_ORDER[0] if DEVICE_ORDER else ""))
-    choice = read_input(f" Select device [0-{max_num}, q, default: 1 ({def_dev})]: ").strip().lower() or "1"
-    return "" if choice == "0" else index.get(choice, "")
+
+    while True:
+        clear_screen()
+        print_divider()
+        print(f"{BOLD}{f'SELECT TARGET DEVICE ({title})'.center(65)}{NC}")
+        print_divider()
+        for num, (code, info) in enumerate(entries, 1):
+            print(f"   {GREEN}{num}){NC} {device_label(code, info)}")
+        if len(entries) > 1:
+            print(f"   {GREEN}{len(entries) + 1}){NC} {YELLOW}All Devices sequentially{NC}")
+        print(f"\n   {CYAN}0){NC} Back")
+        print(f"   {RED}q){NC} Quit")
+        print(f"{CYAN}{'-' * 65}{NC}")
+
+        choice = read_input(f" Select device [0-{max_num}, q, default: 1 ({def_dev})]: ").strip().lower() or "1"
+        if choice == "0":
+            return ""
+        if choice in index:
+            return index[choice]
+        print(f"{RED}Invalid device choice.{NC}")
+        pause()
 
 
 def prompt_build_variant(default: str = "userdebug") -> str:
@@ -195,18 +219,23 @@ def prompt_build_variant(default: str = "userdebug") -> str:
     labels = {"userdebug": "Recommended / Debug", "user": "Official Release", "eng": "Engineering / Recovery"}
     variants = [default] + [v for v in ("userdebug", "user", "eng") if v != default]
     mapping = {str(idx): v for idx, v in enumerate(variants, 1)}
-    print(f"\n{BOLD}Select Build Variant:{NC}")
-    for idx, v in enumerate(variants, 1):
-        tag = "Default" if v == default else labels[v]
-        print(f"  {GREEN}{idx}){NC} {v:<10} ({tag})")
-    print(f"\n   {CYAN}0){NC} Back\n   {RED}q){NC} Quit")
+    while True:
+        print(f"\n{BOLD}Select Build Variant:{NC}")
+        for idx, v in enumerate(variants, 1):
+            tag = "Default" if v == default else labels[v]
+            print(f"  {GREEN}{idx}){NC} {v:<10} ({tag})")
+        print(f"\n   {CYAN}0){NC} Back\n   {RED}q){NC} Quit")
 
-    raw = read_input(f" Select variant [1-3, 0/q, default: 1 ({default})]: ").strip().lower()
-    if raw == "0":
-        return ""
-    if raw in ("", "1"):
-        return default
-    return mapping.get(raw, raw if raw in ("userdebug", "user", "eng") else default)
+        raw = read_input(f" Select variant [1-3, 0/q, default: 1 ({default})]: ").strip().lower()
+        if raw == "0":
+            return ""
+        if raw in ("", "1"):
+            return default
+        if raw in mapping:
+            return mapping[raw]
+        if raw in ("userdebug", "user", "eng"):
+            return raw
+        print(f"{RED}Invalid variant choice.{NC}")
 
 
 def prompt_build_options(default_shutdown: bool | None = None) -> dict | None:

@@ -38,7 +38,7 @@ from cli.infra.swap import (
 )
 from cli.ui.prompts import (
     BOLD, CYAN, GREEN, NC, RED, YELLOW,
-    clear_screen, pause, print_divider, print_header, print_table, read_input,
+    clear_screen, pause, print_divider, print_header, print_menu_footer, print_table, read_input,
 )
 
 
@@ -266,52 +266,48 @@ def submenu_disk_manager(vm: dict) -> None:
         print_disk_tables(vm, refresh=refresh)
         refresh = False
         print()
-        print(f" {GREEN}1){NC} Create ROM Build Disk            ({DISK_PRESETS['rom']['name']}, 500GB -> /mnt/rom)")
-        print(f" {GREEN}2){NC} Create Shared General Disk       ({GENERAL_DISK}, 500GB -> /mnt/rom)")
-        print(f" {GREEN}3){NC} Create Recovery Build Disk       ({DISK_PRESETS['recovery']['name']}, 300GB -> /mnt/recovery)")
-        print(f" {GREEN}4){NC} Create Standalone Kernel Disk      ({DISK_PRESETS['kernel']['name']}, 100GB -> /mnt/kernel)")
-        print(f" {GREEN}5){NC} Create Linux OS Build Disk       ({DISK_PRESETS['linux']['name']}, 350GB -> /mnt/linux)")
-        print(f" {GREEN}6){NC} Create Port ROM Kitchen Disk     ({DISK_PRESETS['port_rom']['name']}, 350GB -> /mnt/port_rom)")
-        print(f" {GREEN}7){NC} Create Custom Disk (choose name & size)")
-        print(f" {GREEN}8){NC} Attach Unattached Disk           {GREEN}9){NC} Detach Attached Disk")
-        print(f" {GREEN}10){NC} Mount Attached Disk (/mnt/...)   {GREEN}11){NC} Format Secondary Disk (ext4)")
-        print(f" {RED}12){NC} Delete Data Disk Permanently")
-        print(f"\n   {CYAN}0){NC} Back   {YELLOW}r){NC} Reload   {RED}q){NC} Quit")
+        rom_p, gen_p, rec_p, kern_p = DISK_PRESETS["rom"], DISK_PRESETS["general"], DISK_PRESETS["recovery"], DISK_PRESETS["kernel"]
+        print(f" {GREEN}1){NC} Create ROM Build Disk       ({rom_p['name']}, {rom_p['size_gb']}GB -> {rom_p['default_mount']})")
+        print(f" {GREEN}2){NC} Create Shared General Disk  ({gen_p['name']}, {gen_p['size_gb']}GB -> {gen_p['default_mount']})")
+        print(f" {GREEN}3){NC} Create Recovery Build Disk  ({rec_p['name']}, {rec_p['size_gb']}GB -> {rec_p['default_mount']})")
+        print(f" {GREEN}4){NC} Create Kernel Build Disk    ({kern_p['name']}, {kern_p['size_gb']}GB -> {kern_p['default_mount']})")
+        print(f" {GREEN}5){NC} Create Custom Disk (choose name & size)")
+        print(f" {GREEN}6){NC} Attach Unattached Disk      {GREEN}7){NC} Detach Attached Disk")
+        print(f" {GREEN}8){NC} Mount Attached Disk         {GREEN}9){NC} Format Secondary Disk (ext4)")
+        print(f" {RED}10){NC} Delete Data Disk Permanently")
+        print_menu_footer(show_reload=True)
         print_divider()
 
-        choice = read_input(" Select option [0-12, r, q, default: 0]: ").strip().lower() or "0"
+        choice = read_input(" Select option [0-10, r, q, default: 0]: ").strip().lower() or "0"
         if choice == "0":
             return
         if choice in ("r", "reload", "refresh"):
             refresh = True
             continue
         if choice == "1":
-            create_disk_action(vm, DISK_PRESETS["rom"]["name"], 500, "Dedicated 500GB ROM Build Disk (/mnt/rom)")
+            create_disk_action(vm, rom_p["name"], rom_p["size_gb"], rom_p["role"])
         elif choice == "2":
-            create_disk_action(vm, GENERAL_DISK, 500, "Shared General ROM Disk")
+            create_disk_action(vm, gen_p["name"], gen_p["size_gb"], gen_p["role"])
         elif choice == "3":
-            create_disk_action(vm, DISK_PRESETS["recovery"]["name"], 300, "Dedicated 300GB Recovery Build Disk (/mnt/recovery)")
+            create_disk_action(vm, rec_p["name"], rec_p["size_gb"], rec_p["role"])
         elif choice == "4":
-            create_disk_action(vm, DISK_PRESETS["kernel"]["name"], 100, "Dedicated 100GB Standalone Kernel Build Disk (/mnt/kernel)")
+            create_disk_action(vm, kern_p["name"], kern_p["size_gb"], kern_p["role"])
         elif choice == "5":
-            create_disk_action(vm, DISK_PRESETS["linux"]["name"], 350, "Dedicated 350GB Linux OS Build Disk (/mnt/linux)")
-        elif choice == "6":
-            create_disk_action(vm, DISK_PRESETS["port_rom"]["name"], 350, "Dedicated 350GB Port ROM Kitchen Disk (/mnt/port_rom)")
-        elif choice == "7":
             d_name = read_input("\nEnter new disk name [q=quit]: ").strip()
             if d_name:
-                sz_in = read_input("Enter disk size in GB [default: 500, q=quit]: ").strip()
-                sz = int(sz_in) if sz_in.isdigit() and int(sz_in) > 0 else 500
+                def_sz = gen_p["size_gb"]
+                sz_in = read_input(f"Enter disk size in GB [default: {def_sz}, q=quit]: ").strip()
+                sz = int(sz_in) if sz_in.isdigit() and int(sz_in) > 0 else def_sz
                 create_disk_action(vm, d_name, sz, f"Custom disk {d_name}")
-        elif choice == "8":
+        elif choice == "6":
             attach_disk_action(vm)
-        elif choice == "9":
+        elif choice == "7":
             detach_disk_action(vm)
-        elif choice == "10":
+        elif choice == "8":
             mount_disk_action(vm)
-        elif choice == "11":
+        elif choice == "9":
             format_disk_action(vm)
-        elif choice == "12":
+        elif choice == "10":
             delete_disk_action(vm)
         else:
             print(f"{RED}Invalid choice.{NC}")
@@ -339,7 +335,8 @@ def submenu_delete_swap(vm: dict) -> None:
     if swapfiles:
         rows = [[f"{GREEN}{i}{NC}", f"{BOLD}{it['path']}{NC}", it["size"], f"{GREEN}[ACTIVE]{NC}" if it.get("active") else f"{YELLOW}[INACTIVE]{NC}"] for i, it in enumerate(swapfiles, 1)]
         print_table(["#", "SWAPFILE", "SIZE", "STATUS"], rows, indent="  ", right_align=(0,), min_widths={0: 2, 1: 24, 2: 6})
-        print(f"\n  {CYAN}c){NC} Enter custom swapfile path\n\n   {CYAN}0){NC} Back   {RED}q){NC} Quit")
+        print(f"\n  {CYAN}c){NC} Enter custom swapfile path")
+        print_menu_footer()
         print_divider()
         choice = read_input(f" Select swapfile to DELETE [1-{len(swapfiles)}, c, 0/q, default: 1]: ").strip().lower() or "1"
         if choice == "0":
@@ -353,7 +350,8 @@ def submenu_delete_swap(vm: dict) -> None:
             pause()
             return
     else:
-        print(f" {YELLOW}No swapfiles found on VM.{NC}\n  {CYAN}c){NC} Enter custom swapfile path\n\n   {CYAN}0){NC} Back   {RED}q){NC} Quit")
+        print(f" {YELLOW}No swapfiles found on VM.{NC}\n  {CYAN}c){NC} Enter custom swapfile path")
+        print_menu_footer()
         print_divider()
         if (read_input(" Select option [c, 0/q, default: 0]: ").strip().lower() or "0") != "c":
             return
@@ -397,7 +395,7 @@ def submenu_swap_manager(vm: dict) -> None:
         print(f" {GREEN}6){NC} Create/Enable Swap on Boot Disk (/)   (8GB persistent)")
         print(f" {YELLOW}7){NC} Turn OFF all swap (keep files)")
         print(f" {RED}8){NC} Delete Specific Swapfile               {RED}9){NC} Turn OFF & Delete ALL Swapfiles")
-        print(f"\n   {CYAN}0){NC} Back   {YELLOW}r){NC} Reload   {RED}q){NC} Quit")
+        print_menu_footer(show_reload=True)
         print_divider()
 
         choice = read_input(" Select option [0-9, r, q, default: 0]: ").strip().lower() or "0"

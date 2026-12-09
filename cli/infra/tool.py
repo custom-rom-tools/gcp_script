@@ -9,7 +9,7 @@ import shlex
 from pathlib import Path
 
 from cli.infra.gcloud import REPO_ROOT
-from cli.infra.ssh import is_vm_running, vm_exec, vm_push
+from cli.infra.ssh import is_vm_running, vm_exec, vm_exec_stream, vm_push
 
 TZ_ALIASES = {
     "ist": "Asia/Kolkata", "india": "Asia/Kolkata", "kolkata": "Asia/Kolkata", "calcutta": "Asia/Kolkata",
@@ -220,25 +220,24 @@ def setup_environment(vm: dict) -> bool:
         REPO_ROOT / "scripts" / "host" / "vm_net_speed.sh",
         REPO_ROOT / "scripts" / "host" / "tmux.conf",
     ]
+    print(">>> Running host setup script on VM (streaming live progress)...\n", flush=True)
     if all(p.is_file() for p in local_assets):
-        print(">>> Syncing host setup scripts to VM...")
+        print(">>> Syncing host setup scripts to VM...", flush=True)
         push = vm_push(vm, local_assets, "~/")
         if push.returncode == 0:
-            res = vm_exec(
+            rc = vm_exec_stream(
                 vm,
                 "chmod +x ~/setup_host.sh ~/upload.py ~/idle_watchdog.sh ~/vm_net_speed.sh && bash ~/setup_host.sh",
-                check=False, timeout=900,
+                timeout=900,
             )
         else:
-            res = vm_exec(vm, _github_fallback_cmd(), check=False, timeout=900)
+            rc = vm_exec_stream(vm, _github_fallback_cmd(), timeout=900)
     else:
-        res = vm_exec(vm, _github_fallback_cmd(), check=False, timeout=900)
+        rc = vm_exec_stream(vm, _github_fallback_cmd(), timeout=900)
 
-    if res.stdout:
-        print(res.stdout)
-    if res.returncode != 0:
-        print(f">>> Host setup error (exit {res.returncode}):\n{res.stderr}")
+    if rc != 0:
+        print(f"\n>>> Host setup error (exit {rc}).")
         return False
 
-    print(">>> VM Host Environment setup complete.")
+    print("\n>>> VM Host Environment setup complete.")
     return True

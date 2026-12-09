@@ -24,6 +24,14 @@ from cli.infra.gcloud import (
 from cli.infra.ssh import get_vm_ip, get_vm_state, is_vm_running, vm_exec, wait_for_ssh
 
 ACTIVE_VM_FILE = Path.home() / ".gcp_active_vm"
+_COMPUTE_API_CACHE: dict[str, bool] = {}
+_MACHINE_FAMILY_QUOTA_METRIC = {
+    "t2d": "T2D_CPUS",
+    "n2d": "N2D_CPUS",
+    "c2d": "C2D_CPUS",
+    "n2": "N2_CPUS",
+    "c2": "C2_CPUS",
+}
 
 
 def _load_vm_defaults() -> tuple[list[str], dict[str, tuple[str, str]], str, str, str]:
@@ -80,8 +88,13 @@ def discover_instances(project: str = "", refresh: bool = False) -> list[dict]:
     try:
         res = run_gcloud(args, check=False, timeout=30)
         if res.returncode != 0:
-            print(">>> Could not load the GCP VM list; showing cached results if available.", flush=True)
-            return cached[1] if cached else []
+            err = res.stderr or res.stdout or ""
+            if "SERVICE_DISABLED" in err or "Compute Engine API has not been used" in err:
+                if ensure_compute_api(target_project, auto_enable=True):
+                    res = run_gcloud(args, check=False, timeout=30)
+            if res.returncode != 0:
+                print(">>> Could not load the GCP VM list; showing cached results if available.", flush=True)
+                return cached[1] if cached else []
         raw = json.loads(res.stdout) if res.stdout.strip() else []
     except subprocess.TimeoutExpired:
         print(">>> GCP VM discovery timed out after 30 seconds; showing cached results if available.", flush=True)
@@ -269,9 +282,8 @@ def start_vm_with_failover(vm: dict, preferred_machine_type: str | None = None) 
         candidates = [preferred_machine_type] + [mt for mt in tier_types if mt != preferred_machine_type]
         print(f">>> Trying selected machine type first: {preferred_machine_type}.")
     else:
-        configured_cores = machine_type_core_count(current_mt) or 0
-        startup_tier = "32-core" if configured_cores == 32 else "16-core"
-        candidates = [mt for mt in MACHINE_TYPES if machine_type_tier(mt) == startup_tier]
+        startup_tier = machine_type_tier(current_mt) or "16-core"
+        candidates = [mt for mt in MACHINE_TYPES if machine_type_tier(mt) == startup_tier] or [current_mt]
         print(f">>> Cost optimization active: trying {startup_tier} machine types cheapest-first...\n")
 
     active_mt = current_mt
@@ -556,19 +568,184 @@ def set_machine_type(vm: dict, new_type: str) -> bool:
     return True
 
 
-def create_new_vm(name: str, zone: str = "", machine_type: str = "", data_disk: str = "", project: str = "") -> dict | None:
-    """Create a VM with a standard boot disk and an optional data disk from configs/vm_preset.json."""
+def ensure_compute_api(project: str = "", *, auto_enable: bool = True) -> bool:
+    """Verify Compute Engine API is enabled for project, enabling it automatically when possible."""
     target_project = project or get_default_project()
+    cache_key = target_project or "__default__"
+    if _COMPUTE_API_CACHE.get(cache_key):
+        return True
+
+    proj_args = [f"--project={target_project}"] if target_project else []
+    chk = run_gcloud(
+        ["services", "list", "--enabled", "--filter=config.name:compute.googleapis.com", "--format=value(config.name)", *proj_args],
+        check=False, timeout=20,
+    )
+    if chk.returncode == 0 and "compute.googleapis.com" in (chk.stdout or ""):
+        _COMPUTE_API_CACHE[cache_key] = True
+        return True
+
+    if not auto_enable:
+        return False
+
+    label = target_project or "active project"
+    print(f"\n>>> Compute Engine API is disabled in '{label}'. Enabling compute.googleapis.com...", flush=True)
+    if target_project:
+        bill = run_gcloud(["billing", "projects", "describe", target_project, "--format=value(billingEnabled)"], check=False, timeout=20)
+        if bill.returncode == 0 and (bill.stdout or "").strip().lower() == "false":
+            print(f">>> [ERROR] Billing is disabled on '{target_project}'. Link a Free Trial / billing account first:")
+            print(f"    https://console.cloud.google.com/billing/linkedaccount?project={target_project}")
+            return False
+
+    en = run_gcloud(["services", "enable", "compute.googleapis.com", "--quiet", *proj_args], check=False, timeout=120)
+    if en.returncode != 0:
+        print(f">>> [ERROR] Could not enable Compute Engine API: {parse_gcloud_error((en.stderr or en.stdout or '').strip())}")
+        if target_project:
+            print(f"    Enable manually: https://console.developers.google.com/apis/api/compute.googleapis.com/overview?project={target_project}")
+        return False
+
+    print(" ✔ Compute Engine API enabled!")
+    _COMPUTE_API_CACHE[cache_key] = True
+    _DISCOVER_CACHE.pop(target_project, None)
+    return True
+
+
+def _extract_quota_avail(raw_quotas: list[dict]) -> dict[str, float]:
+    avail: dict[str, float] = {}
+    for q in raw_quotas or []:
+        metric = q.get("metric", "")
+        if not metric:
+            continue
+        try:
+            avail[metric] = max(0.0, float(q.get("limit", 0.0)) - float(q.get("usage", 0.0)))
+        except (TypeError, ValueError):
+            pass
+    return avail
+
+
+def get_zone_quotas(zone: str, project: str = "") -> dict:
+    """Query regional and global Compute Engine remaining quotas for zone."""
+    target_project = project or get_default_project()
+    region = get_region_from_zone(zone)
+    proj_args = [f"--project={target_project}"] if target_project else []
+
+    reg_avail: dict[str, float] = {}
+    glob_avail: dict[str, float] = {}
+    res_reg = run_gcloud(["compute", "regions", "describe", region, "--format=json(quotas)", *proj_args], check=False, timeout=20)
+    if res_reg.returncode == 0 and (res_reg.stdout or "").strip():
+        try:
+            reg_avail = _extract_quota_avail(json.loads(res_reg.stdout).get("quotas", []))
+        except Exception:
+            pass
+
+    res_proj = run_gcloud(["compute", "project-info", "describe", "--format=json(quotas)", *proj_args], check=False, timeout=20)
+    if res_proj.returncode == 0 and (res_proj.stdout or "").strip():
+        try:
+            glob_avail = _extract_quota_avail(json.loads(res_proj.stdout).get("quotas", []))
+        except Exception:
+            pass
+
+    return {
+        "region": region,
+        "cpus_avail": reg_avail.get("CPUS"),
+        "global_cpus_avail": glob_avail.get("CPUS_ALL_REGIONS"),
+        "ssd_avail_gb": reg_avail.get("SSD_TOTAL_GB"),
+        "disks_avail_gb": reg_avail.get("DISKS_TOTAL_GB"),
+        "family_cpus": {m: reg_avail[m] for m in _MACHINE_FAMILY_QUOTA_METRIC.values() if m in reg_avail},
+    }
+
+
+def machine_quota_issue(machine_type: str, quotas: dict) -> str:
+    """Return a concise quota warning if machine_type exceeds available CPU quotas, else empty string."""
+    cores = machine_type_core_count(machine_type)
+    if not cores or not quotas:
+        return ""
+    checks = []
+    if quotas.get("cpus_avail") is not None and cores > quotas["cpus_avail"]:
+        checks.append(f"needs {cores} vCPU, regional avail {int(quotas['cpus_avail'])}")
+    if quotas.get("global_cpus_avail") is not None and cores > quotas["global_cpus_avail"]:
+        checks.append(f"needs {cores} vCPU, global avail {int(quotas['global_cpus_avail'])}")
+    family = machine_type.split("-", 1)[0].lower()
+    metric = _MACHINE_FAMILY_QUOTA_METRIC.get(family)
+    fam_avail = (quotas.get("family_cpus") or {}).get(metric) if metric else None
+    if fam_avail is not None and cores > fam_avail:
+        checks.append(f"{family.upper()} avail {int(fam_avail)}")
+    return "; ".join(checks)
+
+
+def check_vm_create_quotas(
+    zone: str,
+    machine_type: str,
+    data_disk_gb: int = 0,
+    data_disk_type: str = "pd-balanced",
+    boot_size_gb: int = 30,
+    boot_disk_type: str = "pd-standard",
+    project: str = "",
+) -> tuple[list[str], dict]:
+    """Validate requested VM vCPUs and disk storage against live GCP region/project quotas."""
+    quotas = get_zone_quotas(zone, project)
+    issues: list[str] = []
+
+    cpu_issue = machine_quota_issue(machine_type, quotas)
+    if cpu_issue:
+        issues.append(f"Machine '{machine_type}' exceeds vCPU quota ({cpu_issue}).")
+
+    ssd_needed = (boot_size_gb if boot_disk_type in ("pd-balanced", "pd-ssd") else 0) + (
+        data_disk_gb if (data_disk_gb and data_disk_type in ("pd-balanced", "pd-ssd")) else 0
+    )
+    hdd_needed = (boot_size_gb if boot_disk_type == "pd-standard" else 0) + (
+        data_disk_gb if (data_disk_gb and data_disk_type == "pd-standard") else 0
+    )
+
+    ssd_avail = quotas.get("ssd_avail_gb")
+    if ssd_needed and ssd_avail is not None and ssd_needed > ssd_avail:
+        issues.append(f"{ssd_needed}GB {data_disk_type} exceeds remaining SSD quota ({int(ssd_avail)}GB avail in {quotas['region']}).")
+
+    hdd_avail = quotas.get("disks_avail_gb")
+    if hdd_needed and hdd_avail is not None and hdd_needed > hdd_avail:
+        issues.append(f"{hdd_needed}GB pd-standard exceeds remaining DISKS_TOTAL_GB quota ({int(hdd_avail)}GB avail in {quotas['region']}).")
+
+    return issues, quotas
+
+
+def get_os_images() -> list[dict]:
+    """Return available x86_64 OS image families from configs/vm_preset.json."""
+    return list(load_vm_preset()["os_images"])
+
+
+def get_zone_presets() -> list[dict]:
+    """Return available GCP zone choices from configs/vm_preset.json."""
+    return list(load_vm_preset()["zones"])
+
+
+def create_new_vm(
+    name: str,
+    zone: str = "",
+    machine_type: str = "",
+    data_disk: str = "",
+    project: str = "",
+    data_disk_size_gb: int = 0,
+    data_disk_type: str = "",
+    image_family: str = "",
+    image_project: str = "",
+) -> dict | None:
+    """Create a VM with Compute API & quota preflight checks from configs/vm_preset.json."""
+    target_project = project or get_default_project()
+    if not ensure_compute_api(target_project, auto_enable=True):
+        return None
+
     zone = zone or DEFAULT_ZONE
     machine_type = machine_type or DEFAULT_MACHINE_TYPE
     preset = load_vm_preset()
-    boot_cfg = preset.get("disks", {}).get("boot", {})
-    gen_cfg = preset.get("disks", {}).get("general", {})
-    boot_size = boot_cfg.get("size_gb", 30)
-    boot_type = boot_cfg.get("type", "pd-standard")
-    gen_size = gen_cfg.get("size_gb", 500)
-    gen_type = gen_cfg.get("type", "pd-balanced")
-    gen_dev = gen_cfg.get("device_name", "rom-general")
+    boot_cfg = preset["disks"]["boot"]
+    gen_cfg = preset["disks"]["general"]
+    os_default = preset["os_images"][0]
+    img_family = image_family or os_default["family"]
+    img_project = image_project or os_default["project"]
+    boot_size = int(boot_cfg["size_gb"])
+    boot_type = boot_cfg["type"]
+    gen_size = data_disk_size_gb or int(gen_cfg["size_gb"])
+    gen_type = data_disk_type or gen_cfg["type"]
+    gen_dev = gen_cfg["device_name"]
     proj_args = [f"--project={target_project}"] if target_project else []
 
     if data_disk:
@@ -580,14 +757,14 @@ def create_new_vm(name: str, zone: str = "", machine_type: str = "", data_disk: 
                 f"--size={gen_size}GB", f"--type={gen_type}", f"--description=Build storage disk for {name}", "--quiet", *proj_args,
             ], check=False)
             if created.returncode != 0:
-                print(f"\n>>> [ERROR] Failed to create data disk '{data_disk}': {(created.stderr or created.stdout).strip()}")
+                print(f"\n>>> [ERROR] Failed to create data disk '{data_disk}': {parse_gcloud_error((created.stderr or created.stdout).strip(), zone)}")
                 return None
 
-    print(f"\n>>> Creating VM '{name}' in {zone} with {boot_size}GB {boot_type} boot disk...")
+    print(f"\n>>> Creating VM '{name}' ({img_family}) in {zone} with {boot_size}GB {boot_type} boot disk...")
     create_args = [
         "compute", "instances", "create", name, f"--zone={zone}", f"--machine-type={machine_type}",
         f"--boot-disk-size={boot_size}GB", f"--boot-disk-type={boot_type}",
-        "--image-family=ubuntu-2204-lts", "--image-project=ubuntu-os-cloud",
+        f"--image-family={img_family}", f"--image-project={img_project}",
         "--metadata=enable-oslogin=TRUE", "--scopes=cloud-platform", "--tags=rom-builder", "--quiet", *proj_args,
     ]
     if data_disk:
@@ -595,7 +772,7 @@ def create_new_vm(name: str, zone: str = "", machine_type: str = "", data_disk: 
 
     res = run_gcloud(create_args, check=False)
     if res.returncode != 0:
-        print(f"\n>>> Error: Failed to create VM: {(res.stderr or res.stdout).strip()}")
+        print(f"\n>>> Error: Failed to create VM: {parse_gcloud_error((res.stderr or res.stdout).strip(), zone)}")
         return None
 
     general_disk = data_disk or DEFAULT_GENERAL_DISK

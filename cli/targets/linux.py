@@ -62,6 +62,7 @@ def prompt_linux_device(linux_label: str, linux_key: str) -> str:
 
 
 def _run_linux_build(vm: dict, linux_key: str, label: str, device: str) -> None:
+    clear_screen()
     if not check_build_slot(vm):
         pause()
         return
@@ -111,6 +112,7 @@ def submenu_linux_builds(vm: dict) -> None:
         if choice == "0":
             return
         if len(entries) > 1 and choice == str(all_num):
+            clear_screen()
             if check_build_slot(vm):
                 first_key = entries[0][0]
                 dev = prompt_linux_device("Ubuntu Touch + Sailfish OS", first_key)

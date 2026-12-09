@@ -56,45 +56,52 @@ def prompt_rom_device(
 ) -> tuple[str, bool]:
     """Prompt for a target device from rom.json, returning ``(device_or_all, kernel_only)``."""
     entries = ordered_device_items(load_rom_devices(rom_key, version))
-    print()
-    print_divider()
-    print(f"{BOLD}{f'SELECT TARGET DEVICE ({rom_label})'.center(65)}{NC}")
-    print_divider()
+    while True:
+        clear_screen()
+        print_divider()
+        print(f"{BOLD}{f'SELECT TARGET DEVICE ({rom_label})'.center(65)}{NC}")
+        print_divider()
 
-    index: dict[str, tuple[str, bool]] = {}
-    num = 1
-    for code, info in entries:
-        print(f"   {GREEN}{num}){NC} {device_label(code, info)}")
-        index[str(num)] = (code, False)
+        index: dict[str, tuple[str, bool]] = {}
+        num = 1
+        for code, info in entries:
+            print(f"   {GREEN}{num}){NC} {device_label(code, info)}")
+            index[str(num)] = (code, False)
+            num += 1
+
+        all_label = ", ".join(code for code, _ in entries)
+        print(f"   {GREEN}{num}){NC} {YELLOW}All Devices sequentially ({all_label}){NC}")
+        all_choice = str(num)
+        index[all_choice] = ("all", False)
         num += 1
 
-    all_label = ", ".join(code for code, _ in entries)
-    print(f"   {GREEN}{num}){NC} {YELLOW}All Devices sequentially ({all_label}){NC}")
-    all_choice = str(num)
-    index[all_choice] = ("all", False)
-    num += 1
+        kernel_choice = ""
+        if show_kernel_option:
+            print()
+            print(f"   {MAGENTA}{num}){NC} {BOLD}Build Kernel Only (bootimage + dtboimage from {rom_label} source){NC}")
+            kernel_choice = str(num)
+            index[kernel_choice] = ("__kernel__", True)
+            num += 1
 
-    kernel_choice = ""
-    if show_kernel_option:
-        print()
-        print(f"   {MAGENTA}{num}){NC} {BOLD}Build Kernel Only (bootimage + dtboimage from {rom_label} source){NC}")
-        kernel_choice = str(num)
-        index[kernel_choice] = ("__kernel__", True)
-        num += 1
+        print(f"\n   {CYAN}0){NC} Back")
+        print(f"   {RED}q){NC} Quit")
+        print(f"{CYAN}{'-' * 65}{NC}")
 
-    print(f"\n   {CYAN}0){NC} Back")
-    print(f"   {RED}q){NC} Quit")
-    print(f"{CYAN}{'-' * 65}{NC}")
+        choice = read_input(f" Select device [0-{num - 1}, q, default: {all_choice} (all)]: ").strip().lower() or all_choice
+        if choice == "0":
+            return "", False
+        if choice not in index:
+            print(f"{RED}Invalid device choice.{NC}")
+            pause()
+            continue
 
-    choice = read_input(f" Select device [0-{num - 1}, q, default: {all_choice} (all)]: ").strip().lower() or all_choice
-    if choice == "0" or choice not in index:
-        return "", False
-
-    selected, is_kernel = index[choice]
-    if is_kernel or (kernel_choice and choice == kernel_choice):
-        dev_choice, _ = prompt_rom_device(f"{rom_label} Kernel", rom_key, version, show_kernel_option=False)
-        return (dev_choice, True) if dev_choice else ("", False)
-    return selected, False
+        selected, is_kernel = index[choice]
+        if is_kernel or (kernel_choice and choice == kernel_choice):
+            dev_choice, _ = prompt_rom_device(f"{rom_label} Kernel", rom_key, version, show_kernel_option=False)
+            if dev_choice:
+                return dev_choice, True
+            continue
+        return selected, False
 
 
 def parse_rom_selection(user_input: str, available_roms: list[tuple[str, str]]) -> list[tuple[str, str]]:
@@ -127,6 +134,7 @@ def parse_rom_selection(user_input: str, available_roms: list[tuple[str, str]]) 
 
 
 def _run_rom_build(vm: dict, rom_key: str, label: str, version: str) -> None:
+    clear_screen()
     if not check_build_slot(vm):
         pause()
         return
@@ -164,6 +172,7 @@ def _run_rom_build(vm: dict, rom_key: str, label: str, version: str) -> None:
 
 
 def _run_batch_rom_build(vm: dict, version: str, available_roms: list[tuple[str, str]]) -> None:
+    clear_screen()
     if not check_build_slot(vm):
         pause()
         return

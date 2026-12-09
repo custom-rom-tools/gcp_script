@@ -24,9 +24,7 @@ mount_secondary_disk() {
 # 1. Mount dedicated build disks if attached
 mount_secondary_disk /mnt/kernel google-kernel-disk google-rom-kernel
 mount_secondary_disk /mnt/recovery google-recovery-disk google-rom-recovery
-mount_secondary_disk /mnt/linux google-linux-disk google-rom-linux
-mount_secondary_disk /mnt/port_rom google-port-rom-disk google-rom-port-rom
-mount_secondary_disk /mnt/rom google-rom-disk google-rom-general google-rom-a16 google-rom-a17
+mount_secondary_disk /mnt/rom google-rom-disk google-general-disk google-rom-general
 
 # Fallback: if secondary disk /dev/sdb is attached and none of /mnt/rom, /mnt/recovery, /mnt/kernel, /mnt/linux, or /mnt/port_rom is mounted
 if ! mountpoint -q /mnt/rom && ! mountpoint -q /mnt/recovery && ! mountpoint -q /mnt/kernel && ! mountpoint -q /mnt/linux && ! mountpoint -q /mnt/port_rom; then

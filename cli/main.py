@@ -69,17 +69,17 @@ def run_build_dashboard(vm: dict) -> None:
         prompts.print_header("GCP BUILD & DOWNLOAD MANAGER")
         prompts.print_status("Account", account, prompts.GREEN)
         prompts.print_status("VM", f"{vm['instance']}  {vm['zone']}", prompts.GREEN)
-        prompts.print_status("Disk", vm.get("general_disk", "gcp-general-disk"), prompts.CYAN)
+        prompts.print_status("Disk", vm.get("general_disk", disk.GENERAL_DISK), prompts.CYAN)
         prompts.print_status("Status", status_text, status_color)
         prompts.print_divider()
 
         prompts.print_section("[BUILD TARGETS]")
         print(f"   {prompts.GREEN}1){prompts.NC} Android 16 ROMs")
         print(f"   {prompts.GREEN}2){prompts.NC} Android 17 ROMs")
-        print(f"   {prompts.GREEN}3){prompts.NC} Port ROMs (A16 OEM Kitchen, /mnt/port_rom)")
-        print(f"   {prompts.GREEN}4){prompts.NC} Recovery (/mnt/recovery)")
-        print(f"   {prompts.GREEN}5){prompts.NC} Kernel (Standalone AnyKernel3, /mnt/kernel)")
-        print(f"   {prompts.GREEN}6){prompts.NC} Linux OS (Ubuntu Touch / Sailfish OS, /mnt/linux)")
+        print(f"   {prompts.GREEN}3){prompts.NC} Port ROMs")
+        print(f"   {prompts.GREEN}4){prompts.NC} Recovery")
+        print(f"   {prompts.GREEN}5){prompts.NC} Kernel")
+        print(f"   {prompts.GREEN}6){prompts.NC} Linux OS")
         print()
         prompts.print_section("[DOWNLOADS TO MAC]")
         print(f"   {prompts.GREEN}7){prompts.NC} Download ROM (.zip)")
@@ -91,12 +91,12 @@ def run_build_dashboard(vm: dict) -> None:
         print()
         prompts.print_section("[MONITOR]")
         print(f"  {prompts.GREEN}13){prompts.NC} {prompts.GREEN}Live Build Progress (tmux){prompts.NC}")
-        print(f"  {prompts.GREEN}14){prompts.NC} {prompts.WHITE}Build Status & Error Logs{prompts.NC}")
+        print(f"  {prompts.GREEN}14){prompts.NC} Build Status & Error Logs")
         print(f"  {prompts.GREEN}15){prompts.NC} {prompts.RED}Stop Active Build{prompts.NC}")
         print(f"  {prompts.GREEN}16){prompts.NC} Live System Monitor (htop/top/net)")
         print()
         prompts.print_section("[VM MANAGEMENT]")
-        print(f"  {prompts.GREEN}17){prompts.NC} {prompts.WHITE}VM Status & Info{prompts.NC}")
+        print(f"  {prompts.GREEN}17){prompts.NC} VM Status & Info")
         print(f"  {prompts.GREEN}18){prompts.NC} {prompts.GREEN}Start VM{prompts.NC}")
         print(f"  {prompts.GREEN}19){prompts.NC} {prompts.RED}Stop VM{prompts.NC}")
         print(f"  {prompts.GREEN}20){prompts.NC} {prompts.YELLOW}Restart VM{prompts.NC}")
@@ -108,10 +108,7 @@ def run_build_dashboard(vm: dict) -> None:
         prompts.print_section("[TOOLS]")
         print(f"  {prompts.GREEN}25){prompts.NC} Setup & Tools")
         print(f"  {prompts.GREEN}26){prompts.NC} Upload Links (works while VM stopped)")
-        print()
-        print(f"   {prompts.CYAN}0){prompts.NC} Back")
-        print(f"   {prompts.YELLOW}r){prompts.NC} Reload")
-        print(f"   {prompts.RED}q){prompts.NC} Quit")
+        prompts.print_menu_footer(show_reload=True)
         prompts.print_divider()
 
         choice = prompts.read_input(" Select option [0-26, r, q, default: r]: ").strip().lower() or "r"
@@ -253,12 +250,14 @@ def main() -> None:
     elif command in ("logs", "log", "status-build", "build-status"):
         ops_menu.submenu_build_status(vm)
     elif command == "create-disk":
-        disk_name = sys.argv[2] if len(sys.argv) > 2 else (prompts.read_input("Enter disk name [default: gcp-general-disk]: ").strip() or "gcp-general-disk")
+        def_disk = disk.GENERAL_DISK
+        def_size = disk.DISK_PRESETS["general"]["size_gb"]
+        disk_name = sys.argv[2] if len(sys.argv) > 2 else (prompts.read_input(f"Enter disk name [default: {def_disk}]: ").strip() or def_disk)
         if len(sys.argv) > 3 and sys.argv[3].isdigit():
             size = int(sys.argv[3])
         else:
-            in_sz = prompts.read_input("Enter disk size in GB [default: 500]: ").strip()
-            size = int(in_sz) if in_sz.isdigit() and int(in_sz) > 0 else 500
+            in_sz = prompts.read_input(f"Enter disk size in GB [default: {def_size}]: ").strip()
+            size = int(in_sz) if in_sz.isdigit() and int(in_sz) > 0 else def_size
         storage_menu.create_disk_action(vm, disk_name, size, sys.argv[4] if len(sys.argv) > 4 else "General build storage")
     elif command == "delete-disk":
         storage_menu.delete_disk_action(vm, sys.argv[2] if len(sys.argv) > 2 else "")
@@ -293,7 +292,11 @@ def main() -> None:
         tool.set_vm_timezone(vm, sys.argv[2] if len(sys.argv) > 2 else "Asia/Kolkata")
     elif command in ("machine-type", "type"):
         if len(sys.argv) > 2:
-            aliases = {"cheapest": "t2d-standard-16", "fastest": "c2d-standard-16"}
+            aliases = {"cheapest": vm_svc.DEFAULT_MACHINE_TYPE, "fastest": vm_svc.MACHINE_TYPES[0]}
+            for m in vm_svc.MACHINE_TYPES:
+                if "16" in m and ("c2d" in m or "Fastest" in str(vm_svc.MACHINE_TYPE_DETAILS.get(m, ""))):
+                    aliases["fastest"] = m
+                    break
             vm_svc.set_machine_type(vm, aliases.get(sys.argv[2].lower(), sys.argv[2]))
         else:
             vm_menu.submenu_machine_type(vm)

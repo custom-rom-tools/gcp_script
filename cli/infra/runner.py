@@ -55,7 +55,7 @@ def attach_tmux_session(vm: dict) -> int:
 
 
 def check_build_slot(vm: dict) -> bool:
-    """Refuse to replace an already running remote build."""
+    """Refuse to replace an already running remote build (cleaning stale locks safely)."""
     state, _ = get_vm_state(vm)
     if state in ("TERMINATED", "STOPPED", "SUSPENDED"):
         return True
@@ -64,16 +64,24 @@ def check_build_slot(vm: dict) -> bool:
         return False
 
     cmd = r"""
-active=$(ps -eo pid=,etime=,args= | grep -E "[g]cp_build_script|[s]oong_ui .*--build-mode|[/]build/soong/bin/m .*(recoveryimage|otapackage|bacon|droid|bootimage|dtboimage|halium-boot|hybris-boot|hybris-hal|systemimage|vendorimage|odmimage)|[r]epo sync|[n]inja|[c]kati|payload-dumper-go" || true)
-if [ -e /run/gcp-build-active ]; then
-    active="$active
-Build activity marker: /run/gcp-build-active"
+active=$(ps -eo pid=,etime=,args= | grep -vE "bash -c|grep -E|script -qefc " | grep -E "[g]cp_build_script|[s]oong_ui .*--build-mode|[/]build/soong/bin/m .*(recoveryimage|otapackage|bacon|droid|bootimage|dtboimage|halium-boot|hybris-boot|hybris-hal|systemimage|vendorimage|odmimage)|[r]epo sync|[n]inja|[c]kati|[p]ayload-dumper-go" || true)
+if [ -z "$active" ] && ! tmux has-session -t rom-build 2>/dev/null; then
+    [ -e /run/gcp-build-active ] && { sudo rm -f /run/gcp-build-active 2>/dev/null || rm -f /run/gcp-build-active 2>/dev/null || true; }
+    echo BUILD_SLOT_FREE
+    exit 0
 fi
-if [ -n "$active" ]; then
+if [ -n "$active" ] || [ -e /run/gcp-build-active ] || tmux has-session -t rom-build 2>/dev/null; then
     echo BUILD_ALREADY_RUNNING
-    echo "$active"
+    for tf in /mnt/rom/.gcp_build_target /mnt/recovery/.gcp_build_target /mnt/kernel/.gcp_build_target /mnt/linux/.gcp_build_target /mnt/port_rom/.gcp_build_target; do
+        [ -f "$tf" ] && echo "TARGET:$(cat "$tf" 2>/dev/null)" && break
+    done
+    [ -e /run/gcp-build-active ] && echo "MARKER:/run/gcp-build-active"
+    tmux has-session -t rom-build 2>/dev/null && echo "TMUX:rom-build"
+    printf '%s\n' "$active" | while IFS= read -r line; do
+        [ -n "${line// }" ] && echo "PROC:$line"
+    done
     for f in /mnt/rom/build.status /mnt/recovery/build.status /mnt/kernel/build.status /mnt/linux/build.status /mnt/port_rom/build.status; do
-        [ -f "$f" ] && echo "$f: $(cat "$f")"
+        [ -f "$f" ] && echo "STATUS:$f: $(cat "$f" 2>/dev/null)"
     done
 else
     echo BUILD_SLOT_FREE
@@ -83,10 +91,43 @@ fi
     output = (res.stdout or "") + (res.stderr or "")
     if res.returncode != 0 or "BUILD_SLOT_FREE" not in output:
         if "BUILD_ALREADY_RUNNING" in output:
-            print("[ERROR] A build is already running on the GCP VM. Refusing to replace it.")
-            for line in output.splitlines():
-                if line.strip() and line.strip() != "BUILD_ALREADY_RUNNING":
-                    print(f"  {line}")
+            targets, procs, statuses, tags = [], [], [], []
+            for raw in output.splitlines():
+                line = raw.strip()
+                if line.startswith("TARGET:"):
+                    val = line.split(":", 1)[1].strip()
+                    if "|" in val:
+                        val = val.split("|", 1)[1].strip()
+                    if val:
+                        targets.append(val)
+                elif line.startswith("MARKER:"):
+                    tags.append(line.split(":", 1)[1].strip())
+                elif line.startswith("TMUX:"):
+                    tags.append(f"tmux:{line.split(':', 1)[1].strip()}")
+                elif line.startswith("PROC:"):
+                    procs.append(" ".join(line.split(":", 1)[1].split()))
+                elif line.startswith("STATUS:"):
+                    st_raw = line.split(":", 1)[1].strip()
+                    if ": " in st_raw:
+                        st_path, st_body = st_raw.split(": ", 1)
+                        st_body = st_body.replace("BUILD_STATUS:", "").strip()
+                        statuses.append(f"{st_body} ({st_path})")
+                    elif st_raw:
+                        statuses.append(st_raw)
+            print("=" * 65)
+            print("                    ACTIVE BUILD IN PROGRESS                     ")
+            print("=" * 65)
+            print(f" [ERROR] A build is already running on '{vm['instance']}'. Refusing to replace it.")
+            if targets:
+                print(f" Target  : {', '.join(targets)}")
+            for st in statuses:
+                print(f" Status  : {st}")
+            if tags:
+                print(f" Session : {', '.join(tags)}")
+            for p in procs[:5]:
+                print(f" Process : {p}")
+            print(" Tip     : Open Dashboard options 13 (Live tmux), 14 (Build Status), or 15 (Stop Build).")
+            print("=" * 65)
         else:
             print("[ERROR] Could not check whether a build is already running.")
             if output.strip():

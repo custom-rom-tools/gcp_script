@@ -6,7 +6,7 @@ import sys
 import time
 
 from cli.infra.billing import budget_amount, get_billing_overview
-from cli.infra.gcloud import get_default_project
+from cli.infra.gcloud import get_default_project, load_vm_preset
 from cli.infra.vm import (
     ACTIVE_VM_FILE,
     DEFAULT_GENERAL_DISK,
@@ -14,15 +14,23 @@ from cli.infra.vm import (
     DEFAULT_ZONE,
     MACHINE_TYPE_DETAILS,
     MACHINE_TYPES,
+    check_vm_create_quotas,
     create_new_vm,
     delete_vm_instance,
     discover_instances,
+    ensure_compute_api,
     get_active_vm,
     get_instance_machine_type,
+    get_os_images,
     get_region_from_zone,
     get_vm_boot_disk,
     get_vm_info,
+    get_zone_presets,
+    get_zone_quotas,
     list_disks_in_region,
+    machine_quota_issue,
+    machine_type_core_count,
+    machine_type_tier,
     restart_vm,
     save_active_vm,
     set_machine_type,
@@ -33,34 +41,37 @@ from cli.ui.ops_menu import submenu_gcloud_auth
 from cli.ui.prompts import (
     BOLD, CYAN, GREEN, NC, RED, YELLOW,
     clear_screen, ensure_gcloud_authenticated, pause, print_divider,
-    print_header, print_table, print_thin_divider, read_input,
+    print_header, print_menu_footer, print_table, print_thin_divider, read_input,
 )
 
 MACHINE_SPEC_CATALOG = {
-    "t2d-standard-8":  ("AMD Milan",          "1:1 cores", "32GB",  "$0.338/hr", ""),
-    "n2d-standard-8":  ("AMD Rome",           "balanced",  "32GB",  "$0.349/hr", ""),
-    "c2d-standard-8":  ("AMD Milan",          "compute",   "32GB",  "$0.363/hr", ""),
-    "t2d-standard-16": ("AMD Milan",          "1:1 cores", "64GB",  "$0.675/hr", "Cheapest"),
-    "n2d-standard-16": ("AMD Rome",           "balanced",  "64GB",  "$0.698/hr", ""),
-    "c2d-standard-16": ("AMD Milan",          "compute",   "64GB",  "$0.726/hr", "Fastest 16c"),
-    "n2-standard-16":  ("Intel IceLake",      "balanced",  "64GB",  "$0.778/hr", ""),
-    "c2-standard-16":  ("Intel Cascade Lake", "compute",   "64GB",  "$0.835/hr", ""),
-    "c2d-standard-32": ("AMD Milan",          "compute",   "128GB", "$1.452/hr", "Fastest 32c"),
-    "n2-standard-32":  ("Intel IceLake",      "balanced",  "128GB", "$1.556/hr", ""),
+    "t2d-standard-8":     ("AMD Milan",          "1:1 cores", "32GB",  "$0.338/hr", ""),
+    "n2d-standard-8":     ("AMD Rome",           "balanced",  "32GB",  "$0.349/hr", ""),
+    "c2d-standard-8":     ("AMD Milan",          "compute",   "32GB",  "$0.363/hr", ""),
+    "e2-custom-12-49152": ("E2 vCPU",            "custom",    "48GB",  "$0.402/hr", "12c Budget"),
+    "n2-custom-12-65536": ("Intel IceLake",      "custom",    "64GB",  "$0.650/hr", "Free Trial Max"),
+    "t2d-standard-16":    ("AMD Milan",          "1:1 cores", "64GB",  "$0.675/hr", "Cheapest"),
+    "n2d-standard-16":    ("AMD Rome",           "balanced",  "64GB",  "$0.698/hr", ""),
+    "c2d-standard-16":    ("AMD Milan",          "compute",   "64GB",  "$0.726/hr", "Fastest 16c"),
+    "n2-standard-16":     ("Intel IceLake",      "balanced",  "64GB",  "$0.778/hr", ""),
+    "c2-standard-16":     ("Intel Cascade Lake", "compute",   "64GB",  "$0.835/hr", ""),
+    "c2d-standard-32":    ("AMD Milan",          "compute",   "128GB", "$1.452/hr", "Fastest 32c"),
+    "n2-standard-32":     ("Intel IceLake",      "balanced",  "128GB", "$1.556/hr", ""),
 }
 
 MACHINE_GROUPS = [
-    ("8-Core  /  32GB RAM", "-8"),
-    ("16-Core /  64GB RAM", "-16"),
-    ("32-Core / 128GB RAM (one VM at a time; global quota 32)", "-32"),
+    ("8-Core  /  32GB RAM", "8-core"),
+    ("12-Core / 48-64GB RAM (Fits 12-vCPU Free Trial Quota)", "12-core"),
+    ("16-Core /  64GB RAM", "16-core"),
+    ("32-Core / 128GB RAM (one VM at a time; global quota 32)", "32-core"),
 ]
 
 
-def _render_machine_table(current_mt: str = "") -> list[str]:
+def _render_machine_table(current_mt: str = "", quotas: dict | None = None) -> list[str]:
     ordered: list[str] = []
     idx = 1
-    for heading, suffix in MACHINE_GROUPS:
-        members = [m for m in MACHINE_TYPES if m.endswith(suffix)]
+    for heading, tier in MACHINE_GROUPS:
+        members = [m for m in MACHINE_TYPES if machine_type_tier(m) == tier]
         if not members:
             continue
         print(f" {BOLD}{heading}:{NC}")
@@ -72,8 +83,10 @@ def _render_machine_table(current_mt: str = "") -> list[str]:
             else:
                 price, detail_note = MACHINE_TYPE_DETAILS.get(mt, ("", ""))
                 arch, profile, ram, cost_col, note = "", "", "", price, detail_note
+            issue = machine_quota_issue(mt, quotas) if quotas else ""
+            note_col = f"{RED}[OVER QUOTA: {issue}]{NC}" if issue else (f"({note})" if note else "")
             marker = f"{GREEN}*{NC} " if current_mt and mt == current_mt else ""
-            rows.append([f"{marker}{GREEN}{idx:>2}){NC}", mt, arch, profile, ram, cost_col, f"({note})" if note else ""])
+            rows.append([f"{marker}{GREEN}{idx:>2}){NC}", mt, arch, profile, ram, cost_col, note_col])
             ordered.append(mt)
             idx += 1
         print_table(
@@ -95,7 +108,7 @@ def submenu_machine_type(vm: dict) -> None:
         print(f" Current Machine: {GREEN}{BOLD}{current_mt}{NC} | Status: {st_col}{BOLD}{status}{NC}\n")
 
         ordered = _render_machine_table(current_mt=current_mt)
-        print(f"   {CYAN}0){NC} Back   {YELLOW}r){NC} Reload   {RED}q){NC} Quit")
+        print_menu_footer(show_reload=True, leading_newline=False)
         print_divider()
 
         choice = read_input(f"Select machine type [1-{len(ordered)}, r, 0]: ").strip().lower()
@@ -121,9 +134,10 @@ def submenu_select_vm(vms: list[dict], project: str) -> dict | None:
         clear_screen()
         print_header("SELECT BUILD VM")
         if not vms:
-            print(f"\n   {YELLOW}No VMs found in project {project}.{NC}\n\n   {CYAN}0){NC} Back   {YELLOW}r){NC} Reload   {RED}q){NC} Quit")
+            print(f"\n   {YELLOW}No VMs found in project {project}.{NC}")
+            print_menu_footer(show_reload=True)
             print_divider()
-            choice = read_input(" Select option [r, 0, q]: ").strip().lower()
+            choice = read_input(" Select option [r, 0, q, default: r]: ").strip().lower() or "r"
             if choice == "0":
                 return None
             if choice == "r":
@@ -147,7 +161,7 @@ def submenu_select_vm(vms: list[dict], project: str) -> dict | None:
             ["#", "INSTANCE", "ZONE", "MACHINE TYPE", "STATUS", "ADDRESS", "ACTIVE"],
             rows, indent="   ", right_align=(0,), min_widths={0: 2, 1: 18, 2: 13, 3: 15, 4: 10}, details=details,
         )
-        print(f"\n   {CYAN}0){NC} Back   {YELLOW}r){NC} Reload   {RED}q){NC} Quit")
+        print_menu_footer(show_reload=True)
         print_divider()
 
         choice = read_input(f" Select VM 1-{len(all_vms)}, r or 0/q [default: 1]: ").strip().lower() or "1"
@@ -166,14 +180,42 @@ def submenu_select_vm(vms: list[dict], project: str) -> dict | None:
         pause()
 
 
+def _format_quota_summary(quotas: dict, *, req_cpus: int, req_ssd_gb: int) -> str:
+    parts = []
+    if quotas.get("cpus_avail") is not None:
+        val = int(quotas["cpus_avail"])
+        txt = f"Regional vCPUs avail: {val}"
+        parts.append(f"{RED}{txt}{NC}" if val < req_cpus else txt)
+    if quotas.get("global_cpus_avail") is not None:
+        val = int(quotas["global_cpus_avail"])
+        txt = f"Global vCPUs avail: {val}"
+        parts.append(f"{RED}{txt}{NC}" if val < req_cpus else txt)
+    if quotas.get("ssd_avail_gb") is not None:
+        val = int(quotas["ssd_avail_gb"])
+        txt = f"SSD (pd-balanced) avail: {val}GB"
+        parts.append(f"{RED}{txt} (< {req_ssd_gb}GB default){NC}" if val < req_ssd_gb else txt)
+    if quotas.get("disks_avail_gb") is not None:
+        parts.append(f"Standard Disk avail: {int(quotas['disks_avail_gb'])}GB")
+    return " | ".join(parts)
+
+
 def submenu_create_vm(project: str) -> dict | None:
+    preset = load_vm_preset()
+    boot_cfg = preset["disks"]["boot"]
+    preset_gen = preset["disks"]["general"]
+    boot_size_gb = int(boot_cfg["size_gb"])
+
     clear_screen()
     print_header("CREATE NEW GCP BUILD VM")
-    print(f" Specifications:\n   - Boot Disk: {GREEN}30GB Free Standard Persistent Disk (pd-standard HDD){NC}")
-    print(f"   - OS Image:  {GREEN}Ubuntu 22.04 LTS (x86_64){NC}")
-    print(f"   - Machine:   {GREEN}Selectable: up to 32 cores (project quota){NC}")
+    print(f" Specifications:\n   - Boot Disk: {GREEN}{boot_size_gb}GB {boot_cfg['type']} ({boot_cfg['role']}){NC}")
+    print(f"   - OS Image:  {GREEN}Selectable: Ubuntu 22.04 / 24.04 / 26.04 / Debian 12-13 (x86_64){NC}")
+    print(f"   - Machine:   {GREEN}Selectable: up to 32 cores (checked vs project quota){NC}")
     print(f"   - Data Disk: {GREEN}Optional (External attachment){NC}")
     print_divider()
+
+    if not ensure_compute_api(project, auto_enable=True):
+        pause()
+        return None
 
     existing_vms = [v["name"] for v in discover_instances(project)]
     if "rom-build-farm" not in existing_vms:
@@ -186,42 +228,136 @@ def submenu_create_vm(project: str) -> dict | None:
 
     new_vm = read_input(f"\nEnter VM name [default: {default_name}, q=quit]: ").strip() or default_name
 
+    os_images = get_os_images()
+    img_family, img_project, img_label = "ubuntu-2204-lts", "ubuntu-os-cloud", "Ubuntu 22.04 LTS"
+    if os_images:
+        print("\n Select OS Image (x86_64):")
+        for oi, ocfg in enumerate(os_images, 1):
+            print(f"   {GREEN}{oi}){NC} {ocfg['name']}  {CYAN}[{ocfg['family']}]{NC}")
+        custom_os_idx = str(len(os_images) + 1)
+        print(f"   {GREEN}{custom_os_idx}){NC} Custom image family & project")
+        while True:
+            os_choice = read_input(f"Choose OS 1-{custom_os_idx} [default: 1 ({os_images[0]['family']}), q=quit]: ").strip() or "1"
+            if os_choice == custom_os_idx:
+                img_family = read_input(f"Enter image family [default: {os_images[0]['family']}]: ").strip() or os_images[0]["family"]
+                img_project = read_input(f"Enter image project [default: {os_images[0]['project']}]: ").strip() or os_images[0]["project"]
+                img_label = f"{img_family} ({img_project})"
+                break
+            if os_choice.isdigit() and 1 <= int(os_choice) <= len(os_images):
+                sel_os = os_images[int(os_choice) - 1]
+                img_family, img_project, img_label = sel_os["family"], sel_os["project"], sel_os["name"]
+                break
+            print(f"{RED}Invalid OS choice.{NC}")
+
     print("\n Select Region & Zone (Lowest-cost Tier 1 regions):")
-    zone_choices = ["us-east1-b", "us-central1-a", "us-west1-b"]
-    if DEFAULT_ZONE not in zone_choices:
-        zone_choices.insert(0, DEFAULT_ZONE)
-    zone_desc = {"us-east1-b": "South Carolina", "us-central1-a": "Iowa", "us-west1-b": "Oregon"}
+    zone_entries = get_zone_presets()
     zone_map: dict[str, str] = {}
     default_z_idx = "1"
-    for zi, zn in enumerate(zone_choices, 1):
+    for zi, zcfg in enumerate(zone_entries, 1):
+        zn = zcfg["zone"]
         zone_map[str(zi)] = zn
         if zn == DEFAULT_ZONE:
             default_z_idx = str(zi)
-        desc_str = f"({zone_desc[zn]})" if zn in zone_desc else "(Configured default)"
-        print(f"   {GREEN}{zi}){NC} {zn:<15} {desc_str}")
-    custom_z_idx = str(len(zone_choices) + 1)
+        print(f"   {GREEN}{zi}){NC} {zn:<15} ({zcfg['name']})")
+    custom_z_idx = str(len(zone_entries) + 1)
     print(f"   {GREEN}{custom_z_idx}){NC} Custom zone")
-    z_choice = read_input(f"Choose zone 1-{custom_z_idx} [default: {default_z_idx} ({DEFAULT_ZONE}), q=quit]: ").strip() or default_z_idx
-    new_zone = (read_input(f"Enter custom GCP zone [default: {DEFAULT_ZONE}]: ").strip() or DEFAULT_ZONE) if z_choice == custom_z_idx else zone_map.get(z_choice, DEFAULT_ZONE)
+    while True:
+        z_choice = read_input(f"Choose zone 1-{custom_z_idx} [default: {default_z_idx} ({DEFAULT_ZONE}), q=quit]: ").strip() or default_z_idx
+        if z_choice == custom_z_idx:
+            new_zone = read_input(f"Enter custom GCP zone [default: {DEFAULT_ZONE}]: ").strip() or DEFAULT_ZONE
+            break
+        if z_choice in zone_map:
+            new_zone = zone_map[z_choice]
+            break
+        print(f"{RED}Invalid zone choice.{NC}")
+
+    print(f"\n>>> Checking project & Free Trial quotas in {new_zone}...", flush=True)
+    quotas = get_zone_quotas(new_zone, project)
+    req_cpus = machine_type_core_count(DEFAULT_MACHINE_TYPE) or 16
+    req_ssd = int(preset_gen["size_gb"])
+    q_line = _format_quota_summary(quotas, req_cpus=req_cpus, req_ssd_gb=req_ssd)
+    if q_line:
+        print(f" {CYAN}Quotas ({quotas['region']}):{NC} {q_line}")
 
     print("\n Machine Type:\n")
-    ordered = _render_machine_table()
-    default_mt_idx = str(ordered.index(DEFAULT_MACHINE_TYPE) + 1) if DEFAULT_MACHINE_TYPE in ordered else "1"
-    mt_choice = read_input(f"Choose machine type 1-{len(ordered)} [default: {default_mt_idx} ({DEFAULT_MACHINE_TYPE}), q=quit]: ").strip() or default_mt_idx
-    new_mt = ordered[int(mt_choice) - 1] if mt_choice.isdigit() and 1 <= int(mt_choice) <= len(ordered) else DEFAULT_MACHINE_TYPE
+    ordered = _render_machine_table(quotas=quotas)
+    fitting = [m for m in ordered if not machine_quota_issue(m, quotas)]
+    if DEFAULT_MACHINE_TYPE in fitting:
+        rec_mt = DEFAULT_MACHINE_TYPE
+    elif fitting:
+        max_fit_cores = max(machine_type_core_count(m) or 0 for m in fitting)
+        best_tier = [m for m in fitting if (machine_type_core_count(m) or 0) == max_fit_cores]
+        def_family = DEFAULT_MACHINE_TYPE.split("-", 1)[0]
+        rec_mt = next((m for m in best_tier if m.startswith(f"{def_family}-")), best_tier[-1])
+    else:
+        rec_mt = DEFAULT_MACHINE_TYPE
+    default_mt_idx = str(ordered.index(rec_mt) + 1) if rec_mt in ordered else "1"
+    if rec_mt != DEFAULT_MACHINE_TYPE:
+        print(f" {YELLOW}Free Trial / quota note:{NC} Auto-selected {BOLD}{rec_mt}{NC} (fits current vCPU quota).")
+
+    while True:
+        mt_choice = read_input(f"Choose machine type 1-{len(ordered)} [default: {default_mt_idx} ({rec_mt}), q=quit]: ").strip() or default_mt_idx
+        if not mt_choice.isdigit() or not (1 <= int(mt_choice) <= len(ordered)):
+            print(f"{RED}Invalid machine type choice.{NC}")
+            continue
+        new_mt = ordered[int(mt_choice) - 1]
+        cpu_issue = machine_quota_issue(new_mt, quotas)
+        if not cpu_issue:
+            break
+        print(f" {RED}[QUOTA WARNING]{NC} {new_mt} exceeds quota ({cpu_issue}).")
+        if read_input(" Continue with this machine anyway? [y/N, default: N]: ").strip().lower() in ("y", "yes"):
+            break
+
+    disk_size_gb = int(preset_gen["size_gb"])
+    disk_type = str(preset_gen["type"])
 
     attach_disk = read_input("\nAttach data disk? [y/N, default: N, e=abort]: ").strip().lower() in ("y", "yes")
     new_disk = ""
     if attach_disk:
         new_disk = read_input(f"Data disk name [default: {DEFAULT_GENERAL_DISK}, q=quit]: ").strip() or DEFAULT_GENERAL_DISK
+        ssd_avail = quotas.get("ssd_avail_gb")
+        if disk_type in ("pd-balanced", "pd-ssd") and ssd_avail is not None and disk_size_gb > int(ssd_avail):
+            max_ssd = max(0, int(ssd_avail))
+            hdd_avail = quotas.get("disks_avail_gb")
+            max_hdd = max(0, int(hdd_avail) - boot_size_gb) if hdd_avail is not None else disk_size_gb
+            print(f"\n {RED}[OVER QUOTA]{NC} Default {disk_size_gb}GB {disk_type} exceeds available SSD quota ({RED}{max_ssd}GB{NC}).")
+            if max_ssd >= 50:
+                print(f"   {GREEN}1){NC} Resize to {max_ssd}GB {disk_type} (fits remaining SSD quota)")
+            print(f"   {GREEN}2){NC} Switch data disk to pd-standard HDD (up to {max_hdd}GB free)")
+            print(f"   {GREEN}3){NC} Custom size in GB")
+            print(f"   {GREEN}4){NC} Skip data disk")
+            d_opt = read_input(f" Choose option [1-4, default: {'1' if max_ssd >= 50 else '4'}]: ").strip() or ("1" if max_ssd >= 50 else "4")
+            if d_opt == "1" and max_ssd >= 50:
+                disk_size_gb = max_ssd
+            elif d_opt == "2":
+                disk_type = "pd-standard"
+                disk_size_gb = min(disk_size_gb, max_hdd) if hdd_avail is not None else disk_size_gb
+            elif d_opt == "3":
+                raw_sz = read_input(f" Enter disk size in GB [default: {max_ssd or disk_size_gb}]: ").strip()
+                disk_size_gb = int(raw_sz) if raw_sz.isdigit() and int(raw_sz) > 0 else (max_ssd or disk_size_gb)
+            else:
+                attach_disk = False
+                new_disk = ""
 
-    print(f"\n{YELLOW}Ready to create VM:{NC}\n  Instance: {BOLD}{new_vm}{NC} | Zone: {BOLD}{new_zone}{NC} | Type: {BOLD}{new_mt}{NC}")
+    issues, _ = check_vm_create_quotas(new_zone, new_mt, disk_size_gb if attach_disk else 0, disk_type, project=project)
+    print(f"\n{YELLOW}Ready to create VM:{NC}\n  Instance: {BOLD}{new_vm}{NC} | OS: {BOLD}{img_family}{NC} | Zone: {BOLD}{new_zone}{NC} | Type: {BOLD}{new_mt}{NC}")
     if attach_disk:
-        print(f"  Data Disk: {BOLD}{new_disk}{NC}")
+        print(f"  Data Disk: {BOLD}{new_disk}{NC} ({disk_size_gb}GB {disk_type})")
+    if issues:
+        print(f"  {RED}Quota Warnings:{NC}")
+        for iss in issues:
+            print(f"    - {iss}")
     if read_input("\nProceed with VM creation? [Y/n, default: Y, e=abort]: ").strip().lower() in ("n", "no", "q"):
         return None
 
-    created = create_new_vm(name=new_vm, zone=new_zone, machine_type=new_mt, data_disk=new_disk, project=project)
+    created = create_new_vm(
+        name=new_vm, zone=new_zone, machine_type=new_mt,
+        data_disk=new_disk, project=project,
+        data_disk_size_gb=disk_size_gb if attach_disk else 0,
+        data_disk_type=disk_type if attach_disk else "",
+        image_family=img_family,
+        image_project=img_project,
+    )
     if created:
         print(f"\n{GREEN}>>> VM created: {new_vm}{NC}")
     pause()
@@ -245,7 +381,7 @@ def submenu_delete_vm(vms: list[dict], project: str) -> bool:
             rows.append([f"{GREEN}{idx}{NC}", f"{BOLD}{v['name']}{NC}", v["zone"], f"{st_col}{v['status']}{NC}", f"{GREEN}{BOLD}ACTIVE{NC}" if v["name"] == current_active else ""])
             details.append(f"Attached disks: {CYAN}{', '.join(v['disks'])}{NC}")
         print_table(["#", "INSTANCE", "ZONE", "STATUS", "ACTIVE"], rows, indent="   ", right_align=(0,), min_widths={0: 2, 1: 18, 2: 13, 3: 10}, details=details)
-        print(f"\n   {CYAN}0){NC} Back   {YELLOW}r){NC} Reload   {RED}q){NC} Quit")
+        print_menu_footer(show_reload=True)
         print_divider()
 
         choice = read_input(f" Select VM 1-{len(all_vms)}, r or 0/q: ").strip().lower()
@@ -257,7 +393,8 @@ def submenu_delete_vm(vms: list[dict], project: str) -> bool:
         if choice.isdigit() and 1 <= int(choice) <= len(all_vms):
             c_idx = int(choice)
             break
-        return False
+        print(f"{RED}Invalid selection.{NC}")
+        pause()
 
     target = all_vms[c_idx - 1]
     target_name, target_zone = target["name"], target["zone"]
@@ -277,6 +414,8 @@ def submenu_delete_vm(vms: list[dict], project: str) -> bool:
             disks_to_delete.append(d)
 
     if read_input("Type yes to confirm permanent deletion [e=abort]: ").strip().lower() != "yes":
+        print(f"\n{YELLOW}>>> Deletion aborted.{NC}")
+        pause()
         return False
 
     if delete_vm_instance(name=target_name, zone=target_zone, boot_disk=boot_disk_name, delete_disks=disks_to_delete, project=project):
@@ -284,7 +423,7 @@ def submenu_delete_vm(vms: list[dict], project: str) -> bool:
         if remaining:
             save_active_vm(remaining[0]["name"], remaining[0]["zone"], project, remaining[0]["general_disk"], remaining[0].get("machine_type", ""))
         else:
-            save_active_vm("", "", project, "gcp-general-disk", "")
+            save_active_vm("", "", project, DEFAULT_GENERAL_DISK, "")
             ACTIVE_VM_FILE.unlink(missing_ok=True)
         print(f"\n{GREEN}>>> VM '{target_name}' deleted.{NC}")
         pause()
@@ -298,8 +437,10 @@ def submenu_toggle_power(vms: list[dict], project: str) -> None:
         clear_screen()
         print_header("START OR STOP A BUILD VM")
         if not vms:
-            print(f"\n   {YELLOW}No VMs found in project {project}.{NC}\n   {CYAN}0){NC} Back   {YELLOW}r){NC} Reload   {RED}q){NC} Quit")
-            c = read_input(" Select option [r, 0, q]: ").strip().lower()
+            print(f"\n   {YELLOW}No VMs found in project {project}.{NC}")
+            print_menu_footer(show_reload=True)
+            print_divider()
+            c = read_input(" Select option [r, 0, q, default: r]: ").strip().lower() or "r"
             if c == "0":
                 return
             if c == "r":
@@ -314,7 +455,7 @@ def submenu_toggle_power(vms: list[dict], project: str) -> None:
             hint = f"{RED}[Will Stop]{NC}" if v["status"] == "RUNNING" else f"{GREEN}[Will Start]{NC}"
             rows.append([f"{GREEN}{idx}{NC}", f"{BOLD}{v['name']}{NC}", v["zone"], f"{st_col}{v['status']}{NC}", hint, f"{GREEN}{BOLD}ACTIVE{NC}" if v["name"] == current_active else ""])
         print_table(["#", "INSTANCE", "ZONE", "STATUS", "ACTION", "ACTIVE"], rows, indent="   ", right_align=(0,), min_widths={0: 2, 1: 18, 2: 13, 3: 10, 4: 12})
-        print(f"\n   {CYAN}0){NC} Back   {YELLOW}r){NC} Reload   {RED}q){NC} Quit")
+        print_menu_footer(show_reload=True)
         print_divider()
 
         pwr_num = read_input(f" Enter VM number 1-{len(all_vms)}, r or 0/q [default: 1]: ").strip().lower() or "1"
@@ -325,7 +466,7 @@ def submenu_toggle_power(vms: list[dict], project: str) -> None:
             continue
         if pwr_num.isdigit() and 1 <= int(pwr_num) <= len(all_vms):
             tv = all_vms[int(pwr_num) - 1]
-            t_dict = {"instance": tv["name"], "zone": tv["zone"], "project": project, "general_disk": tv.get("general_disk", "gcp-general-disk")}
+            t_dict = {"instance": tv["name"], "zone": tv["zone"], "project": project, "general_disk": tv.get("general_disk", DEFAULT_GENERAL_DISK)}
             if tv["status"] == "RUNNING":
                 action = read_input(f" Action for '{tv['name']}': {GREEN}1){NC} Stop  {GREEN}2){NC} Restart  {CYAN}0){NC} Back [1]: ").strip() or "1"
                 if action == "1":
@@ -406,7 +547,7 @@ def run_cluster_menu() -> dict | None:
 
         print_thin_divider()
         print(f" Actions:\n {GREEN}1){NC} Select VM\n {GREEN}2){NC} Create VM\n {GREEN}3){NC} Delete VM\n {GREEN}4){NC} Start, Stop or Restart VM\n {GREEN}5){NC} Google Account\n {GREEN}6){NC} Billing & Credits")
-        print(f"\n   {CYAN}0){NC} Back   {YELLOW}r){NC} Reload   {RED}q){NC} Quit")
+        print_menu_footer(show_reload=True)
         print_divider()
 
         choice = read_input(" Select 1-6, 0, r or q [default: 0]: ").strip().lower()
