@@ -59,6 +59,8 @@ def run_build_dashboard(vm: dict) -> None:
     do_refresh = False
     while True:
         prompts.clear_screen()
+        prompts.print_header("GCP BUILD & DOWNLOAD MANAGER")
+        print(f" {prompts.CYAN}Checking VM status...{prompts.NC}", flush=True)
         account = gcloud.check_gcloud_auth(refresh=do_refresh) or "Not Authenticated"
         vm_state, _ = ssh.get_vm_state(vm, refresh=do_refresh)
         vm_running = vm_state == "RUNNING"
@@ -66,6 +68,7 @@ def run_build_dashboard(vm: dict) -> None:
         status_text = "ONLINE" if vm_running else "OFFLINE"
         do_refresh = False
 
+        prompts.clear_screen()
         prompts.print_header("GCP BUILD & DOWNLOAD MANAGER")
         prompts.print_status("Account", account, prompts.GREEN)
         prompts.print_status("VM", f"{vm['instance']}  {vm['zone']}", prompts.GREEN)
@@ -166,10 +169,10 @@ def run_build_dashboard(vm: dict) -> None:
 def _print_help() -> None:
     print("Usage:")
     print("  ./gcp_menu.sh                         Interactive dashboard")
-    print("  ./gcp_menu.sh build                   Build a ROM (defaults: evox/16/all)")
-    print("  ./gcp_menu.sh port-rom                Port A16 OEM ROM (oos/cos/rui/hyperos/oneui/nos/origin/pixel/moto/magic)")
-    print("  ./gcp_menu.sh recovery                Build a recovery (defaults: ofrp/sm7125)")
-    print("  ./gcp_menu.sh kernel                  Build standalone kernel zip (defaults: A16/sm7125)")
+    print("  ./gcp_menu.sh build                   Build a ROM (defaults from configs/rom.json)")
+    print("  ./gcp_menu.sh port-rom                Port A16 OEM ROM (configs/port_rom.json)")
+    print("  ./gcp_menu.sh recovery                Build a recovery (configs/recovery.json)")
+    print("  ./gcp_menu.sh kernel                  Build standalone kernel zip (configs/kernel.json)")
     print("  ./gcp_menu.sh linux                   Build Linux OS (ubuntu / sailfish / all)")
     print("  ./gcp_menu.sh start | stop | restart | status")
     print("  ./gcp_menu.sh ssh                     Open an SSH shell on the VM")
@@ -289,7 +292,7 @@ def main() -> None:
     elif command in ("git-config", "dummy-git"):
         tool.configure_dummy_git(vm)
     elif command in ("timezone", "tz"):
-        tool.set_vm_timezone(vm, sys.argv[2] if len(sys.argv) > 2 else "Asia/Kolkata")
+        tool.set_vm_timezone(vm, sys.argv[2] if len(sys.argv) > 2 else tool.default_timezone())
     elif command in ("machine-type", "type"):
         if len(sys.argv) > 2:
             aliases = {"cheapest": vm_svc.DEFAULT_MACHINE_TYPE, "fastest": vm_svc.MACHINE_TYPES[0]}

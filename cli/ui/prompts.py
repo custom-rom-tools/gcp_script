@@ -125,7 +125,18 @@ def print_table(
             print(detail_indent + details[index])
 
 
+def drain_stdin() -> None:
+    """Discard queued typeahead keystrokes pressed during remote waits."""
+    try:
+        if sys.stdin.isatty():
+            import termios
+            termios.tcflush(sys.stdin.fileno(), termios.TCIFLUSH)
+    except Exception:
+        pass
+
+
 def read_input(prompt: str) -> str:
+    drain_stdin()
     try:
         value = input(prompt)
     except (EOFError, KeyboardInterrupt):
@@ -180,7 +191,7 @@ def device_label(code: str, info: dict) -> str:
     return f"{code} ({model})" if model and model.upper() != code.upper() else code
 
 
-def prompt_simple_device(title: str, devices: dict, *, default_fallback: str = "") -> str:
+def prompt_simple_device(title: str, devices: dict) -> str:
     entries = ordered_device_items(devices)
     index: dict[str, str] = {}
     for num, (code, _info) in enumerate(entries, 1):
@@ -188,7 +199,7 @@ def prompt_simple_device(title: str, devices: dict, *, default_fallback: str = "
     if len(entries) > 1:
         index[str(len(entries) + 1)] = "all"
     max_num = len(index)
-    def_dev = entries[0][0] if entries else (default_fallback or (DEVICE_ORDER[0] if DEVICE_ORDER else ""))
+    def_dev = entries[0][0] if entries else (DEVICE_ORDER[0] if DEVICE_ORDER else "")
 
     while True:
         clear_screen()

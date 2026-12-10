@@ -7,7 +7,7 @@ import os
 import sys
 
 from cli.infra.disk import DISK_PRESETS, resolve_build_disk
-from cli.infra.runner import check_build_slot, dispatch_build
+from cli.infra.runner import dispatch_build
 from cli.ui.prompts import (
     BOLD, CYAN, GREEN, MAGENTA, NC, PREFERRED_DEVICE_ORDER, RED, YELLOW,
     clear_screen, device_label, ordered_device_items, pause, print_divider, print_header,
@@ -110,11 +110,6 @@ def prompt_kernel_device(version: str, kernel_key: str = "atoll") -> str:
 
 
 def submenu_atoll_kernel(vm: dict, version: str = "16") -> None:
-    clear_screen()
-    if not check_build_slot(vm):
-        pause()
-        return
-
     kdata = load_kernel_config()
     atoll = kdata.get("atoll", {})
     name = atoll.get("name", "Realme Atoll Kernel")
@@ -196,13 +191,19 @@ def runner_spec(
 
 def run_cli(vm: dict, add_upload_args, dispatch_options) -> None:
     kernel_data = load_config("kernel")
-    default_kernel = next(iter(kernel_data), "atoll")
+    default_kernel = next(iter(kernel_data), "")
+    def_versions = kernel_data.get(default_kernel, {}).get("versions", {})
+    default_ver = next(iter(def_versions), "")
+    def_devs = list((def_versions.get(default_ver) or {}).get("devices", {}).keys())
+    default_dev = def_devs[0] if def_devs else ""
+    def_flavors = list((def_versions.get(default_ver) or {}).get("flavors", {}).keys())
+    default_flavor = "custom" if set(def_flavors) >= {"ksu", "sukisu"} else (def_flavors[0] if def_flavors else "")
 
     parser = argparse.ArgumentParser(prog="./gcp_menu.sh kernel")
     parser.add_argument("--kernel", default=default_kernel, help="Kernel key from configs/kernel.json")
-    parser.add_argument("--ver", "--version", default="16", help="Android version (16 or 17)")
-    parser.add_argument("--dev", "--device", default="sm7125", help="Device tag (sm7125, RMX2170, RMX2061, RMX3081)")
-    parser.add_argument("--flavor", "--kernel-flavor", default="custom", help="ksu, sukisu, custom, stock, all")
+    parser.add_argument("--ver", "--version", default=default_ver, help="Android version")
+    parser.add_argument("--dev", "--device", default=default_dev, help="Device tag from configs/kernel.json")
+    parser.add_argument("--flavor", "--kernel-flavor", default=default_flavor, help="Kernel flavor or all")
     parser.add_argument("--type", "--variant", default="", help="Build label (unused for standalone kernel)")
     add_upload_args(parser)
     args = parser.parse_args(sys.argv[2:])

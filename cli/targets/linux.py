@@ -7,7 +7,7 @@ import os
 import sys
 
 from cli.infra.disk import resolve_build_disk
-from cli.infra.runner import check_build_slot, dispatch_build
+from cli.infra.runner import dispatch_build
 from cli.ui.prompts import (
     CYAN, GREEN, MAGENTA, NC, RED, YELLOW,
     clear_screen, pause, print_divider, print_header,
@@ -62,10 +62,6 @@ def prompt_linux_device(linux_label: str, linux_key: str) -> str:
 
 
 def _run_linux_build(vm: dict, linux_key: str, label: str, device: str) -> None:
-    clear_screen()
-    if not check_build_slot(vm):
-        pause()
-        return
     linux_data = load_config("linux")
     default_var = linux_data.get(linux_key, {}).get("default_variant", "userdebug")
     variant = prompt_build_variant(default=default_var)
@@ -112,14 +108,10 @@ def submenu_linux_builds(vm: dict) -> None:
         if choice == "0":
             return
         if len(entries) > 1 and choice == str(all_num):
-            clear_screen()
-            if check_build_slot(vm):
-                first_key = entries[0][0]
-                dev = prompt_linux_device("Ubuntu Touch + Sailfish OS", first_key)
-                if dev:
-                    _run_linux_build(vm, "all", f"All Linux OS ({dev})", dev)
-            else:
-                pause()
+            first_key = entries[0][0]
+            dev = prompt_linux_device("Ubuntu Touch + Sailfish OS", first_key)
+            if dev:
+                _run_linux_build(vm, "all", f"All Linux OS ({dev})", dev)
         elif choice.isdigit() and 1 <= int(choice) <= len(entries):
             l_key, l_cfg = entries[int(choice) - 1]
             dev = prompt_linux_device(l_cfg["name"], l_key)
@@ -182,12 +174,13 @@ def runner_spec(
 
 def run_cli(vm: dict, add_upload_args, dispatch_options, forced_target: str = "") -> None:
     linux_data = load_config("linux")
-    default_linux = next(iter(linux_data), "ubuntu")
-    default_dev = DEVICE_ORDER[0] if DEVICE_ORDER else "RMX2170"
+    default_linux = next(iter(linux_data), "")
+    def_devs = list((linux_data.get(default_linux) or {}).get("devices", {}).keys())
+    default_dev = def_devs[0] if def_devs else (DEVICE_ORDER[0] if DEVICE_ORDER else "")
 
     parser = argparse.ArgumentParser(prog="./gcp_menu.sh linux")
-    parser.add_argument("--linux", "--os", dest="linux", default=forced_target or default_linux, help="Linux OS target: ubuntu, sailfish, all")
-    parser.add_argument("--dev", "--device", default=default_dev, help=f"Target device ({default_dev})")
+    parser.add_argument("--linux", "--os", dest="linux", default=forced_target or default_linux, help=f"Linux OS target: {', '.join(linux_data)}, all")
+    parser.add_argument("--dev", "--device", default=default_dev, help="Target device")
     parser.add_argument("--type", "--variant", default="", help="Variant: userdebug, user, eng")
     add_upload_args(parser)
     args = parser.parse_args(sys.argv[2:])

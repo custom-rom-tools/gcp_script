@@ -6,7 +6,6 @@ import json
 import os
 from pathlib import Path
 
-DEVICE_ORDER = ["RMX2170", "RMX2061", "RMX3081"]
 TARGET_CONFIGS = ("rom", "recovery", "kernel", "linux", "port_rom")
 CONFIG_ALIASES = {
     "port-rom": "port_rom",
@@ -122,10 +121,22 @@ def resolve_device(devices: dict, device: str) -> str:
 
 
 def ordered_devices(devices: dict) -> list[str]:
-    """Return device keys in preferred build order, preserving any extras after."""
-    known = [code for code in DEVICE_ORDER if code in devices]
+    """Return device keys in preferred build order from configs/vm_preset.json."""
+    order = get_device_order()
+    known = [code for code in order if code in devices]
     extras = [code for code in devices if code not in known]
     return known + extras
+
+
+def get_device_order() -> list[str]:
+    """Return preferred device order strictly from configs/vm_preset.json."""
+    try:
+        return list(load_config("vm_preset").get("device_order", []))
+    except FileNotFoundError:
+        return []
+
+
+DEVICE_ORDER = get_device_order()
 
 
 def get_display_name(cfg_name: str, key: str, default: str | None = None) -> str:

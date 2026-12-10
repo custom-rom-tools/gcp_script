@@ -44,20 +44,19 @@ from cli.ui.prompts import (
     print_header, print_menu_footer, print_table, print_thin_divider, read_input,
 )
 
-MACHINE_SPEC_CATALOG = {
-    "t2d-standard-8":     ("AMD Milan",          "1:1 cores", "32GB",  "$0.338/hr", ""),
-    "n2d-standard-8":     ("AMD Rome",           "balanced",  "32GB",  "$0.349/hr", ""),
-    "c2d-standard-8":     ("AMD Milan",          "compute",   "32GB",  "$0.363/hr", ""),
-    "e2-custom-12-49152": ("E2 vCPU",            "custom",    "48GB",  "$0.402/hr", "12c Budget"),
-    "n2-custom-12-65536": ("Intel IceLake",      "custom",    "64GB",  "$0.650/hr", "Free Trial Max"),
-    "t2d-standard-16":    ("AMD Milan",          "1:1 cores", "64GB",  "$0.675/hr", "Cheapest"),
-    "n2d-standard-16":    ("AMD Rome",           "balanced",  "64GB",  "$0.698/hr", ""),
-    "c2d-standard-16":    ("AMD Milan",          "compute",   "64GB",  "$0.726/hr", "Fastest 16c"),
-    "n2-standard-16":     ("Intel IceLake",      "balanced",  "64GB",  "$0.778/hr", ""),
-    "c2-standard-16":     ("Intel Cascade Lake", "compute",   "64GB",  "$0.835/hr", ""),
-    "c2d-standard-32":    ("AMD Milan",          "compute",   "128GB", "$1.452/hr", "Fastest 32c"),
-    "n2-standard-32":     ("Intel IceLake",      "balanced",  "128GB", "$1.556/hr", ""),
-}
+def _machine_spec_catalog() -> dict[str, tuple[str, str, str, str, str]]:
+    """Read machine CPU/RAM/cost metadata directly from configs/vm_preset.json."""
+    return {
+        entry["type"]: (
+            entry.get("arch", ""),
+            entry.get("profile", ""),
+            entry.get("ram", ""),
+            entry.get("cost", ""),
+            entry.get("note", ""),
+        )
+        for entry in load_vm_preset()["machine_types"]
+    }
+
 
 MACHINE_GROUPS = [
     ("8-Core  /  32GB RAM", "8-core"),
@@ -68,6 +67,7 @@ MACHINE_GROUPS = [
 
 
 def _render_machine_table(current_mt: str = "", quotas: dict | None = None) -> list[str]:
+    catalog = _machine_spec_catalog()
     ordered: list[str] = []
     idx = 1
     for heading, tier in MACHINE_GROUPS:
@@ -77,8 +77,8 @@ def _render_machine_table(current_mt: str = "", quotas: dict | None = None) -> l
         print(f" {BOLD}{heading}:{NC}")
         rows = []
         for mt in members:
-            if mt in MACHINE_SPEC_CATALOG:
-                arch, profile, ram, cost, note = MACHINE_SPEC_CATALOG[mt]
+            if mt in catalog:
+                arch, profile, ram, cost, note = catalog[mt]
                 cost_col = f"~{cost}"
             else:
                 price, detail_note = MACHINE_TYPE_DETAILS.get(mt, ("", ""))
@@ -101,9 +101,12 @@ def _render_machine_table(current_mt: str = "", quotas: dict | None = None) -> l
 def submenu_machine_type(vm: dict) -> None:
     while True:
         clear_screen()
+        print_header("MACHINE TYPE & FAILOVER MANAGER")
+        print(f" {CYAN}Loading VM machine details...{NC}", flush=True)
         current_mt = get_instance_machine_type(vm)
         status = ((get_vm_info(vm) or {}).get("status")) or "UNKNOWN"
         st_col = GREEN if status == "RUNNING" else RED
+        clear_screen()
         print_header("MACHINE TYPE & FAILOVER MANAGER")
         print(f" Current Machine: {GREEN}{BOLD}{current_mt}{NC} | Status: {st_col}{BOLD}{status}{NC}\n")
 
@@ -229,7 +232,9 @@ def submenu_create_vm(project: str) -> dict | None:
     new_vm = read_input(f"\nEnter VM name [default: {default_name}, q=quit]: ").strip() or default_name
 
     os_images = get_os_images()
-    img_family, img_project, img_label = "ubuntu-2204-lts", "ubuntu-os-cloud", "Ubuntu 22.04 LTS"
+    img_family = os_images[0]["family"]
+    img_project = os_images[0]["project"]
+    img_label = os_images[0]["name"]
     if os_images:
         print("\n Select OS Image (x86_64):")
         for oi, ocfg in enumerate(os_images, 1):

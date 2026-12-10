@@ -7,7 +7,7 @@ import os
 import sys
 
 from cli.infra.disk import resolve_build_disk
-from cli.infra.runner import check_build_slot, dispatch_build
+from cli.infra.runner import dispatch_build
 from cli.ui.prompts import (
     BOLD, CYAN, GREEN, MAGENTA, NC, RED, YELLOW,
     clear_screen, ordered_device_items, pause, print_divider, print_header,
@@ -112,7 +112,7 @@ def parse_rom_selection(user_input: str, available_roms: list[tuple[str, str]]) 
     if cleaned in ("all", "a"):
         return list(available_roms)
 
-    alias_map = build_alias_map("rom", {"all": "all", "evox": "evolution", "los": "lineage", "lunar": "lunaris"})
+    alias_map = build_alias_map("rom", {"all": "all"})
     available_dict = dict(available_roms)
     selected: list[tuple[str, str]] = []
     seen_keys: set[str] = set()
@@ -134,11 +134,6 @@ def parse_rom_selection(user_input: str, available_roms: list[tuple[str, str]]) 
 
 
 def _run_rom_build(vm: dict, rom_key: str, label: str, version: str) -> None:
-    clear_screen()
-    if not check_build_slot(vm):
-        pause()
-        return
-
     dev, rom_kernel_only = prompt_rom_device(f"{label} A{version}", rom_key, version, show_kernel_option=True)
     if not dev:
         return
@@ -172,11 +167,6 @@ def _run_rom_build(vm: dict, rom_key: str, label: str, version: str) -> None:
 
 
 def _run_batch_rom_build(vm: dict, version: str, available_roms: list[tuple[str, str]]) -> None:
-    clear_screen()
-    if not check_build_slot(vm):
-        pause()
-        return
-
     clear_screen()
     print_header(f"CUSTOM / BATCH BUILD - ANDROID {version}")
     print(f" Select which ROMs to build sequentially (e.g. {YELLOW}all{NC}, {YELLOW}1,3{NC}, or names):\n")
@@ -303,11 +293,13 @@ def runner_spec(
 
 def run_cli(vm: dict, add_upload_args, dispatch_options) -> None:
     rom_data = load_config("rom")
-    default_rom = next(iter(rom_data), "evolution")
+    default_rom = next(iter(rom_data), "")
+    def_versions = list(rom_data.get(default_rom, {}).get("versions", {}).keys())
+    default_ver = def_versions[0] if def_versions else "16"
 
     parser = argparse.ArgumentParser(prog="./gcp_menu.sh build")
     parser.add_argument("--rom", default=default_rom, help="ROM key, comma-separated list, or all")
-    parser.add_argument("--ver", "--version", default="16", help="Android version (16 or 17)")
+    parser.add_argument("--ver", "--version", default=default_ver, help="Android version")
     parser.add_argument("--dev", "--device", default="all", help="Device code or all")
     parser.add_argument("--type", "--variant", default="", help="Variant: userdebug, user, eng")
     parser.add_argument("--kernel-only", action="store_true", help="Build only bootimage+dtboimage from ROM source")

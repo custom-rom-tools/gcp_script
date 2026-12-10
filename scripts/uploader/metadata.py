@@ -210,7 +210,7 @@ def _update_gcp_metadata_build_status(status: str, error: str = "") -> bool:
         new_items.append({"key": "last-build-status", "value": status.strip()})
         if error:
             new_items.append({"key": "last-build-error", "value": error.strip()})
-        new_items.append({"key": "last-build-timestamp", "value": time.strftime("%Y-%m-%d %H:%M:%S %Z")})
+        new_items.append({"key": "last-build-timestamp", "value": time.strftime("%Y-%m-%d %I:%M:%S %p %Z")})
         _save_instance_metadata(inst_url, token, fp, new_items)
         return True
     except Exception:
@@ -229,7 +229,7 @@ def record_links(entries: list[tuple[str, str, str]], remote_subdir: str) -> Non
             seen_urls.add(url)
             deduped.append((prov, name, url))
 
-    ts = time.strftime("%Y-%m-%d %H:%M:%S %Z")
+    ts = time.strftime("%Y-%m-%d %I:%M:%S %p %Z")
     lines = [f"[{ts}] [{remote_subdir}] [{prov}] {name} -> {url}" for prov, name, url in deduped]
 
     print("\n=== UPLOAD LINKS SUMMARY ===")

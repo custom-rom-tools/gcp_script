@@ -8,8 +8,10 @@ from cli.infra.ssh import is_vm_running
 from cli.infra.tool import (
     configure_dummy_git,
     configure_gitcookies,
+    default_timezone,
     deploy_watchdog,
     get_git_identity,
+    get_timezone_presets,
     get_vm_timezone,
     get_watchdog_status,
     set_vm_timezone,
@@ -68,17 +70,28 @@ def submenu_timezone(vm: dict) -> None:
         pause()
         return
     current_tz, current_time = get_vm_timezone(vm)
+    tz_entries = get_timezone_presets()
+    def_tz = default_timezone()
     print(f"\n   Current Timezone : {GREEN}{current_tz}{NC}\n   VM Local Time    : {CYAN}{current_time}{NC}\n")
-    print(" Select Timezone Preset:\n   1) Asia/Kolkata    (IST - India Standard Time)\n   2) UTC             (Coordinated Universal Time)")
-    print("   3) America/New_York\n   4) America/Los_Angeles\n   5) Europe/London\n   6) Custom Timezone (e.g. Asia/Tokyo, Asia/Singapore)")
+    print(" Select Timezone Preset:")
+    presets: dict[str, str] = {}
+    for idx, tz_cfg in enumerate(tz_entries, 1):
+        print(f"   {idx}) {tz_cfg['tz']:<19} ({tz_cfg['label']})")
+        presets[str(idx)] = tz_cfg["tz"]
+    custom_tz_idx = str(len(tz_entries) + 1)
+    print(f"   {custom_tz_idx}) Custom Timezone (e.g. Asia/Tokyo, Europe/Berlin)")
     print_menu_footer()
     print_divider()
 
-    presets = {"1": "Asia/Kolkata", "2": "UTC", "3": "America/New_York", "4": "America/Los_Angeles", "5": "Europe/London"}
-    choice = read_input(" Select timezone [0-6, q, default: 1 (Asia/Kolkata)]: ").strip() or "1"
+    choice = read_input(f" Select timezone [0-{custom_tz_idx}, q, default: 1 ({def_tz})]: ").strip() or "1"
     if choice == "0":
         return
-    target_tz = read_input(" Enter timezone (e.g. Asia/Kolkata or Europe/Berlin): ").strip() if choice == "6" else presets.get(choice, choice)
+    if choice == custom_tz_idx:
+        target_tz = read_input(" Enter timezone (e.g. Asia/Tokyo or Europe/Berlin): ").strip()
+    elif choice == "1":
+        target_tz = presets.get("1", def_tz)
+    else:
+        target_tz = presets.get(choice, choice)
     if target_tz:
         set_vm_timezone(vm, target_tz)
     pause()

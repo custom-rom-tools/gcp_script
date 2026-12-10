@@ -7,7 +7,7 @@ import os
 import sys
 
 from cli.infra.disk import resolve_build_disk
-from cli.infra.runner import check_build_slot, dispatch_build
+from cli.infra.runner import dispatch_build
 from cli.ui.prompts import (
     BOLD, CYAN, GREEN, MAGENTA, NC, RED, YELLOW,
     clear_screen, device_label, ordered_device_items, pause, print_divider, print_header,
@@ -69,10 +69,6 @@ def prompt_recovery_device(recovery_label: str, recovery_key: str) -> str:
 
 
 def _run_recovery_build(vm: dict, name: str, label: str, device: str) -> None:
-    clear_screen()
-    if not check_build_slot(vm):
-        pause()
-        return
     variant = prompt_build_variant(default="eng")
     if not variant:
         return
@@ -123,12 +119,9 @@ def submenu_recovery_builds(vm: dict) -> None:
             if dev:
                 _run_recovery_build(vm, "twrp", f"{twrp_name} ({dev})", dev)
         elif choice == "3":
-            if check_build_slot(vm):
-                dev = prompt_recovery_device("OrangeFox + TWRP Batch", "ofrp")
-                if dev:
-                    _run_recovery_build(vm, "all", f"OrangeFox + TWRP Batch ({dev})", dev)
-            else:
-                pause()
+            dev = prompt_recovery_device("OrangeFox + TWRP Batch", "ofrp")
+            if dev:
+                _run_recovery_build(vm, "all", f"OrangeFox + TWRP Batch ({dev})", dev)
         else:
             print(f"{RED}Invalid choice.{NC}")
             pause()
@@ -158,11 +151,13 @@ def runner_spec(
 
 def run_cli(vm: dict, add_upload_args, dispatch_options) -> None:
     recovery_data = load_config("recovery")
-    default_flavor = next(iter(recovery_data), "ofrp")
+    default_flavor = next(iter(recovery_data), "")
+    def_devs = list((recovery_data.get(default_flavor) or {}).get("devices", {}).keys())
+    default_dev = def_devs[0] if def_devs else (DEVICE_ORDER[0] if DEVICE_ORDER else "")
 
     parser = argparse.ArgumentParser(prog="./gcp_menu.sh recovery")
     parser.add_argument("--flavor", "--recovery", default=default_flavor, help="Recovery flavor or all")
-    parser.add_argument("--dev", "--device", default="sm7125", help="Device or all")
+    parser.add_argument("--dev", "--device", default=default_dev, help="Device or all")
     parser.add_argument("--type", "--variant", default="", help="Variant: eng, userdebug, user")
     add_upload_args(parser)
     args = parser.parse_args(sys.argv[2:])

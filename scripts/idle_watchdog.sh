@@ -5,17 +5,16 @@
 # the instance after 30 minutes of complete inactivity.
 #
 # Activity checks:
-# 1. ROM/Recovery Compilation, Sync & Upload:
-#    soong_ui, soong_build, ninja, siso, ckati, m, rom_build.sh, repo, upload.py,
-#    aria2c, git-remote-https, rclone, clang, rustc, javac, java, kotlinc,
-#    metalava, aapt2, d8/r8, mka
+# 1. ROM/Recovery/Kernel/Linux Compilation, Sync & Upload:
+#    Active /run/gcp-build-active lockfile or running build/sync/transfer/archive tools
 # 2. Interactive User SSH Sessions:
-#    Active established SSH connection with terminal activity within last 30 min.
-#    (Idle/abandoned terminals with no typing for 30m do NOT block shutdown).
+#    Active established SSH connection with recent terminal input (within last 90s).
+#    Once input stops and no processes are running, the 30-minute idle timer counts up.
 # ==============================================================================
 
 IDLE_THRESHOLD_MINUTES=30
 CHECK_INTERVAL_SECONDS=60
+SSH_RECENT_ACTIVE_SECONDS=90
 STATUS_FILE="/run/idle_watchdog.status"
 LOG_TAG="idle-watchdog"
 
@@ -23,7 +22,7 @@ idle_count=0
 last_pending_id=""
 
 log_msg() {
-    echo "[$(date '+%Y-%m-%d %H:%M:%S')] $1"
+    echo "[$(date '+%Y-%m-%d %I:%M:%S %p')] $1"
     logger -t "$LOG_TAG" "$1" 2>/dev/null || true
 }
 
@@ -34,21 +33,24 @@ is_busy() {
         return 0
     fi
 
-    # 1. Check for active ROM/recovery build, sync, packaging, or upload processes
-    local build_procs
-    build_procs=$(pgrep -f '[s]oong_ui|[s]oong_build|[n]inja|[c]kati|[s]iso|[b]uild/soong/bin/m|[r]om_build\.sh|[g]cp_build_script|repo/main\.py|repo/repo|/usr/local/bin/repo|[u]pload\.py|[s]ignapk|[z]ipalign|[g]it-remote-https|[a]ria2c|[r]clone|[c]lang|[r]ustc|[j]avac|[j]ava|[k]otlinc|[m]etalava|[a]apt2|[s]oong_zip|/d8([[:space:]]|$)|/r8([[:space:]]|$)|/bin/mka' 2>/dev/null | wc -l)
+    # 1. Check for active build, sync, packaging, transfer, or upload processes
+    local build_procs=0
+    local exact_procs pattern_procs
+    exact_procs=$(pgrep -x 'soong_ui|soong_build|ninja|ckati|siso|m|mka|repo|aria2c|rclone|clang|clang++|ld.lld|lld|gcc|g++|make|rustc|javac|java|kotlinc|metalava|aapt2|soong_zip|signapk|zipalign|git|git-remote-http|git-remote-https|rsync|scp|sftp|curl|wget|tar|zip|unzip|7z|7za|xz|zstd|gzip|pigz|mb2|rpmbuild|debootstrap|mksquashfs|dtc|mkbootimg' 2>/dev/null | wc -l)
+    pattern_procs=$(pgrep -f '[r]om_build\.sh|[g]cp_build_script|/tmp/gcp_build_runner\.sh|scripts/build\.py|build/soong/bin/m|repo/main\.py|repo/repo|/usr/local/bin/repo|[u]pload\.py|hadk' 2>/dev/null | wc -l)
+    build_procs=$((exact_procs + pattern_procs))
     if [ "$build_procs" -gt 0 ]; then
-        echo "BUILD_ACTIVE ($build_procs build processes running)"
+        echo "BUILD_ACTIVE ($build_procs build/transfer processes running)"
         return 0
     fi
 
     # 2. Check for active interactive user SSH sessions
     # Check if any established TCP connections exist on port 22 (SSH)
     local active_ssh_sockets
-    active_ssh_sockets=$(ss -t state established '( sport = :22 )' 2>/dev/null | grep -v 'Local Address' | grep -v '127.0.0.1' | grep -v '::1' | wc -l)
+    active_ssh_sockets=$(ss -H -t state established '( sport = :22 )' 2>/dev/null | grep -vE '127\.0\.0\.1|::1' | wc -l)
 
     if [ "$active_ssh_sockets" -gt 0 ]; then
-        # An SSH connection exists. Check if user is actively interacting (not idle for > 30 min)
+        # An SSH connection exists. Check if user had terminal input recently.
         local now
         now=$(date +%s)
         local min_idle_sec=999999
@@ -66,10 +68,10 @@ is_busy() {
             fi
         done
 
-        # If user touched a terminal in the last 1800 seconds (30 minutes), consider active
-        if [ "$found_pts" -eq 1 ] && [ "$min_idle_sec" -lt $((IDLE_THRESHOLD_MINUTES * 60)) ]; then
-            local idle_min=$((min_idle_sec / 60))
-            echo "SSH_ACTIVE ($active_ssh_sockets socket(s), active ${idle_min}m ago)"
+        # Reset the idle counter only while input happened recently, so total
+        # inactivity before shutdown stays ~30 minutes (not 30m + 30m).
+        if [ "$found_pts" -eq 1 ] && [ "$min_idle_sec" -lt "$SSH_RECENT_ACTIVE_SECONDS" ]; then
+            echo "SSH_ACTIVE ($active_ssh_sockets socket(s), input ${min_idle_sec}s ago)"
             return 0
         fi
     fi

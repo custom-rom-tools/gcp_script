@@ -8,7 +8,9 @@ import shutil
 import subprocess
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import contextmanager
 from pathlib import Path
+from typing import Iterator
 
 from shared.config import env_truthy, find_repo_root, load_env_files
 
@@ -56,6 +58,118 @@ def step(number: int, total: int, title: str) -> None:
     print(f"\n[{number}/{total}] {title}", flush=True)
 
 
+def announce_stage(stage_key: str, label: str) -> None:
+    """Emit a structured stage marker for build logs and live notifications."""
+    print(f"\n>>> [STAGE:{stage_key}] {label}", flush=True)
+    try:
+        from shared.notify import record_stage_event
+
+        record_stage_event(stage_key, label)
+    except Exception:
+        pass
+
+
+def announce_batch_start(
+    batch_items: list[str],
+    target_desc: str,
+    *,
+    variant: str = "",
+    work_dir: Path | str = "",
+) -> None:
+    """Send initial batch queue notification once for multi-ROM / multi-device builds."""
+    if env_truthy("GCP_BUILD_DRY_RUN", False) or len(batch_items) <= 1:
+        return
+    os.environ["GCP_FARM_PER_TARGET_NOTIFY"] = "1"
+    os.environ["GCP_FARM_BATCH_TOTAL"] = str(len(batch_items))
+    from shared.notify import notify_build_start
+
+    auto_shut = env_truthy("GCP_BUILD_AUTO_SHUTDOWN", False)
+    notify_build_start(
+        target_desc,
+        variant=variant,
+        work_dir=str(work_dir),
+        auto_shutdown=auto_shut,
+        batch_info=f"({len(batch_items)} targets)",
+        batch_items=batch_items,
+    )
+
+
+@contextmanager
+def build_target_session(
+    target_desc: str,
+    *,
+    display_label: str = "",
+    variant: str = "",
+    work_dir: Path | str = "",
+    batch_index: int = 1,
+    batch_total: int = 1,
+    preset_stages: dict[str, str] | None = None,
+) -> Iterator[dict]:
+    """Scope live progress, stage timers, upload links, and completion notifications to a single target."""
+    if env_truthy("GCP_BUILD_DRY_RUN", False):
+        yield {}
+        return
+
+    from shared.notify import BuildProgressReporter, notify_build_result, notify_build_start
+
+    os.environ["GCP_FARM_PER_TARGET_NOTIFY"] = "1"
+    os.environ["GCP_FARM_BATCH_TOTAL"] = str(max(1, batch_total))
+    batch_info = f"[{batch_index}/{batch_total}]" if batch_total > 1 else ""
+    auto_shut = env_truthy("GCP_BUILD_AUTO_SHUTDOWN", False)
+    initial_links = get_recorded_upload_links()
+    start_ts = time.monotonic()
+    label = display_label or target_desc
+
+    if batch_total <= 1:
+        notify_build_start(target_desc, variant=variant, work_dir=str(work_dir), auto_shutdown=auto_shut)
+
+    reporter = BuildProgressReporter(
+        target_desc,
+        start_ts,
+        work_dir=str(work_dir),
+        batch_info=batch_info,
+        preset_stages=preset_stages,
+    )
+    reporter.start()
+    session_state: dict = {"label": label}
+    err: Exception | None = None
+    try:
+        yield session_state
+    except Exception as exc:
+        err = exc
+        raise
+    finally:
+        reporter.stop()
+        elapsed = time.monotonic() - start_ts
+        new_links = get_new_upload_links(initial_links)
+        final_label = str(session_state.get("label") or label)
+        if err is None:
+            notify_build_result(
+                [final_label],
+                [],
+                upload_links=new_links,
+                duration_secs=elapsed,
+                stage_durations=reporter.stage_durations,
+                preset_stages=preset_stages,
+                target_desc=target_desc,
+                work_dir=str(work_dir),
+                batch_info=batch_info,
+            )
+        else:
+            notify_build_result(
+                [],
+                [f"{final_label} ({err})"],
+                upload_links=new_links,
+                duration_secs=elapsed,
+                stage_durations=reporter.stage_durations,
+                preset_stages=preset_stages,
+                target_desc=target_desc,
+                stage_key=reporter.last_stage_key,
+                work_dir=str(work_dir),
+                batch_info=batch_info,
+            )
+
+
 def shell_join(parts: list[str]) -> str:
     return " && ".join(parts)
 
@@ -101,6 +215,8 @@ def invoke_helper(script_name: str, args: list[str], cwd: Path) -> int:
     if not script:
         print(f">>> [WARN] Helper {script_name} not found; skipping.", flush=True)
         return 0
+    if script_name == "patch.py":
+        announce_stage("patch", "Apply Device / ROM Patches")
     command = " ".join(["python3", shlex.quote(str(script)), *(shlex.quote(str(a)) for a in args)])
     return run_command(command, cwd=cwd, check=False)
 
@@ -112,6 +228,7 @@ def clean_sources(work_dir: Path) -> None:
 def sync_sources(work_dir: Path) -> None:
     """Run repo sync with adaptive parallelism and backoff on rate limits."""
     initial_jobs = max(1, os.cpu_count() or 1)
+    announce_stage("sync", f"Sync Sources (-j{initial_jobs})")
     retry_jobs = [initial_jobs]
     while retry_jobs[-1] > 1:
         retry_jobs.append(max(1, retry_jobs[-1] // 2))
@@ -150,6 +267,7 @@ def clone_local_manifest(work_dir: Path, url: str, branch: str) -> None:
 
 
 def repo_init(work_dir: Path, url: str, branch: str, *, git_lfs: bool = False) -> None:
+    announce_stage("init", f"Initialize Manifest [{branch}]")
     lfs = " --git-lfs" if git_lfs else ""
     run_command(
         f"repo init -q -u {shlex.quote(url)} -b {shlex.quote(branch)}{lfs}",
@@ -202,6 +320,7 @@ def upload_artifacts(
         "DEFAULT_SF_UPLOAD": "true" if sf_upload else "false",
         "DEFAULT_GOFILE_UPLOAD": "true" if gofile_upload else "false",
     }
+    announce_stage("upload", f"Upload Release ({remote_subdir})")
     print(f"\n>>> Uploading artifacts to {remote_subdir}...", flush=True)
     rc = run_command(" ".join(uploader_cmd), cwd=work_dir, check=False, env=env)
     if rc != 0:
