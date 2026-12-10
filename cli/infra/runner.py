@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import base64
+import io
 import json
 import shlex
 import sys
+import tarfile
 import threading
 import time
 from pathlib import Path
@@ -13,7 +15,7 @@ from typing import Callable
 
 from cli.infra.disk import ensure_disk_attached, resolve_build_disk
 from cli.infra.gcloud import REPO_ROOT
-from cli.infra.ssh import get_vm_state, vm_exec, vm_exec_tty, vm_push
+from cli.infra.ssh import VM_SHUTDOWN_STATES, get_vm_state, is_mac_screen_locked, reset_ssh_control_sockets, vm_exec, vm_exec_tty, vm_push, wait_for_ssh_reconnect, wait_while_mac_locked
 from cli.infra.vm import ensure_running, ensure_vm_online
 from shared.config import get_work_folder
 
@@ -27,35 +29,95 @@ def _read_host_asset(filename: str) -> str:
 
 
 def net_speed_setup_cmd() -> str:
-    """Shell snippet installing vm_net_speed.sh V5 and tmux V17 styling on VM."""
+    """Shell snippet installing vm_net_speed.sh V5 and tmux V18 styling on VM."""
     net_b64 = base64.b64encode(_read_host_asset("vm_net_speed.sh").encode()).decode()
     tmux_b64 = base64.b64encode(_read_host_asset("tmux.conf").encode()).decode()
     return f"""if ! grep -q 'GCP-NET-SPEED-V5' /usr/local/bin/vm_net_speed.sh 2>/dev/null; then
   printf '%s' '{net_b64}' | base64 -d | sudo tee /usr/local/bin/vm_net_speed.sh >/dev/null && sudo chmod +x /usr/local/bin/vm_net_speed.sh
 fi
-if ! grep -q 'GCP-TMUX-STYLE-V17' /etc/tmux.conf 2>/dev/null; then
+if ! grep -q 'GCP-TMUX-STYLE-V18' /etc/tmux.conf 2>/dev/null; then
   sudo touch /etc/tmux.conf 2>/dev/null || true
   sudo sed -i '/# GCP Build Farm:/,$d;/# GCP-TMUX-STYLE-V/,$d' /etc/tmux.conf 2>/dev/null || true
   printf '%s' '{tmux_b64}' | base64 -d | sudo tee -a /etc/tmux.conf >/dev/null 2>&1 || true
 fi
 tmux source-file /etc/tmux.conf 2>/dev/null || true
-for opt in "mouse on" "mode-style bg=colour214,fg=colour232,bold" "history-limit 50000" "status-interval 1" "status-style bg=colour235,fg=colour252" "status-left-length 65" "status-right-length 180"; do
+for opt in "mouse on" "focus-events off" "repeat-time 250" "mode-style bg=colour214,fg=colour232,bold" "history-limit 20000" "status-interval 3" "status-style bg=colour235,fg=colour252" "status-left-length 65" "status-right-length 180"; do
   tmux set-option -t rom-build $opt 2>/dev/null || true
 done
+tmux set-option -s escape-time 10 2>/dev/null || true
 tmux set-window-option -t rom-build window-status-current-format '' 2>/dev/null || true
 tmux set-window-option -t rom-build window-status-format '' 2>/dev/null || true
 tmux set-option -t rom-build status-left '#[bg=colour39,fg=colour232,bold] #{{?@build_icon,#{{@build_icon}},⚙}} #{{?@build_label,#{{@build_label}},BUILD}} #[bg=colour238,fg=colour255,bold] #{{?@build_detail,#{{@build_detail}},#W}} #[bg=colour235] ' 2>/dev/null || true
-tmux set-option -t rom-build status-right '#[fg=colour245]Detach #[fg=colour82,bold]Ctrl+b d #[fg=colour242]| #(/usr/local/bin/vm_net_speed.sh --tmux) #[fg=colour242]| #[fg=colour117]#h #[fg=colour252]%H:%M %d-%b ' 2>/dev/null || true
+tmux set-option -t rom-build status-right '#[fg=colour245]Detach #[fg=colour82,bold]Ctrl+b d #[fg=colour242]| #(/usr/local/bin/vm_net_speed.sh --tmux) #[fg=colour242]| #[fg=colour117]#h #[fg=colour252]%I:%M %p %d-%b ' 2>/dev/null || true
 """
 
 
 def attach_tmux_session(vm: dict) -> int:
-    """Attach to the live build session, installing tmux styling first."""
-    return vm_exec_tty(vm, "stty -ixon -ixoff 2>/dev/null || true\n" + net_speed_setup_cmd() + "\ntmux attach-session -t rom-build || tmux ls")
+    """Attach to live 'rom-build' tmux session, auto-reconnecting if SSH drops (e.g. Mac sleep)."""
+    attach_cmd = (
+        "stty -ixon -ixoff 2>/dev/null || true\n"
+        + net_speed_setup_cmd()
+        + "\nif tmux has-session -t rom-build 2>/dev/null; then "
+        "tmux attach-session -t rom-build; rc=$?; "
+        "if [ \"$rc\" -eq 0 ] && ! tmux has-session -t rom-build 2>/dev/null; then "
+        "[ -f /run/gcp-build-poweroff ] && exit 43 || exit 42; "
+        "fi; exit $rc; "
+        "else [ -f /run/gcp-build-poweroff ] && exit 43; "
+        "echo 'TMUX_SESSION_MISSING'; tmux ls 2>/dev/null || true; exit 42; fi"
+    )
+    while True:
+        wait_while_mac_locked()
+        rc = vm_exec_tty(vm, attach_cmd, pause_on_mac_lock=True)
+        if rc == 0:
+            return 0
+        if rc == 43:
+            print(f"\n>>> Build finished cleanly! Live session closed and VM '{vm.get('instance', '')}' is powering off.")
+            return 0
+        if rc == 42:
+            print(">>> Live 'rom-build' tmux session has ended (build finished or stopped).")
+            return 0
+
+        reset_ssh_control_sockets()
+        if rc == 254 or is_mac_screen_locked():
+            print(
+                f"\n>>> Mac locked — paused local live view cleanly (build continues on '{vm.get('instance', 'VM')}').\n"
+                ">>> Will re-attach automatically as soon as you unlock...",
+                flush=True,
+            )
+        else:
+            state, _ = get_vm_state(vm, refresh=True)
+            if state in VM_SHUTDOWN_STATES:
+                print(f"\n>>> VM '{vm.get('instance', '')}' is {state.lower()} (build finished / session closed).")
+                return 0
+            print(
+                f"\n>>> Live session disconnected (SSH exit {rc}, e.g. Mac lock/sleep or network drop).\n"
+                f">>> Waiting to auto-reconnect to '{vm.get('instance', 'VM')}'... (Ctrl+C to return to menu)",
+                flush=True,
+            )
+
+        status, payload = wait_for_ssh_reconnect(
+            vm,
+            probe_cmd="tmux has-session -t rom-build 2>/dev/null && echo TMUX_ALIVE || ([ -f /run/gcp-build-poweroff ] && echo TMUX_POWEROFF || echo TMUX_GONE)",
+        )
+        if status == "CANCELLED":
+            print("\n>>> Reconnect cancelled. Your build continues safely on the VM.", flush=True)
+            return 130
+        if status == "SHUTDOWN":
+            print(f"\n>>> VM '{vm.get('instance', '')}' is now {payload} (build finished/powered off).")
+            return 0
+        if "TMUX_ALIVE" in payload:
+            print(">>> Reconnected! Re-attaching to live 'rom-build' session...\n", flush=True)
+            continue
+        if "TMUX_POWEROFF" in payload:
+            print(f"\n>>> Build finished cleanly! Live session closed and VM '{vm.get('instance', '')}' is powering off.")
+            return 0
+        print(">>> Live 'rom-build' tmux session already finished while disconnected.")
+        return 0
 
 
 def check_build_slot(vm: dict) -> bool:
     """Refuse to replace an already running remote build (cleaning stale locks safely)."""
+    print(f">>> Checking active build status on '{vm.get('instance', 'VM')}'...", flush=True)
     state, _ = get_vm_state(vm)
     if state in ("TERMINATED", "STOPPED", "SUSPENDED"):
         return True
@@ -136,44 +198,45 @@ fi
     return True
 
 
+def _tar_exclude(tarinfo: tarfile.TarInfo) -> tarfile.TarInfo | None:
+    parts = set(Path(tarinfo.name).parts)
+    if "__pycache__" in parts or tarinfo.name.endswith((".pyc", ".pyo", ".DS_Store")):
+        return None
+    return tarinfo
+
+
 def sync_build_tools_to_vm(vm: dict) -> bool:
-    """Sync scripts/, configs/, patches/, and shared/ into ~/.gcp_farm."""
+    """Sync scripts/, configs/, patches/, and shared/ into ~/.gcp_farm via one compressed stream."""
     print(">>> Syncing build tools and configs to VM...", end="", flush=True)
-    vm_exec(
-        vm,
-        f"mkdir -p {REMOTE_FARM} && rm -rf {REMOTE_FARM}/scripts {REMOTE_FARM}/configs {REMOTE_FARM}/patches {REMOTE_FARM}/shared",
-        check=False, timeout=30,
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+        for folder in ("scripts", "configs", "patches", "shared"):
+            local = REPO_ROOT / folder
+            if local.is_dir():
+                tf.add(str(local), arcname=folder, filter=_tar_exclude)
+    payload_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+
+    cmd = (
+        f"mkdir -p {REMOTE_FARM} && "
+        f"rm -rf {REMOTE_FARM}/scripts {REMOTE_FARM}/configs {REMOTE_FARM}/patches {REMOTE_FARM}/shared && "
+        f"base64 -d | tar -xzf - --no-same-owner -C {REMOTE_FARM} && "
+        f"{{ [ -f {REMOTE_FARM}/scripts/upload.py ] && cp -f {REMOTE_FARM}/scripts/upload.py ~/upload.py || true; }} && "
+        f"{{ [ -f {REMOTE_FARM}/scripts/clean.py ] && cp -f {REMOTE_FARM}/scripts/clean.py ~/clean.py || true; }}"
     )
-    ok = True
-    for folder in ("scripts", "configs", "patches", "shared"):
-        local = REPO_ROOT / folder
-        if local.is_dir():
-            res = vm_push(vm, [local], f"{REMOTE_FARM}/", recursive=True)
-            if res.returncode != 0:
-                ok = False
-                print(f"\n>>> Warning: could not sync {folder}: {(res.stderr or res.stdout).strip()}")
-
-    for script_name in ("upload.py", "clean.py"):
-        local_f = REPO_ROOT / "scripts" / script_name
-        if local_f.is_file():
-            vm_push(vm, [local_f], f"~/{script_name}")
-
-    print(" Done." if ok else " Partial.", flush=True)
+    res = vm_exec(vm, cmd, check=False, timeout=60, stdin_data=payload_b64)
+    ok = res.returncode == 0
+    if not ok:
+        print(f" Failed.\n>>> Warning: could not sync build tools: {(res.stderr or res.stdout or '').strip()}")
+    else:
+        print(" Done.", flush=True)
     return ok
 
 
 def deploy_watchdog(vm: dict) -> bool:
-    """Upload idle_watchdog.sh and install/restart its systemd unit."""
+    """Install/update idle_watchdog.sh and its systemd unit in one SSH call."""
     if not ensure_vm_online(vm):
         return False
     script = REPO_ROOT / "scripts" / "idle_watchdog.sh"
-    if script.is_file():
-        print(">>> Updating idle-shutdown watchdog...", end="", flush=True)
-        res = vm_push(vm, [script], "/tmp/idle_watchdog.sh")
-        if res.returncode == 0:
-            vm_exec(vm, "sudo mv /tmp/idle_watchdog.sh /usr/local/bin/idle_watchdog.sh && sudo chmod +x /usr/local/bin/idle_watchdog.sh", check=False, timeout=30)
-        print(" Done.", flush=True)
-
     unit = """[Unit]
 Description=GCP Build Farm Auto-Idle Shutdown Watchdog (30 min)
 After=network.target
@@ -190,17 +253,30 @@ StandardError=journal
 WantedBy=multi-user.target
 """
     unit_b64 = base64.b64encode(unit.encode()).decode()
-    res = vm_exec(
-        vm,
+    print(">>> Updating idle-shutdown watchdog...", end="", flush=True)
+    parts: list[str] = []
+    if script.is_file():
+        script_b64 = base64.b64encode(script.read_bytes()).decode()
+        parts.append(
+            f"NEW_W=$(printf '%s' '{script_b64}' | base64 -d); "
+            "OLD_W=$(sudo cat /usr/local/bin/idle_watchdog.sh 2>/dev/null || true); "
+            "if [ \"$NEW_W\" != \"$OLD_W\" ]; then "
+            f"printf '%s' '{script_b64}' | base64 -d | sudo tee /usr/local/bin/idle_watchdog.sh >/dev/null && "
+            "sudo chmod +x /usr/local/bin/idle_watchdog.sh; fi"
+        )
+    parts.append(
+        "if ! systemctl is-active --quiet idle-shutdown.service 2>/dev/null || "
+        f"[ \"$(printf '%s' '{unit_b64}' | base64 -d)\" != \"$(cat /etc/systemd/system/idle-shutdown.service 2>/dev/null || true)\" ]; then "
         f"printf '%s' '{unit_b64}' | base64 -d | sudo tee /etc/systemd/system/idle-shutdown.service >/dev/null "
         "&& sudo systemctl daemon-reload && sudo systemctl enable --now idle-shutdown.service "
-        "&& sudo systemctl restart idle-shutdown.service",
-        check=False, timeout=60,
+        "&& sudo systemctl restart idle-shutdown.service; fi"
     )
+    res = vm_exec(vm, " && ".join(parts), check=False, timeout=60)
     if res.returncode == 0:
+        print(" Done.", flush=True)
         print(">>> Auto-Idle Shutdown Watchdog successfully active (30 min threshold).")
         return True
-    print(f">>> Warning: could not enable watchdog: {(res.stderr or res.stdout).strip()}")
+    print(f" Failed.\n>>> Warning: could not enable watchdog: {(res.stderr or res.stdout).strip()}")
     return False
 
 
@@ -263,7 +339,7 @@ tmux set-window-option -t rom-build window-status-format "" 2>/dev/null || true
 tmux set-option -t rom-build status-left "#[bg=colour39,fg=colour232,bold] ⚙ {build_label} #[bg=colour238,fg=colour255,bold] {detail_label} #[bg=colour235] " 2>/dev/null || true
 tmux rename-window {shlex.quote(win_label)} 2>/dev/null || true
 sudo touch /run/gcp-build-active 2>/dev/null || true
-sudo rm -f /run/gcp-build-shutdown-pending 2>/dev/null || true
+sudo rm -f /run/gcp-build-shutdown-pending /run/gcp-build-poweroff 2>/dev/null || true
 sudo mkdir -p {q_mp}
 sudo chown $(id -u):$(id -g) {q_mp} 2>/dev/null || true
 echo {q_mp} | sudo tee {q_mp}/.last_mount >/dev/null 2>&1 || true
@@ -274,6 +350,7 @@ for _b in recovery kernel linux port_rom; do
     fi
 done
 echo "BUILD_STATUS: RUNNING ($BUILD_VARIANT) - $(date)" | sudo tee {q_status} >/dev/null 2>&1 || true
+sudo chown $(id -u):$(id -g) {q_status} {q_target} {q_mp}/.last_mount 2>/dev/null || true
 
 for sw in {q_mp}/swapfile /swapfile; do
     if [ -f "$sw" ] && ! grep -q "$sw" /proc/swaps 2>/dev/null; then
@@ -320,8 +397,8 @@ fi
 if [ "$BUILD_EXIT" -eq 0 ]; then
     tmux set-option -t rom-build @build_icon "✓" 2>/dev/null || true
     tmux set-option -t rom-build status-left "#[bg=colour82,fg=colour232,bold] ✓ {build_label} #[bg=colour238,fg=colour255,bold] {detail_label} #[bg=colour235] " 2>/dev/null || true
-    GCP_META_STATUS="SUCCESS ($BUILD_VARIANT) - $(date)"
-    echo "BUILD_STATUS: $GCP_META_STATUS" > {q_status} 2>/dev/null || true
+    GCP_META_STATUS="SUCCESS ($BUILD_VARIANT) - $(date '+%Y-%m-%d %I:%M:%S %p %Z')"
+    echo "BUILD_STATUS: $GCP_META_STATUS" | sudo tee {q_status} >/dev/null 2>&1 || true
     [ -f "$HOME/.upload_links.log" ] && sudo cp -f "$HOME/.upload_links.log" "{mount_point}/.upload_links.log" 2>/dev/null || true
     echo -e '\\n\\033[1;32m============================================================\\033[0m'
     echo -e '\\033[1;32m [SUCCESS] Build and upload completed successfully!\\033[0m'
@@ -329,14 +406,14 @@ if [ "$BUILD_EXIT" -eq 0 ]; then
 else
     tmux set-option -t rom-build @build_icon "✗" 2>/dev/null || true
     tmux set-option -t rom-build status-left "#[bg=colour196,fg=colour255,bold] ✗ {build_label} #[bg=colour238,fg=colour255,bold] {detail_label} #[bg=colour235] " 2>/dev/null || true
-    GCP_META_STATUS="FAILED (Exit Code $BUILD_EXIT) - $(date)"
-    echo "BUILD_STATUS: $GCP_META_STATUS" > {q_status} 2>/dev/null || true
+    GCP_META_STATUS="FAILED (Exit Code $BUILD_EXIT) - $(date '+%Y-%m-%d %I:%M:%S %p %Z')"
+    echo "BUILD_STATUS: $GCP_META_STATUS" | sudo tee {q_status} >/dev/null 2>&1 || true
     mkdir -p {q_mp}/logs 2>/dev/null || true
     FAIL_LOG="{q_mp}/logs/build_failed_$(date +%Y%m%d_%H%M%S).log"
     cp -f {q_log} "{q_mp}/build.log.failed" 2>/dev/null || true
     cp -f {q_log} "$FAIL_LOG" 2>/dev/null || true
-    echo "FAILED_LOG: {mount_point}/build.log.failed" >> {q_status} 2>/dev/null || true
-    echo "FAILED_ARCHIVE: $FAIL_LOG" >> {q_status} 2>/dev/null || true
+    echo "FAILED_LOG: {mount_point}/build.log.failed" | sudo tee -a {q_status} >/dev/null 2>&1 || true
+    echo "FAILED_ARCHIVE: $FAIL_LOG" | sudo tee -a {q_status} >/dev/null 2>&1 || true
     [ -f "$HOME/.upload_links.log" ] && sudo cp -f "$HOME/.upload_links.log" "{mount_point}/.upload_links.log" 2>/dev/null || true
     echo -e '\\n\\033[1;31m============================================================\\033[0m'
     echo -e "\\033[1;31m [ERROR] Build stopped or failed with exit code $BUILD_EXIT!\\033[0m"
@@ -378,16 +455,33 @@ EOF_META
 
 sudo rm -f /run/gcp-build-active 2>/dev/null || true
 
+_vm_notify() {{
+    PYTHONPATH="$HOME/.gcp_farm:$HOME/.gcp_farm/scripts:/tmp:/tmp/scripts" timeout 15 python3 - "$1" "$2" <<'EOF_VM_NOTIFY' 2>/dev/null || true
+import sys
+from shared.notify import notify_vm_status
+notify_vm_status(sys.argv[1], reason=sys.argv[2])
+EOF_VM_NOTIFY
+}}
+
 if [ "$WRAPPER_SHUTDOWN" = 'true' ] && [ "$BUILD_EXIT" -eq 0 ]; then
     sudo rm -f /run/gcp-build-shutdown-pending 2>/dev/null || true
     echo -e '\\n\\033[1;33m>>> Build succeeded! Auto-shutdown requested: Powering off VM in 30 seconds...\\033[0m'
     echo -e '\\033[1;33m>>> Press any key to cancel shutdown and keep session open...\\033[0m'
     if read -t 30 -n 1 -s -r; then
         echo -e '\\n\\033[1;32m>>> Auto-shutdown cancelled by user. Session will remain open.\\033[0m'
+        sudo rm -f /run/gcp-build-poweroff 2>/dev/null || true
         date +%s | sudo tee /run/gcp-build-shutdown-pending >/dev/null 2>&1 || true
+        _vm_notify ONLINE "Auto-shutdown cancelled by user."
     else
-        echo -e '\\n>>> Powering off now.'
-        sudo poweroff || true
+        echo -e '\\n\\033[1;32m>>> Powering off VM cleanly and closing live session...\\033[0m'
+        _vm_notify POWERING_OFF "Build and upload finished cleanly; powering off VM."
+        date +%s | sudo tee /run/gcp-build-poweroff >/dev/null 2>&1 || true
+        if command -v systemd-run >/dev/null 2>&1; then
+            sudo systemd-run --no-block --on-active=2s /bin/sh -c 'systemctl poweroff --force || poweroff -f || shutdown -h now' >/dev/null 2>&1 || (nohup setsid sh -c 'sleep 2; sudo poweroff || sudo systemctl poweroff --force || true' >/dev/null 2>&1 </dev/null &)
+        else
+            nohup setsid sh -c 'sleep 2; sudo poweroff || sudo systemctl poweroff --force || true' >/dev/null 2>&1 </dev/null &
+        fi
+        sleep 0.2
         exit 0
     fi
 else
@@ -395,6 +489,9 @@ else
     echo ""
     if [ "$WRAPPER_SHUTDOWN" = 'true' ] && [ "$BUILD_EXIT" -ne 0 ]; then
         echo -e '\\033[1;33m>>> [NOTICE] Immediate power-off skipped because the build failed.\\033[0m'
+        _vm_notify ONLINE "Build failed; keeping VM online for log inspection (30-min idle watchdog active)."
+    elif [ "$WRAPPER_SHUTDOWN" != 'true' ]; then
+        _vm_notify ONLINE "Auto-shutdown disabled for this build."
     fi
     echo -e '\\033[1;36m>>> VM will remain alive and automatically power off after 30 minutes of idle.\\033[0m'
 fi
@@ -413,7 +510,11 @@ def _watch_failed_build_log(vm: dict, mount_point: str) -> None:
     deadline = time.monotonic() + 36 * 60 * 60
     saw_running = False
     while time.monotonic() < deadline:
+        wait_while_mac_locked()
         try:
+            state, _ = get_vm_state(vm)
+            if state in VM_SHUTDOWN_STATES:
+                return
             status = (vm_exec(vm, f"cat {status_file} 2>/dev/null || true", check=False, timeout=10).stdout or "").upper()
             if "BUILD_STATUS: RUNNING" in status:
                 saw_running = True
@@ -425,7 +526,7 @@ def _watch_failed_build_log(vm: dict, mount_point: str) -> None:
                 return
         except Exception:
             pass
-        time.sleep(3)
+        time.sleep(8)
 
 
 def _target_work_folder(target_type: str, name: str, version: str = "") -> str:
@@ -682,9 +783,10 @@ def dispatch_build(
         def _link_sync_watcher():
             from cli.infra.link import sync_links_from_vm
             while not stop_watcher.is_set():
-                stop_watcher.wait(10)
-                if stop_watcher.is_set():
+                if stop_watcher.wait(10):
                     break
+                if wait_while_mac_locked(stop_watcher):
+                    continue
                 try:
                     sync_links_from_vm(vm)
                 except Exception:
@@ -696,11 +798,14 @@ def dispatch_build(
         stop_watcher.set()
 
         def _post_detach_cleanup():
+            state, _ = get_vm_state(vm, refresh=True)
             try:
                 from cli.infra.link import sync_links_from_vm
                 sync_links_from_vm(vm)
             except Exception:
                 pass
+            if state in VM_SHUTDOWN_STATES:
+                return
             try:
                 from cli.infra.monitor import collect_build_status, write_metadata_build_status
                 b_data = collect_build_status(vm)

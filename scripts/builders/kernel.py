@@ -9,7 +9,7 @@ import subprocess
 import time
 from pathlib import Path
 
-from builders.common import banner, invoke_helper, run_command, shell_join, upload_artifacts
+from builders.common import announce_batch_start, announce_stage, banner, build_target_session, invoke_helper, run_command, shell_join, upload_artifacts
 
 KERNEL_FLAVOR_ALIASES = {
     "kernelsu": "ksu",
@@ -212,6 +212,7 @@ def build_standalone_kernel(
 
     _ensure_kernel_host_tools()
 
+    announce_stage("sync", f"Sync Kernel & Toolchains ({kernel_branch})")
     _sync_git_repo(clang_dir, kern_cfg["clang_url"], kern_cfg["clang_branch"],
                    label=f">>> Syncing Clang toolchain [{kern_cfg['clang_branch']}]")
     _sync_git_repo(gcc_dir, kern_cfg["gcc_url"], kern_cfg["gcc_branch"],
@@ -248,6 +249,7 @@ def build_standalone_kernel(
     }
 
     make_common = f"O={shlex.quote(str(kout_dir))} ARCH=arm64 LLVM=1 LLVM_IAS=1"
+    announce_stage("compile", f"Compile Kernel ({kernel_branch})")
     run_command(
         f"ccache -M 15G >/dev/null 2>&1 || true; clang --version | head -n 1 && make {make_common} {shlex.quote(defconfig)}",
         cwd=src_dir,
@@ -273,6 +275,7 @@ def build_standalone_kernel(
         raise FileNotFoundError(f"Kernel compile produced neither {image_gz} nor {image_gz_dtb}")
 
     shutil.rmtree(stage_dir, ignore_errors=True)
+    announce_stage("package", f"Package AnyKernel3 ({version})")
     shutil.copytree(
         ak3_dir, stage_dir,
         ignore=shutil.ignore_patterns(".git", ".github", "*.zip", "README.md", "zImage*"),
@@ -368,16 +371,37 @@ def run_cli(args, sf_upload: bool, gofile_upload: bool) -> tuple[list[str], list
             print(f"  - Upload {device} -> {device.upper()}/{ver_cfg['upload_subdir']}")
         return successes, failures, True
 
+    work_dir = Path(ver_cfg["work_dir"])
+    batch_items = [f"{f_cfg['name']} (A{version}) • {d}" for _, f_cfg in flavors for d in devices]
+    batch_total = len(batch_items)
+    if batch_total > 1:
+        announce_batch_start(
+            batch_items,
+            f"--kernel {args.kernel} --ver {version} --dev {', '.join(devices)}",
+            work_dir=work_dir,
+        )
+
+    batch_idx = 0
     for f_key, f_cfg in flavors:
         for device in devices:
+            batch_idx += 1
+            target_desc = f"--kernel {args.kernel} --ver {version} --dev {device} --kernel-flavor {f_key}"
+            label = f"{f_cfg['name']} A{version} - {device}"
             try:
-                build_standalone_kernel(
-                    Path(ver_cfg["work_dir"]), kern_cfg, ver_cfg, version, device,
-                    flavor_key=f_key, flavor_cfg=f_cfg, sf_upload=sf_upload, gofile_upload=gofile_upload,
-                )
-                successes.append(f"{f_cfg['name']} A{version} - {device}")
+                with build_target_session(
+                    target_desc,
+                    display_label=label,
+                    work_dir=work_dir,
+                    batch_index=batch_idx,
+                    batch_total=batch_total,
+                ):
+                    build_standalone_kernel(
+                        work_dir, kern_cfg, ver_cfg, version, device,
+                        flavor_key=f_key, flavor_cfg=f_cfg, sf_upload=sf_upload, gofile_upload=gofile_upload,
+                    )
+                successes.append(label)
             except Exception as exc:
-                failures.append(f"{f_cfg['name']} A{version} - {device} ({exc})")
+                failures.append(f"{label} ({exc})")
                 print(f"\n>>> [ERROR] Failed to build {f_cfg['name']} for {device}: {exc}", flush=True)
                 break
         if failures:

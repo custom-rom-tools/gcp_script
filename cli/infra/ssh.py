@@ -7,6 +7,8 @@ import os
 import re
 import socket
 import subprocess
+import sys
+import threading
 import time
 from pathlib import Path
 from typing import Iterable
@@ -25,6 +27,7 @@ from cli.infra.gcloud import (
 SSH_KEY = Path.home() / ".ssh" / "google_compute_engine"
 SSH_SOCK = "/tmp/gcp_rom_ssh_%h_%p_%r"
 _SSH_USER_CACHE: dict[str, str] = {}
+VM_SHUTDOWN_STATES = ("STOPPING", "TERMINATED", "STOPPED", "SUSPENDED")
 
 
 def restore_terminal_state() -> None:
@@ -71,7 +74,9 @@ def get_vm_state(vm: dict, refresh: bool = False) -> tuple[str, str]:
                     return "RUNNING", cached_ip
             elif cached_status in ("TERMINATED", "STOPPED", "SUSPENDED") and age < 90.0:
                 return cached_status, ""
-            elif age < 60.0:
+            elif cached_status != "UNKNOWN" and age < 60.0:
+                return cached_status, cached_ip
+            elif cached_status == "UNKNOWN" and age < 5.0:
                 return cached_status, cached_ip
 
     args = [
@@ -155,30 +160,86 @@ def _ssh_user(vm: dict | None = None) -> str:
     return fallback
 
 
-def _ssh_opts(batch_mode: bool = True) -> list[str]:
+def reset_ssh_control_sockets() -> None:
+    """Remove stale OpenSSH ControlMaster sockets (e.g., after Mac sleep / network change)."""
+    for sock in Path("/tmp").glob("gcp_rom_ssh_*"):
+        try:
+            sock.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def is_mac_screen_locked() -> bool:
+    """Return True on macOS when the user session / screen is locked."""
+    if sys.platform != "darwin":
+        return False
+    try:
+        out = subprocess.check_output(
+            ["ioreg", "-n", "Root", "-d1"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=2,
+        )
+        if '"IOConsoleLocked" = Yes' in out:
+            return True
+        if re.search(r'"CGSSessionScreenIsLocked"\s*=\s*(Yes|1|true)\b', out, re.I):
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def wait_while_mac_locked(stop_event: threading.Event | None = None, poll_secs: float = 1.5) -> bool:
+    """Pause locally with zero SSH/gcloud calls while macOS is locked; return True if lock waited."""
+    if not is_mac_screen_locked():
+        return False
+    while is_mac_screen_locked():
+        if stop_event is not None:
+            if stop_event.wait(poll_secs):
+                return True
+        else:
+            time.sleep(poll_secs)
+    # After unlock, drop any ControlMaster sockets from before lock/sleep
+    reset_ssh_control_sockets()
+    return True
+
+
+def _ssh_opts(batch_mode: bool = True, multiplex: bool = True) -> list[str]:
     opts = [
-        "-o", "ControlMaster=auto",
-        "-o", f"ControlPath={SSH_SOCK}",
-        "-o", "ControlPersist=15m",
         "-o", "StrictHostKeyChecking=no",
         "-o", "UserKnownHostsFile=/dev/null",
         "-o", "LogLevel=ERROR",
-        "-o", "ConnectTimeout=3",
+        "-o", "ConnectTimeout=5",
+        "-o", "ServerAliveInterval=5",
+        "-o", "ServerAliveCountMax=2",
+        "-o", "TCPKeepAlive=yes",
         "-i", str(SSH_KEY),
     ]
+    if multiplex:
+        opts = [
+            "-o", "ControlMaster=auto",
+            "-o", f"ControlPath={SSH_SOCK}",
+            "-o", "ControlPersist=15m",
+        ] + opts
     if batch_mode:
         opts += ["-o", "BatchMode=yes"]
     return opts
 
 
-def vm_exec(vm: dict, cmd_str: str, check: bool = True, timeout: int | None = None) -> subprocess.CompletedProcess:
+def vm_exec(
+    vm: dict,
+    cmd_str: str,
+    check: bool = True,
+    timeout: int | None = None,
+    stdin_data: str | None = None,
+) -> subprocess.CompletedProcess:
     """Run a non-interactive command on the VM with automatic gcloud fallback."""
     ip = get_vm_ip(vm)
     user = _ssh_user(vm)
     if ip and _ssh_identity_available():
         cmd = ["ssh", *_ssh_opts(), f"{user}@{ip}", cmd_str]
         try:
-            res = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=timeout)
+            res = subprocess.run(cmd, input=stdin_data, capture_output=True, text=True, check=False, timeout=timeout)
             if res.returncode == 0:
                 return res
             err_out = (res.stderr or "").lower()
@@ -198,7 +259,7 @@ def vm_exec(vm: dict, cmd_str: str, check: bool = True, timeout: int | None = No
         f"--command={cmd_str}",
     ] + gcloud_scope(vm)
     try:
-        return subprocess.run(gcloud_cmd, capture_output=True, text=True, check=check, timeout=timeout)
+        return subprocess.run(gcloud_cmd, input=stdin_data, capture_output=True, text=True, check=check, timeout=timeout)
     except subprocess.TimeoutExpired:
         if not check:
             return subprocess.CompletedProcess(
@@ -231,21 +292,91 @@ def vm_exec_stream(vm: dict, cmd_str: str, timeout: int | None = None) -> int:
         return 124
 
 
-def vm_exec_tty(vm: dict, cmd_str: str = "bash -l") -> int:
+def _run_tty_command(cmd: list[str], *, pause_on_mac_lock: bool = False) -> int:
+    """Run an interactive TTY command, cleanly detaching local SSH immediately if Mac locks."""
+    if not pause_on_mac_lock or sys.platform != "darwin":
+        return subprocess.run(cmd).returncode
+
+    proc = subprocess.Popen(cmd)
+    while True:
+        try:
+            rc = proc.wait(timeout=1.5)
+            return rc
+        except subprocess.TimeoutExpired:
+            if is_mac_screen_locked():
+                proc.terminate()
+                try:
+                    proc.wait(timeout=0.5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+                return 254
+        except KeyboardInterrupt:
+            if proc.poll() is not None:
+                return proc.returncode
+
+
+def vm_exec_tty(vm: dict, cmd_str: str = "bash -l", *, pause_on_mac_lock: bool = False) -> int:
     """Run an interactive PTY command on the VM and restore the local terminal."""
     ip = get_vm_ip(vm)
     user = _ssh_user(vm)
     try:
         if ip and _ssh_identity_available():
-            res = subprocess.run(["ssh", "-t", *_ssh_opts(batch_mode=False), f"{user}@{ip}", cmd_str])
-            if res.returncode == 0:
+            res_rc = _run_tty_command(
+                ["ssh", "-t", "-o", "IPQoS=lowdelay", *_ssh_opts(batch_mode=False, multiplex=False), f"{user}@{ip}", cmd_str],
+                pause_on_mac_lock=pause_on_mac_lock,
+            )
+            if res_rc == 0:
                 return 0
-            if res.returncode != 255:
-                return res.returncode
+            if res_rc == 254 or is_mac_screen_locked():
+                return 254
+            if res_rc != 255:
+                return res_rc
+            state, _ = get_vm_state(vm, refresh=True)
+            if state in VM_SHUTDOWN_STATES:
+                return 255
         gcloud_cmd = ["gcloud", "compute", "ssh", vm["instance"], f"--zone={vm['zone']}"] + gcloud_scope(vm) + ["--", "-t", cmd_str]
-        return subprocess.run(gcloud_cmd).returncode
+        return _run_tty_command(gcloud_cmd, pause_on_mac_lock=pause_on_mac_lock)
     finally:
         restore_terminal_state()
+
+
+def wait_for_ssh_reconnect(vm: dict, probe_cmd: str = "") -> tuple[str, str]:
+    """Wait for VM SSH recovery while respecting Mac screen lock and VM shutdowns.
+
+    Returns (status, payload):
+      - ("SHUTDOWN", vm_state) when VM is stopping/terminated/stopped/suspended
+      - ("RECONNECTED", probe_stdout) when SSH is reachable (and probe_cmd succeeded if given)
+      - ("CANCELLED", "") on KeyboardInterrupt
+    """
+    def _probe_ready() -> tuple[bool, str]:
+        if not probe_cmd:
+            return True, ""
+        chk = vm_exec(vm, probe_cmd, check=False, timeout=8)
+        return chk.returncode == 0, (chk.stdout or "").strip()
+
+    try:
+        while True:
+            wait_while_mac_locked()
+            try:
+                cached_ip = ip_cache_path(vm).read_text(encoding="utf-8").strip()
+            except OSError:
+                cached_ip = ""
+            if cached_ip and check_ssh_port(cached_ip, timeout=0.8):
+                ok, out = _probe_ready()
+                if ok:
+                    return "RECONNECTED", out
+
+            state, ip = get_vm_state(vm, refresh=True)
+            if state in VM_SHUTDOWN_STATES:
+                return "SHUTDOWN", state
+            if state == "RUNNING" and (not ip or check_ssh_port(ip, timeout=1.0)):
+                ok, out = _probe_ready()
+                if ok:
+                    return "RECONNECTED", out
+            time.sleep(2)
+    except KeyboardInterrupt:
+        return "CANCELLED", ""
 
 
 def vm_push(vm: dict, local_paths: Iterable[str | Path], remote_dir: str, recursive: bool = False) -> subprocess.CompletedProcess:

@@ -9,8 +9,10 @@ import time
 from pathlib import Path
 
 from builders.common import (
-    UploadQueue,
+    announce_batch_start,
+    announce_stage,
     banner,
+    build_target_session,
     clean_sources,
     clone_local_manifest,
     invoke_helper,
@@ -145,6 +147,7 @@ def _compile_recovery(
         commands.append(f"set +e; {vendorsetup}; set -e")
     commands.append(f"{{ {lunch_chain}; }}")
     targets = " ".join(shlex.quote(t) for t in build_target.split())
+    commands.append("echo '>>> [SOONG_FINAL_BUILD]'")
     commands.append(f"m -j{nproc} {targets}")
     run_command(shell_join(commands), cwd=work_dir, label=f">>> Compiling {build_target} ({lunch_targets[0]})", pty=True)
 
@@ -156,6 +159,8 @@ def build_recovery_flavor(
     *,
     sf_upload: bool,
     gofile_upload: bool,
+    batch_offset: int = 0,
+    batch_total: int = 1,
 ) -> tuple[list[str], list[str]]:
     work_dir = Path(rec_cfg["work_dir"])
     work_dir.mkdir(parents=True, exist_ok=True)
@@ -173,49 +178,56 @@ def build_recovery_flavor(
         f" Variant   : {variant}"
     )
 
-    for rel in (".repo/local_manifests", "device/realme/sm7125"):
-        shutil.rmtree(work_dir / rel, ignore_errors=True)
-    for path in work_dir.glob("device/realme/RMX*"):
-        shutil.rmtree(path, ignore_errors=True)
-
-    repo_init(work_dir, rec_cfg["base_manifest_url"], rec_cfg["base_manifest_branch"])
-    clone_local_manifest(work_dir, rec_cfg["device_manifest_url"], rec_cfg["device_manifest_branch"])
-    clean_sources(work_dir)
-    sync_sources(work_dir)
-    _ensure_qcom_dependencies(work_dir)
-    invoke_helper("patch.py", ["--target", "recovery", "--flavor", flavor, "--dev", "all"], work_dir)
-
     successes: list[str] = []
     failures: list[str] = []
-    uploads = UploadQueue() if len(devices) > 1 else None
-    for device in devices:
+    for dev_idx, device in enumerate(devices):
+        preset = None if dev_idx == 0 else {"init": "shared", "sync": "shared", "patch": "shared"}
+        target_desc = f"--recovery {flavor} --dev {device}"
         try:
-            _ensure_boardconfig_stub(work_dir, device)
-            out_dir = work_dir / "out" / "target" / "product" / device
-            if out_dir.is_dir():
-                for pattern in ("recovery.img", "recovery.zip", "OrangeFox*", "TWRP*"):
-                    for stale in out_dir.glob(pattern):
-                        if stale.is_file():
-                            stale.unlink()
-
-            lunch_targets = recovery_lunch_targets(rec_cfg, flavor, device, variant)
-            _compile_recovery(work_dir, flavor, device, build_target, lunch_targets)
-
-            if not _recovery_outputs(out_dir, flavor):
-                raise RuntimeError("no valid recovery image/zip was produced")
-
-            _rename_recovery_artifacts(work_dir, out_dir, flavor, device)
-            remote_subdir = f"{device.upper()}/{rec_cfg['upload_subdir']}"
-            if uploads is not None:
-                uploads.submit(
-                    device, work_dir, remote_subdir, device, "recovery",
-                    sf_upload=sf_upload, gofile_upload=gofile_upload,
-                )
-            elif not upload_artifacts(
-                work_dir, remote_subdir, device, "recovery",
-                sf_upload=sf_upload, gofile_upload=gofile_upload,
+            with build_target_session(
+                target_desc,
+                display_label=f"{rec_name} - {device}",
+                variant=variant,
+                work_dir=work_dir,
+                batch_index=batch_offset + dev_idx + 1,
+                batch_total=batch_total,
+                preset_stages=preset,
             ):
-                raise RuntimeError("upload failed")
+                if dev_idx == 0:
+                    for rel in (".repo/local_manifests", "device/realme/sm7125"):
+                        shutil.rmtree(work_dir / rel, ignore_errors=True)
+                    for path in work_dir.glob("device/realme/RMX*"):
+                        shutil.rmtree(path, ignore_errors=True)
+
+                    repo_init(work_dir, rec_cfg["base_manifest_url"], rec_cfg["base_manifest_branch"])
+                    clone_local_manifest(work_dir, rec_cfg["device_manifest_url"], rec_cfg["device_manifest_branch"])
+                    clean_sources(work_dir)
+                    sync_sources(work_dir)
+                    _ensure_qcom_dependencies(work_dir)
+                    invoke_helper("patch.py", ["--target", "recovery", "--flavor", flavor, "--dev", "all"], work_dir)
+
+                _ensure_boardconfig_stub(work_dir, device)
+                out_dir = work_dir / "out" / "target" / "product" / device
+                if out_dir.is_dir():
+                    for pattern in ("recovery.img", "recovery.zip", "OrangeFox*", "TWRP*"):
+                        for stale in out_dir.glob(pattern):
+                            if stale.is_file():
+                                stale.unlink()
+
+                lunch_targets = recovery_lunch_targets(rec_cfg, flavor, device, variant)
+                announce_stage("compile", f"Compile Recovery ({device})")
+                _compile_recovery(work_dir, flavor, device, build_target, lunch_targets)
+
+                if not _recovery_outputs(out_dir, flavor):
+                    raise RuntimeError("no valid recovery image/zip was produced")
+
+                _rename_recovery_artifacts(work_dir, out_dir, flavor, device)
+                remote_subdir = f"{device.upper()}/{rec_cfg['upload_subdir']}"
+                if not upload_artifacts(
+                    work_dir, remote_subdir, device, "recovery",
+                    sf_upload=sf_upload, gofile_upload=gofile_upload,
+                ):
+                    raise RuntimeError("upload failed")
 
             successes.append(device)
             print(f"\n>>> [SUCCESS] {rec_name} build succeeded for {device}!", flush=True)
@@ -224,10 +236,6 @@ def build_recovery_flavor(
             print(f"\n>>> [FAILED] {rec_name} for {device}: {exc}", flush=True)
             print(">>> Stopping device batch after the first failure; later devices were not started.", flush=True)
             break
-
-    if uploads is not None:
-        failures.extend(uploads.finish())
-        uploads.close()
 
     return successes, failures
 
@@ -245,11 +253,15 @@ def run_cli(args, sf_upload: bool, gofile_upload: bool) -> tuple[list[str], list
         print("Error: --dev is required for recovery builds.")
         return successes, failures, 2
 
+    plan = []
     for flavor in flavors:
         cfg = rec_data[flavor]
         devices = select_devices(cfg.get("devices", {}), args.dev)
         variant = args.variant or os.environ.get("BUILD_VARIANT") or cfg.get("default_variant", "eng")
-        if args.dry_run:
+        plan.append((flavor, cfg, devices, variant))
+
+    if args.dry_run:
+        for flavor, cfg, devices, variant in plan:
             banner(f"=== [DRY-RUN] Recovery Configuration Valid: {cfg['name']} ===")
             print(f" Devices : {devices}")
             print(f" Variant : {variant}")
@@ -257,10 +269,31 @@ def run_cli(args, sf_upload: bool, gofile_upload: bool) -> tuple[list[str], list
             print(f" Base    : {cfg['base_manifest_url']} [{cfg['base_manifest_branch']}]")
             for device in devices:
                 print(f"  - {device}: {', '.join(recovery_lunch_targets(cfg, flavor, device, variant))}")
-            continue
+        return successes, failures, True
 
+    batch_items = [f"{cfg['name']} • {d}" for _, cfg, devs, _ in plan for d in devs]
+    batch_total = len(batch_items)
+    if batch_total > 1:
+        first_flavor, first_cfg, first_devs, first_var = plan[0]
+        flav_sel = "all" if args.recovery.lower() == "all" else ",".join(f for f, _, _, _ in plan)
+        all_devs = list(dict.fromkeys(d for _, _, devs, _ in plan for d in devs))
+        announce_batch_start(
+            batch_items,
+            f"--recovery {flav_sel} --dev {','.join(all_devs)}",
+            variant=first_var,
+            work_dir=first_cfg["work_dir"],
+        )
+
+    offset = 0
+    for flavor, cfg, devices, variant in plan:
         os.environ["BUILD_VARIANT"] = variant
-        ok, failed = build_recovery_flavor(cfg, flavor, devices, sf_upload=sf_upload, gofile_upload=gofile_upload)
+        ok, failed = build_recovery_flavor(
+            cfg, flavor, devices, sf_upload=sf_upload, gofile_upload=gofile_upload,
+            batch_offset=offset, batch_total=batch_total,
+        )
+        offset += len(devices)
         successes.extend(f"{cfg['name']} - {d}" for d in ok)
         failures.extend(f"{cfg['name']} - {d}" for d in failed)
+        if failures:
+            break
     return successes, failures, None

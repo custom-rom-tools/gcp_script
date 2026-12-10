@@ -52,6 +52,7 @@ cat << 'EOF_WATCHDOG' > /usr/local/bin/idle_watchdog.sh
 #!/usr/bin/env bash
 IDLE_THRESHOLD_MINUTES=30
 CHECK_INTERVAL_SECONDS=60
+SSH_RECENT_ACTIVE_SECONDS=90
 STATUS_FILE="/run/idle_watchdog.status"
 LOG_TAG="idle-watchdog"
 
@@ -59,7 +60,7 @@ idle_count=0
 last_pending_id=""
 
 log_msg() {
-    echo "[$(date '+%Y-%m-%d %H:%M:%S')] $1"
+    echo "[$(date '+%Y-%m-%d %I:%M:%S %p')] $1"
     logger -t "$LOG_TAG" "$1" 2>/dev/null || true
 }
 
@@ -69,15 +70,18 @@ is_busy() {
         return 0
     fi
 
-    local build_procs
-    build_procs=$(pgrep -f '[s]oong_ui|[s]oong_build|[n]inja|[c]kati|[s]iso|[b]uild/soong/bin/m|[r]om_build\.sh|[g]cp_build_script|repo/main\.py|repo/repo|/usr/local/bin/repo|[u]pload\.py|[s]ignapk|[z]ipalign|[g]it-remote-https|[a]ria2c|[r]clone|[c]lang|[r]ustc|[j]avac|[j]ava|[k]otlinc|[m]etalava|[a]apt2|[s]oong_zip|/d8([[:space:]]|$)|/r8([[:space:]]|$)|/bin/mka' 2>/dev/null | wc -l)
+    local build_procs=0
+    local exact_procs pattern_procs
+    exact_procs=$(pgrep -x 'soong_ui|soong_build|ninja|ckati|siso|m|mka|repo|aria2c|rclone|clang|clang++|ld.lld|lld|gcc|g++|make|rustc|javac|java|kotlinc|metalava|aapt2|soong_zip|signapk|zipalign|git|git-remote-http|git-remote-https|rsync|scp|sftp|curl|wget|tar|zip|unzip|7z|7za|xz|zstd|gzip|pigz|mb2|rpmbuild|debootstrap|mksquashfs|dtc|mkbootimg' 2>/dev/null | wc -l)
+    pattern_procs=$(pgrep -f '[r]om_build\.sh|[g]cp_build_script|/tmp/gcp_build_runner\.sh|scripts/build\.py|build/soong/bin/m|repo/main\.py|repo/repo|/usr/local/bin/repo|[u]pload\.py|hadk' 2>/dev/null | wc -l)
+    build_procs=$((exact_procs + pattern_procs))
     if [ "$build_procs" -gt 0 ]; then
-        echo "BUILD_ACTIVE ($build_procs build processes running)"
+        echo "BUILD_ACTIVE ($build_procs build/transfer processes running)"
         return 0
     fi
 
     local active_ssh_sockets
-    active_ssh_sockets=$(ss -t state established '( sport = :22 )' 2>/dev/null | grep -v 'Local Address' | grep -v '127.0.0.1' | grep -v '::1' | wc -l)
+    active_ssh_sockets=$(ss -H -t state established '( sport = :22 )' 2>/dev/null | grep -vE '127\.0\.0\.1|::1' | wc -l)
 
     if [ "$active_ssh_sockets" -gt 0 ]; then
         local now
@@ -97,9 +101,8 @@ is_busy() {
             fi
         done
 
-        if [ "$found_pts" -eq 1 ] && [ "$min_idle_sec" -lt $((IDLE_THRESHOLD_MINUTES * 60)) ]; then
-            local idle_min=$((min_idle_sec / 60))
-            echo "SSH_ACTIVE ($active_ssh_sockets socket(s), active ${idle_min}m ago)"
+        if [ "$found_pts" -eq 1 ] && [ "$min_idle_sec" -lt "$SSH_RECENT_ACTIVE_SECONDS" ]; then
+            echo "SSH_ACTIVE ($active_ssh_sockets socket(s), input ${min_idle_sec}s ago)"
             return 0
         fi
     fi
@@ -139,6 +142,13 @@ while true; do
             log_msg "Idle threshold reached (${IDLE_THRESHOLD_MINUTES}m). Powering off VM to pause compute billing..."
             echo "SHUTTING_DOWN: Idle for ${IDLE_THRESHOLD_MINUTES} minutes" > "$STATUS_FILE" 2>/dev/null || true
             wall ">>> GCP Auto-Idle Watchdog: Instance idle for ${IDLE_THRESHOLD_MINUTES} minutes. Powering down to pause compute billing..." 2>/dev/null || true
+            for _notify_py in /home/*/.gcp_farm/shared/notify.py /root/.gcp_farm/shared/notify.py; do
+                if [ -f "$_notify_py" ]; then
+                    PYTHONPATH="$(dirname "$(dirname "$_notify_py")")" timeout 15 python3 "$_notify_py" \
+                        --message "Auto-Idle Watchdog: VM $(hostname) was idle for ${IDLE_THRESHOLD_MINUTES} minutes and is powering off to stop billing." >/dev/null 2>&1 || true
+                    break
+                fi
+            done
             sync
             systemctl poweroff --force --force 2>/dev/null || /sbin/poweroff -f 2>/dev/null || shutdown -h now 2>/dev/null || true
             exit 0
@@ -267,11 +277,14 @@ awk -v mode="$MODE" -v now_t="$now_t" -v rx="$rx" -v tx="$tx" \
 EOF_NETSPEED
 chmod +x /usr/local/bin/vm_net_speed.sh
 
-if ! grep -q "GCP-TMUX-STYLE-V17" /etc/tmux.conf 2>/dev/null; then
+if ! grep -q "GCP-TMUX-STYLE-V18" /etc/tmux.conf 2>/dev/null; then
   sed -i '/# GCP Build Farm:/,$d;/# GCP-TMUX-STYLE-V/,$d' /etc/tmux.conf 2>/dev/null || true
   cat << 'EOF_TMUX' >> /etc/tmux.conf
 
-# GCP-TMUX-STYLE-V17: high-contrast dark footer, 1s refresh, CPU/RAM/Swap/Net monitor, dynamic build pills & shortcuts
+# GCP-TMUX-STYLE-V18: low-latency SSH scrolling, 3s refresh, CPU/RAM/Swap/Net monitor, dynamic build pills & shortcuts
+set -sg escape-time 10
+set -g repeat-time 250
+set -g focus-events off
 set -g mouse on
 set -g set-clipboard on
 bind-key m set-option -g mouse \; display-message "Mouse scroll #{?mouse,ON,OFF}"
@@ -283,22 +296,26 @@ bind-key -T copy-mode-vi q send-keys -X cancel
 bind-key -T copy-mode q send-keys -X cancel
 bind-key -T copy-mode-vi Enter send-keys -X cancel
 bind-key -T copy-mode Enter send-keys -X cancel
-bind-key -T copy-mode-vi WheelUpPane send-keys -X -N 5 scroll-up
-bind-key -T copy-mode WheelUpPane send-keys -X -N 5 scroll-up
-bind-key -T copy-mode-vi WheelDownPane send-keys -X -N 5 scroll-down
-bind-key -T copy-mode WheelDownPane send-keys -X -N 5 scroll-down
+bind-key -T copy-mode-vi WheelUpPane send-keys -X -N 2 scroll-up
+bind-key -T copy-mode WheelUpPane send-keys -X -N 2 scroll-up
+bind-key -T copy-mode-vi WheelDownPane send-keys -X -N 2 scroll-down
+bind-key -T copy-mode WheelDownPane send-keys -X -N 2 scroll-down
+bind-key -T copy-mode-vi S-WheelUpPane send-keys -X halfpage-up
+bind-key -T copy-mode S-WheelUpPane send-keys -X halfpage-up
+bind-key -T copy-mode-vi S-WheelDownPane send-keys -X halfpage-down
+bind-key -T copy-mode S-WheelDownPane send-keys -X halfpage-down
 bind-key -T copy-mode-vi MouseDragEnd1Pane send-keys -X copy-pipe-and-cancel
 bind-key -T copy-mode MouseDragEnd1Pane send-keys -X copy-pipe-and-cancel
 set -g mode-style "bg=colour214,fg=colour232,bold"
-set -g history-limit 50000
-set -g status-interval 1
+set -g history-limit 20000
+set -g status-interval 3
 set -g status-style "bg=colour235,fg=colour252"
 set -g status-left-length 65
 set -g status-left "#[bg=colour39,fg=colour232,bold] #{?@build_icon,#{@build_icon},⚙} #{?@build_label,#{@build_label},BUILD} #[bg=colour238,fg=colour255,bold] #{?@build_detail,#{@build_detail},#W} #[bg=colour235] "
 set -g window-status-current-format ""
 set -g window-status-format ""
 set -g status-right-length 180
-set -g status-right "#[fg=colour245]Detach #[fg=colour82,bold]Ctrl+b d #[fg=colour242]| #(/usr/local/bin/vm_net_speed.sh --tmux) #[fg=colour242]| #[fg=colour117]#h #[fg=colour252]%H:%M %d-%b "
+set -g status-right "#[fg=colour245]Detach #[fg=colour82,bold]Ctrl+b d #[fg=colour242]| #(/usr/local/bin/vm_net_speed.sh --tmux) #[fg=colour242]| #[fg=colour117]#h #[fg=colour252]%I:%M %p %d-%b "
 EOF_TMUX
 fi
 systemctl restart idle-shutdown.service 2>/dev/null || true

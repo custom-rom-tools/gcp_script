@@ -34,7 +34,7 @@ for _p in (
         sys.path.append(_p)
 
 from builders.common import banner, env_truthy, get_new_upload_links, get_recorded_upload_links, load_env  # noqa: E402
-from shared.notify import notify_build_result, notify_build_start  # noqa: E402
+from shared.notify import notify_batch_summary, notify_build_result, notify_vm_status  # noqa: E402
 from builders.kernel import run_cli as run_kernel_cli  # noqa: E402
 from builders.linux import run_cli as run_linux_cli  # noqa: E402
 from builders.port_rom import run_cli as run_port_rom_cli  # noqa: E402
@@ -111,9 +111,31 @@ def report_summary(successes: list[str], failures: list[str], upload_links: list
     return 1 if failures else 0
 
 
-def maybe_shutdown(failures: list[str], args: argparse.Namespace) -> None:
-    if failures or args.no_shutdown or not env_truthy("DEFAULT_AUTO_SHUTDOWN", True):
+def maybe_shutdown(failures: list[str], args: argparse.Namespace, *, duration_secs: float | None = None) -> None:
+    # When launched inside runner_script, WRAPPER_SHUTDOWN controls poweroff + VM status alert
+    # after metadata & upload logs finish and the 30-second cancel window expires.
+    if "WRAPPER_SHUTDOWN" in os.environ:
         return
+    if failures:
+        notify_vm_status(
+            "ONLINE",
+            reason="Build failed; keeping VM online for log inspection (30-min idle watchdog active).",
+            duration_secs=duration_secs,
+        )
+        return
+    if args.no_shutdown or not env_truthy("DEFAULT_AUTO_SHUTDOWN", True):
+        why = "--no-shutdown flag passed" if args.no_shutdown else "DEFAULT_AUTO_SHUTDOWN is disabled"
+        notify_vm_status(
+            "ONLINE",
+            reason=f"Auto-shutdown skipped ({why}). Remember to stop VM when finished.",
+            duration_secs=duration_secs,
+        )
+        return
+    notify_vm_status(
+        "POWERING_OFF",
+        reason="Build and upload finished cleanly; powering off VM in 10s.",
+        duration_secs=duration_secs,
+    )
     print("\nAuto-shutdown enabled: Powering down VM in 10 seconds to stop billing...", flush=True)
     time.sleep(10)
     subprocess.run(["sudo", "poweroff"], check=False)
@@ -134,12 +156,20 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     os.environ["GCP_FARM_NOTIFY_HANDLED"] = "1"
+    os.environ["GCP_BUILD_DRY_RUN"] = "1" if args.dry_run else "0"
+    os.environ.pop("GCP_FARM_PER_TARGET_NOTIFY", None)
+    os.environ.pop("GCP_FARM_BATCH_TOTAL", None)
     flag, runner_fn = selected[0]
     target_desc = f"--{flag.replace('_', '-')} {getattr(args, flag)}"
+    if args.ver:
+        target_desc += f" --ver {args.ver}"
     if args.dev:
         target_desc += f" --dev {args.dev}"
-    if not args.dry_run:
-        notify_build_start(target_desc)
+    if "WRAPPER_SHUTDOWN" in os.environ:
+        auto_shut = (not args.no_shutdown) and env_truthy("WRAPPER_SHUTDOWN", False)
+    else:
+        auto_shut = (not args.no_shutdown) and env_truthy("DEFAULT_AUTO_SHUTDOWN", True)
+    os.environ["GCP_BUILD_AUTO_SHUTDOWN"] = "1" if auto_shut else "0"
 
     try:
         successes, failures, status = runner_fn(args, sf_upload, gofile_upload)
@@ -157,17 +187,23 @@ def main(argv: list[str] | None = None) -> int:
         print(f"\n>>> [ERROR] {exc}")
         failures.append(str(exc))
 
+    elapsed = time.monotonic() - start_ts
     new_links = get_new_upload_links(initial_links)
     rc = report_summary(successes, failures, upload_links=new_links)
     if not args.dry_run:
-        notify_build_result(
-            successes,
-            failures,
-            upload_links=new_links,
-            duration_secs=time.monotonic() - start_ts,
-            target_desc=target_desc,
-        )
-        maybe_shutdown(failures, args)
+        per_target = env_truthy("GCP_FARM_PER_TARGET_NOTIFY", False)
+        batch_total = int(os.environ.get("GCP_FARM_BATCH_TOTAL", "1") or "1")
+        if per_target and batch_total > 1:
+            notify_batch_summary(successes, failures, upload_links=new_links, duration_secs=elapsed)
+        elif not per_target:
+            notify_build_result(
+                successes,
+                failures,
+                upload_links=new_links,
+                duration_secs=elapsed,
+                target_desc=target_desc,
+            )
+        maybe_shutdown(failures, args, duration_secs=elapsed)
     return rc
 
 

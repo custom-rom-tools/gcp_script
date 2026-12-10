@@ -11,8 +11,10 @@ import zipfile
 from pathlib import Path
 
 from builders.common import (
-    UploadQueue,
+    announce_batch_start,
+    announce_stage,
     banner,
+    build_target_session,
     clean_sources,
     clone_local_manifest,
     invoke_helper,
@@ -130,7 +132,7 @@ def _compile_linux(
         f"{{ {lunch_chain}; }}",
     ]
     run_command(
-        shell_join([*env_cmds, f"m -j{nproc} {target_args}"]),
+        shell_join([*env_cmds, "echo '>>> [SOONG_FINAL_BUILD]'", f"m -j{nproc} {target_args}"]),
         cwd=work_dir,
         label=f">>> Compiling {linux_cfg['name']} ({target_args}) [{lunch_targets[0]}]",
         pty=True,
@@ -205,6 +207,8 @@ def build_linux(
     *,
     sf_upload: bool,
     gofile_upload: bool,
+    batch_offset: int = 0,
+    batch_total: int = 1,
 ) -> tuple[list[str], list[str]]:
     """Sync, patch, compile, package, and upload a Halium or Hybris Linux Mobile OS build."""
     work_dir = Path(linux_cfg["work_dir"])
@@ -220,51 +224,59 @@ def build_linux(
         f" Variant   : {variant}"
     )
 
-    for rel in (".repo/local_manifests", "device/realme/sm7125", "device/realme/sm7125-common"):
-        shutil.rmtree(work_dir / rel, ignore_errors=True)
-    for path in work_dir.glob("device/realme/RMX*"):
-        shutil.rmtree(path, ignore_errors=True)
-
-    repo_init(work_dir, linux_cfg["base_manifest_url"], linux_cfg["base_manifest_branch"], git_lfs=True)
-    clone_local_manifest(work_dir, linux_cfg["device_manifest_url"], linux_cfg["device_manifest_branch"])
-    clean_sources(work_dir)
-    sync_sources(work_dir)
-    _apply_hybris_patches(work_dir, linux_cfg)
-    invoke_helper("patch.py", ["--target", "linux", "--flavor", linux_key, "--dev", "all"], work_dir)
-
     successes: list[str] = []
     failures: list[str] = []
-    uploads = UploadQueue() if len(devices) > 1 else None
-    for device in devices:
+    for dev_idx, device in enumerate(devices):
+        preset = None if dev_idx == 0 else {"init": "shared", "sync": "shared", "patch": "shared"}
+        target_desc = f"--linux {linux_key} --dev {device}"
         try:
-            _check_linux_kernel_config(work_dir, linux_cfg, device)
-            out_dir = work_dir / "out" / "target" / "product" / device
-            if out_dir.is_dir():
-                for stale_img in LINUX_IMAGES:
-                    candidate = out_dir / stale_img
-                    if candidate.is_file():
-                        candidate.unlink()
-                prefix = linux_cfg.get("archive_prefix") or ""
-                if prefix:
-                    for stale_zip in out_dir.glob(f"{prefix}-{device.upper()}-*.zip*"):
-                        if stale_zip.is_file():
-                            stale_zip.unlink()
-
-            lunch_targets = linux_lunch_targets(linux_cfg, device, variant)
-            _compile_linux(work_dir, linux_cfg, lunch_targets)
-            bundle = _package_linux_artifacts(work_dir, linux_cfg, device)
-
-            remote_subdir = f"{device.upper()}/{linux_cfg['upload_subdir']}"
-            if uploads is not None:
-                uploads.submit(
-                    device, work_dir, remote_subdir, device, "linux",
-                    sf_upload=sf_upload, gofile_upload=gofile_upload, artifact_path=bundle,
-                )
-            elif not upload_artifacts(
-                work_dir, remote_subdir, device, "linux",
-                sf_upload=sf_upload, gofile_upload=gofile_upload, artifact_path=bundle,
+            with build_target_session(
+                target_desc,
+                display_label=f"{linux_name} - {device}",
+                variant=variant,
+                work_dir=work_dir,
+                batch_index=batch_offset + dev_idx + 1,
+                batch_total=batch_total,
+                preset_stages=preset,
             ):
-                raise RuntimeError("upload failed")
+                if dev_idx == 0:
+                    for rel in (".repo/local_manifests", "device/realme/sm7125", "device/realme/sm7125-common"):
+                        shutil.rmtree(work_dir / rel, ignore_errors=True)
+                    for path in work_dir.glob("device/realme/RMX*"):
+                        shutil.rmtree(path, ignore_errors=True)
+
+                    repo_init(work_dir, linux_cfg["base_manifest_url"], linux_cfg["base_manifest_branch"], git_lfs=True)
+                    clone_local_manifest(work_dir, linux_cfg["device_manifest_url"], linux_cfg["device_manifest_branch"])
+                    clean_sources(work_dir)
+                    sync_sources(work_dir)
+                    _apply_hybris_patches(work_dir, linux_cfg)
+                    invoke_helper("patch.py", ["--target", "linux", "--flavor", linux_key, "--dev", "all"], work_dir)
+
+                _check_linux_kernel_config(work_dir, linux_cfg, device)
+                out_dir = work_dir / "out" / "target" / "product" / device
+                if out_dir.is_dir():
+                    for stale_img in LINUX_IMAGES:
+                        candidate = out_dir / stale_img
+                        if candidate.is_file():
+                            candidate.unlink()
+                    prefix = linux_cfg.get("archive_prefix") or ""
+                    if prefix:
+                        for stale_zip in out_dir.glob(f"{prefix}-{device.upper()}-*.zip*"):
+                            if stale_zip.is_file():
+                                stale_zip.unlink()
+
+                lunch_targets = linux_lunch_targets(linux_cfg, device, variant)
+                announce_stage("compile", f"Compile Linux OS ({device})")
+                _compile_linux(work_dir, linux_cfg, lunch_targets)
+                announce_stage("package", f"Package Linux Archive ({device})")
+                bundle = _package_linux_artifacts(work_dir, linux_cfg, device)
+
+                remote_subdir = f"{device.upper()}/{linux_cfg['upload_subdir']}"
+                if not upload_artifacts(
+                    work_dir, remote_subdir, device, "linux",
+                    sf_upload=sf_upload, gofile_upload=gofile_upload, artifact_path=bundle,
+                ):
+                    raise RuntimeError("upload failed")
 
             successes.append(device)
             print(f"\n>>> [SUCCESS] {linux_name} build succeeded for {device}!", flush=True)
@@ -273,10 +285,6 @@ def build_linux(
             print(f"\n>>> [FAILED] {linux_name} for {device}: {exc}", flush=True)
             print(">>> Stopping device batch after the first failure; later devices were not started.", flush=True)
             break
-
-    if uploads is not None:
-        failures.extend(uploads.finish())
-        uploads.close()
 
     return successes, failures
 
@@ -297,18 +305,41 @@ def run_cli(args, sf_upload: bool, gofile_upload: bool) -> tuple[list[str], list
             for item in target_arg.split(",") if item.strip()
         ]
 
+    plan = []
     for l_key in linux_keys:
         cfg = linux_data[l_key]
         devices = select_devices(cfg.get("devices", {}), args.dev)
         variant = args.variant or os.environ.get("BUILD_VARIANT") or cfg.get("default_variant", "userdebug")
-        if args.dry_run:
-            dry_run_linux(cfg, l_key, devices, variant)
-            continue
+        plan.append((l_key, cfg, devices, variant))
 
+    if args.dry_run:
+        for l_key, cfg, devices, variant in plan:
+            dry_run_linux(cfg, l_key, devices, variant)
+        return successes, failures, True
+
+    batch_items = [f"{cfg['name']} • {d}" for _, cfg, devs, _ in plan for d in devs]
+    batch_total = len(batch_items)
+    if batch_total > 1:
+        first_key, first_cfg, first_devs, first_var = plan[0]
+        os_sel = "all" if target_arg.lower() == "all" else ",".join(k for k, _, _, _ in plan)
+        all_devs = list(dict.fromkeys(d for _, _, devs, _ in plan for d in devs))
+        announce_batch_start(
+            batch_items,
+            f"--linux {os_sel} --dev {','.join(all_devs)}",
+            variant=first_var,
+            work_dir=first_cfg["work_dir"],
+        )
+
+    offset = 0
+    for l_key, cfg, devices, variant in plan:
         os.environ["BUILD_VARIANT"] = variant
-        ok, failed = build_linux(cfg, l_key, devices, variant, sf_upload=sf_upload, gofile_upload=gofile_upload)
+        ok, failed = build_linux(
+            cfg, l_key, devices, variant, sf_upload=sf_upload, gofile_upload=gofile_upload,
+            batch_offset=offset, batch_total=batch_total,
+        )
+        offset += len(devices)
         successes.extend(f"{cfg['name']} - {d}" for d in ok)
         failures.extend(f"{cfg['name']} - {d}" for d in failed)
         if failures:
             break
-    return successes, failures, bool(args.dry_run)
+    return successes, failures, False

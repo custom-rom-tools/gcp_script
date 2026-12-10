@@ -10,15 +10,15 @@ from pathlib import Path
 
 from cli.infra.gcloud import REPO_ROOT
 from cli.infra.ssh import is_vm_running, vm_exec, vm_exec_stream, vm_push
+from shared.config import load_config
 
-TZ_ALIASES = {
-    "ist": "Asia/Kolkata", "india": "Asia/Kolkata", "kolkata": "Asia/Kolkata", "calcutta": "Asia/Kolkata",
-    "utc": "UTC", "gmt": "UTC", "est": "America/New_York", "edt": "America/New_York",
-    "pst": "America/Los_Angeles", "pdt": "America/Los_Angeles", "cet": "Europe/Berlin",
-    "cest": "Europe/Berlin", "bst": "Europe/London", "london": "Europe/London",
-    "uk": "Europe/London", "jst": "Asia/Tokyo", "tokyo": "Asia/Tokyo", "japan": "Asia/Tokyo",
-    "sgt": "Asia/Singapore", "singapore": "Asia/Singapore",
-}
+
+def default_timezone() -> str:
+    return os.environ.get("DEFAULT_TIMEZONE", "").strip() or load_config("vm_preset")["default_timezone"]
+
+
+def get_timezone_presets() -> list[dict]:
+    return list(load_config("vm_preset")["timezones"])
 
 
 def upload_env_file(vm: dict, local_path: str = ".env") -> bool:
@@ -131,7 +131,7 @@ def get_vm_timezone(vm: dict) -> tuple[str, str]:
         vm,
         "printf '%s\\n' \"$(timedatectl show -p Timezone --value 2>/dev/null "
         "|| cat /etc/timezone 2>/dev/null || echo Unknown)\" "
-        "\"$(date '+%Y-%m-%d %H:%M:%S %Z (%z)')\"",
+        "\"$(date '+%Y-%m-%d %I:%M:%S %p %Z (%z)')\"",
         check=False, timeout=20,
     )
     lines = (res.stdout or "").replace("\r", "").splitlines()
@@ -139,14 +139,15 @@ def get_vm_timezone(vm: dict) -> tuple[str, str]:
 
 
 def normalize_timezone(tz: str) -> str:
-    return TZ_ALIASES.get((tz or "").strip().lower(), (tz or "").strip())
+    aliases = load_config("vm_preset").get("tz_aliases", {})
+    return aliases.get((tz or "").strip().lower(), (tz or "").strip())
 
 
-def set_vm_timezone(vm: dict, tz: str = "Asia/Kolkata") -> bool:
+def set_vm_timezone(vm: dict, tz: str = "") -> bool:
     if not is_vm_running(vm):
         print(">>> Error: Target VM is offline.")
         return False
-    target = normalize_timezone(tz)
+    target = normalize_timezone(tz or default_timezone())
     if not target:
         print(">>> Error: No timezone specified.")
         return False
@@ -194,18 +195,6 @@ def deploy_watchdog(vm: dict) -> bool:
     return _deploy(vm)
 
 
-def _github_fallback_cmd() -> str:
-    base = "https://raw.githubusercontent.com/custom-rom-tools/gcp_script/main/scripts"
-    return (
-        f"curl -fsSL {base}/setup_host.sh -o ~/setup_host.sh && "
-        f"curl -fsSL {base}/upload.py -o ~/upload.py && "
-        f"curl -fsSL {base}/idle_watchdog.sh -o ~/idle_watchdog.sh && "
-        f"curl -fsSL {base}/host/vm_net_speed.sh -o ~/vm_net_speed.sh && "
-        f"curl -fsSL {base}/host/tmux.conf -o ~/tmux.conf && "
-        "chmod +x ~/setup_host.sh ~/upload.py ~/idle_watchdog.sh ~/vm_net_speed.sh && bash ~/setup_host.sh"
-    )
-
-
 def setup_environment(vm: dict) -> bool:
     """Install Android build packages, ccache, watchdog and tmux UI on the VM."""
     from cli.infra.vm import ensure_vm_online
@@ -220,20 +209,21 @@ def setup_environment(vm: dict) -> bool:
         REPO_ROOT / "scripts" / "host" / "vm_net_speed.sh",
         REPO_ROOT / "scripts" / "host" / "tmux.conf",
     ]
+    missing = [str(p) for p in local_assets if not p.is_file()]
+    if missing:
+        print(f">>> Error: Missing local host setup script(s): {', '.join(missing)}")
+        return False
     print(">>> Running host setup script on VM (streaming live progress)...\n", flush=True)
-    if all(p.is_file() for p in local_assets):
-        print(">>> Syncing host setup scripts to VM...", flush=True)
-        push = vm_push(vm, local_assets, "~/")
-        if push.returncode == 0:
-            rc = vm_exec_stream(
-                vm,
-                "chmod +x ~/setup_host.sh ~/upload.py ~/idle_watchdog.sh ~/vm_net_speed.sh && bash ~/setup_host.sh",
-                timeout=900,
-            )
-        else:
-            rc = vm_exec_stream(vm, _github_fallback_cmd(), timeout=900)
-    else:
-        rc = vm_exec_stream(vm, _github_fallback_cmd(), timeout=900)
+    print(">>> Syncing host setup scripts to VM...", flush=True)
+    push = vm_push(vm, local_assets, "~/")
+    if push.returncode != 0:
+        print(f">>> Error: Failed to copy host setup scripts to VM: {(push.stderr or push.stdout or '').strip()}")
+        return False
+    rc = vm_exec_stream(
+        vm,
+        "chmod +x ~/setup_host.sh ~/upload.py ~/idle_watchdog.sh ~/vm_net_speed.sh && bash ~/setup_host.sh",
+        timeout=900,
+    )
 
     if rc != 0:
         print(f"\n>>> Host setup error (exit {rc}).")

@@ -263,7 +263,13 @@ def submenu_disk_manager(vm: dict) -> None:
     while True:
         clear_screen()
         print_header("DISK MANAGEMENT (STORAGE)", f"VM: {vm['instance']} ({vm['zone']})")
-        print_disk_tables(vm, refresh=refresh)
+        print(f" {CYAN}Querying project & VM disks...{NC}\n", flush=True)
+        list_disks(vm, refresh=refresh)
+        get_attached_disks(vm)
+        get_mount_info(vm, refresh=refresh)
+        clear_screen()
+        print_header("DISK MANAGEMENT (STORAGE)", f"VM: {vm['instance']} ({vm['zone']})")
+        print_disk_tables(vm, refresh=False)
         refresh = False
         print()
         rom_p, gen_p, rec_p, kern_p = DISK_PRESETS["rom"], DISK_PRESETS["general"], DISK_PRESETS["recovery"], DISK_PRESETS["kernel"]

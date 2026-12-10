@@ -7,7 +7,7 @@ import os
 import sys
 
 from cli.infra.disk import resolve_build_disk
-from cli.infra.runner import check_build_slot, dispatch_build
+from cli.infra.runner import dispatch_build
 from cli.ui.prompts import (
     BOLD, CYAN, DIM, GREEN, NC, RED,
     clear_screen, pause, print_divider, print_header,
@@ -98,10 +98,6 @@ def prompt_port_rom_inputs(
 
 
 def _run_port_rom_build(vm: dict, oem_key: str, oem_cfg: dict, device: str) -> None:
-    clear_screen()
-    if not check_build_slot(vm):
-        pause()
-        return
     dev_cfg = oem_cfg.get("devices", {}).get(device, {})
     inputs = prompt_port_rom_inputs(oem_cfg["name"], oem_cfg, dev_cfg.get("default_base_rom", "evolution"))
     if inputs is None:
@@ -191,14 +187,14 @@ def runner_spec(
 
 def run_cli(vm: dict, add_upload_args, dispatch_options, forced_oem: str = "") -> None:
     oem_data = load_config("port_rom")
-    default_oem = next(iter(oem_data), "oxygenos")
+    default_oem = next(iter(oem_data), "")
     all_oems = ", ".join(oem_data)
-
-    default_dev = DEVICE_ORDER[0] if DEVICE_ORDER else "RMX2170"
+    def_devs = list((oem_data.get(default_oem) or {}).get("devices", {}).keys())
+    default_dev = def_devs[0] if def_devs else (DEVICE_ORDER[0] if DEVICE_ORDER else "")
 
     parser = argparse.ArgumentParser(prog="./gcp_menu.sh port-rom")
     parser.add_argument("--rom", "--oem", default=forced_oem or default_oem, help=f"Port ROM ({all_oems})")
-    parser.add_argument("--dev", "--device", default=default_dev, help=f"Target device ({default_dev})")
+    parser.add_argument("--dev", "--device", default=default_dev, help="Target device")
     parser.add_argument("--type", "--variant", default="", help="Variant: userdebug, user, eng")
     parser.add_argument("--donor", default="auto", help="Donor A16 preset/URL/path (default: auto)")
     parser.add_argument("--base", default="auto", help="RMX2170 A16 base ROM key/zip/dir (default: auto)")

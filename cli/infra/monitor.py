@@ -9,7 +9,7 @@ import time
 from pathlib import Path
 
 from cli.infra.gcloud import run_gcloud
-from cli.infra.ssh import is_vm_running, vm_exec, vm_exec_tty
+from cli.infra.ssh import VM_SHUTDOWN_STATES, get_vm_state, is_mac_screen_locked, is_vm_running, reset_ssh_control_sockets, vm_exec, vm_exec_tty, wait_for_ssh_reconnect, wait_while_mac_locked
 
 STATUS_PATHS = "/mnt/rom/build.status /mnt/recovery/build.status /mnt/kernel/build.status /mnt/linux/build.status /mnt/port_rom/build.status /tmp/build.status"
 LOG_PATHS = "/mnt/rom/build.log /mnt/recovery/build.log /mnt/kernel/build.log /mnt/linux/build.log /mnt/port_rom/build.log /tmp/build.log"
@@ -72,7 +72,7 @@ if [ -n "$LOG" ] && [ -f "$LOG" ]; then
   LOG_SIZE=$(du -h "$LOG" 2>/dev/null | cut -f1)
   PROGRESS=$(tr "\r" "\n" < "$LOG" 2>/dev/null | sed -E "s/\x1b\[[0-9;?]*[A-Za-z]//g" | grep -E "^\[ *[0-9]+%|^Syncing:|Fetching:|Checking out:|Checking for bloat:" | tail -n 1 | sed -E "s/ +[0-9]+:[0-9]{2} .*//" | cut -c1-220)
   LAST_LINES=$(tr "\r" "\n" < "$LOG" 2>/dev/null | sed -E "s/\x1b\[[0-9;?]*[A-Za-z]//g" | grep -v "^$" | tail -n 20 | cut -c1-300)
-  ROOT_ERR=$(tr "\r" "\n" < "$LOG" 2>/dev/null | sed -E "s/\x1b\[[0-9;?]*[A-Za-z]//g" | grep -iE "FAILED:|ninja: build stopped|error:" | tail -n 3 | cut -c1-300)
+  ROOT_ERR=$(tr "\r" "\n" < "$LOG" 2>/dev/null | sed -E "s/\x1b\[[0-9;?]*[A-Za-z]//g" | grep -iE "FAILED:|ninja: build stopped|(^|[[:space:]])error:" | tail -n 3 | cut -c1-300)
 fi
 
 TARGET_LABEL=""
@@ -224,7 +224,7 @@ def read_metadata_state(vm: dict) -> dict:
 def write_metadata_build_status(vm: dict, status: str, error: str = "") -> bool:
     if not vm or not vm.get("instance") or not vm.get("zone") or not status:
         return False
-    stamp = time.strftime("%Y-%m-%d %H:%M:%S %Z")
+    stamp = time.strftime("%Y-%m-%d %I:%M:%S %p %Z")
     args = [
         "compute", "instances", "add-metadata", vm["instance"], f"--zone={vm['zone']}",
         f"--metadata=last-build-status={status.strip()},last-build-timestamp={stamp}",
@@ -255,7 +255,29 @@ def follow_live_logs(vm: dict, lines: int = 400, log_path: str = "") -> int:
         print(">>> No build log found.")
         return 1
     print(f">>> Following {path} in realtime (last {lines} lines, Ctrl+C to stop)\n")
-    return vm_exec_tty(vm, f"tail -n {int(lines)} -F -- {shlex.quote(path)}")
+    cmd = f"tail -n {int(lines)} -F -- {shlex.quote(path)}"
+    while True:
+        wait_while_mac_locked()
+        rc = vm_exec_tty(vm, cmd, pause_on_mac_lock=True)
+        if rc not in (254, 255):
+            return rc
+        reset_ssh_control_sockets()
+        if rc == 254 or is_mac_screen_locked():
+            print("\n>>> Mac locked — paused live log stream. Will resume cleanly on unlock... (Ctrl+C to stop)", flush=True)
+        else:
+            state, _ = get_vm_state(vm, refresh=True)
+            if state in VM_SHUTDOWN_STATES:
+                print(f"\n>>> VM '{vm.get('instance', '')}' is now {state}.")
+                return 0
+            print("\n>>> Log stream disconnected (Mac sleep/network drop). Auto-reconnecting... (Ctrl+C to stop)", flush=True)
+        status, payload = wait_for_ssh_reconnect(vm)
+        if status == "CANCELLED":
+            print("\n>>> Stopped live log stream.", flush=True)
+            return 130
+        if status == "SHUTDOWN":
+            print(f"\n>>> VM '{vm.get('instance', '')}' is now {payload}.")
+            return 0
+        print(">>> Reconnected! Resuming live log stream...\n", flush=True)
 
 
 def view_log_snapshot(vm: dict, log_path: str = "") -> int:

@@ -11,7 +11,10 @@ from pathlib import Path
 
 from builders.common import (
     UploadQueue,
+    announce_batch_start,
+    announce_stage,
     banner,
+    build_target_session,
     clean_sources,
     clone_local_manifest,
     invoke_helper,
@@ -87,9 +90,12 @@ def compile_rom(
         f"{{ {lunch_step}; }}",
     ]
     if installclean:
+        commands.append("echo '>>> [STAGE:config] Configure Soong (Installclean)'")
         commands.append("m installclean")
     targets = " ".join(shlex.quote(t) for t in build_target.split())
+    commands.append("echo '>>> [SOONG_FINAL_BUILD]'")
     commands.append(f"m -j{nproc} {targets}")
+    announce_stage("compile", f"Compile {build_target} ({lunch_targets[0]})")
     run_command(shell_join(commands), cwd=work_dir, label=f">>> Compiling {build_target} ({lunch_targets[0]})", pty=True)
 
 
@@ -209,13 +215,17 @@ def build_rom_batch(
     devices: list[str],
     variant: str,
     *,
+    rom_key: str = "",
+    version: str = "",
     sf_upload: bool,
     gofile_upload: bool,
     build_target: str | None = None,
     upload_type: str = "rom",
     upload_subdir_override: str = "",
+    batch_offset: int = 0,
+    batch_total: int | None = None,
 ) -> tuple[list[str], list[str]]:
-    """Build several devices in one workspace sequentially with background uploads."""
+    """Build several devices in one workspace sequentially with per-device notifications."""
     work_dir.mkdir(parents=True, exist_ok=True)
     os.chdir(work_dir)
 
@@ -225,33 +235,47 @@ def build_rom_batch(
         f" Workspace : {work_dir}\n"
         f" Manifest  : {ver_cfg['rom_manifest_url']} [{ver_cfg['rom_manifest_branch']}]"
     )
-    repo_init(work_dir, ver_cfg["rom_manifest_url"], ver_cfg["rom_manifest_branch"], git_lfs=True)
 
     successes: list[str] = []
     failures: list[str] = []
     total = len(devices)
-    uploads = UploadQueue()
+    effective_total = batch_total if batch_total is not None else total
+    r_key = rom_key or rom_cfg["name"]
 
     for index, device in enumerate(devices, start=1):
         dev_info = ver_cfg["devices"][device]
         subdir_suffix = upload_subdir_override or ver_cfg["upload_subdir_suffix"]
+        preset = None if index == 1 else {"init": "reused"}
+        target_desc = f"--rom {r_key}" + (f" --ver {version}" if version else "") + f" --dev {device}" + (" --kernel-only" if upload_type == "kernel" else "")
+        label = f"{rom_cfg['name']} {version} - {device}" + (" (Kernel)" if upload_type == "kernel" else "")
         try:
-            build_rom_device(
-                work_dir,
-                ver_cfg,
-                device,
-                dev_info,
-                variant,
-                build_target=build_target,
-                upload_type=upload_type,
-                upload_subdir=f"{device}/{subdir_suffix}",
-                sf_upload=sf_upload,
-                gofile_upload=gofile_upload,
-                batch=True,
-                label_prefix=rom_cfg["name"],
-                initialize_repo=False,
-                upload_queue=uploads,
-            )
+            with build_target_session(
+                target_desc,
+                display_label=label,
+                variant=variant,
+                work_dir=work_dir,
+                batch_index=batch_offset + index,
+                batch_total=effective_total,
+                preset_stages=preset,
+            ):
+                if index == 1:
+                    repo_init(work_dir, ver_cfg["rom_manifest_url"], ver_cfg["rom_manifest_branch"], git_lfs=True)
+                build_rom_device(
+                    work_dir,
+                    ver_cfg,
+                    device,
+                    dev_info,
+                    variant,
+                    build_target=build_target,
+                    upload_type=upload_type,
+                    upload_subdir=f"{device}/{subdir_suffix}",
+                    sf_upload=sf_upload,
+                    gofile_upload=gofile_upload,
+                    batch=True,
+                    label_prefix=rom_cfg["name"],
+                    initialize_repo=False,
+                    upload_queue=None,
+                )
             successes.append(device)
             print(f"\n>>> [SUCCESS] {device} build succeeded!", flush=True)
         except Exception as exc:
@@ -262,8 +286,6 @@ def build_rom_batch(
             print(">>> Stopping device batch after the first failure; later devices were not started.", flush=True)
             break
 
-    failures.extend(uploads.finish())
-    uploads.close()
     return successes, failures
 
 
@@ -291,17 +313,37 @@ def run_cli(args, sf_upload: bool, gofile_upload: bool) -> tuple[list[str], list
         if not candidate_roms:
             raise KeyError(f"No ROMs configured for Android version '{version}'.")
 
-        total_roms = len(candidate_roms)
-        for rom_idx, (r_key, r_cfg) in enumerate(candidate_roms, start=1):
-            rom_name = r_cfg.get("name", r_key)
+        plan = []
+        for r_key, r_cfg in candidate_roms:
             ver_cfg = r_cfg["versions"][version]
             devices_cfg = ver_cfg.get("devices", {})
             devices = select_devices(devices_cfg, args.dev)
             variant = args.variant or os.environ.get("BUILD_VARIANT") or r_cfg.get("default_variant", "userdebug")
+            plan.append((r_key, r_cfg, ver_cfg, devices, variant))
 
-            if args.dry_run:
+        if args.dry_run:
+            for _, r_cfg, ver_cfg, devices, variant in plan:
                 dry_run_rom(r_cfg, ver_cfg, devices, variant)
-                continue
+            return successes, failures, True
+
+        batch_items = [f"{r_cfg.get('name', r_key)} A{version} • {d}" for r_key, r_cfg, _, devs, _ in plan for d in devs]
+        batch_total = len(batch_items)
+        if batch_total > 1:
+            first_key, first_cfg, first_ver, first_devs, first_var = plan[0]
+            rom_sel = "all" if args.rom.lower() == "all" else ",".join(k for k, _, _, _, _ in plan)
+            all_devs = list(dict.fromkeys(d for _, _, _, devs, _ in plan for d in devs))
+            announce_batch_start(
+                batch_items,
+                f"--rom {rom_sel} --ver {version} --dev {','.join(all_devs)}",
+                variant=first_var,
+                work_dir=first_ver["work_dir"],
+            )
+
+        total_roms = len(plan)
+        offset = 0
+        for rom_idx, (r_key, r_cfg, ver_cfg, devices, variant) in enumerate(plan, start=1):
+            rom_name = r_cfg.get("name", r_key)
+            devices_cfg = ver_cfg.get("devices", {})
 
             banner(
                 f"[{rom_idx}/{total_roms}] BATCH PIPELINE: {rom_name} (Android {version})\n"
@@ -315,18 +357,30 @@ def run_cli(args, sf_upload: bool, gofile_upload: bool) -> tuple[list[str], list
             try:
                 if len(devices) == 1:
                     device = devices[0]
+                    target_desc = f"--rom {r_key} --ver {version} --dev {device}"
+                    label = f"{rom_name} {version} - {device}"
                     try:
-                        build_rom_device(
-                            work_dir, ver_cfg, device, devices_cfg[device], variant,
-                            sf_upload=sf_upload, gofile_upload=gofile_upload, label_prefix=rom_name,
-                        )
-                        rom_successes.append(f"{rom_name} {version} - {device}")
+                        with build_target_session(
+                            target_desc,
+                            display_label=label,
+                            variant=variant,
+                            work_dir=work_dir,
+                            batch_index=offset + 1,
+                            batch_total=batch_total,
+                        ):
+                            build_rom_device(
+                                work_dir, ver_cfg, device, devices_cfg[device], variant,
+                                sf_upload=sf_upload, gofile_upload=gofile_upload, label_prefix=rom_name,
+                            )
+                        rom_successes.append(label)
                     except Exception as exc:
-                        rom_failures.append(f"{rom_name} {version} - {device} ({exc})")
+                        rom_failures.append(f"{label} ({exc})")
                         print(f"\n>>> [ERROR] Failed to build {rom_name} for {device}: {exc}", flush=True)
                 else:
                     ok, failed = build_rom_batch(
-                        work_dir, r_cfg, ver_cfg, devices, variant, sf_upload=sf_upload, gofile_upload=gofile_upload,
+                        work_dir, r_cfg, ver_cfg, devices, variant,
+                        rom_key=r_key, version=version, sf_upload=sf_upload, gofile_upload=gofile_upload,
+                        batch_offset=offset, batch_total=batch_total,
                     )
                     rom_successes.extend(f"{rom_name} {version} - {d}" for d in ok)
                     rom_failures.extend(f"{rom_name} {version} - {d}" for d in failed)
@@ -334,6 +388,7 @@ def run_cli(args, sf_upload: bool, gofile_upload: bool) -> tuple[list[str], list
                 rom_failures.append(f"{rom_name} {version} ({exc})")
                 print(f"\n>>> [ERROR] Batch build aborted for {rom_name}: {exc}", flush=True)
 
+            offset += len(devices)
             successes.extend(rom_successes)
             failures.extend(rom_failures)
             if rom_failures:
@@ -342,9 +397,10 @@ def run_cli(args, sf_upload: bool, gofile_upload: bool) -> tuple[list[str], list
                 break
             wipe_rom_workspace(disk_mount=ver_cfg.get("disk_mount", "/mnt/rom"), work_dir=work_dir)
 
-        return successes, failures, bool(args.dry_run)
+        return successes, failures, False
 
-    rom_cfg = rom_data[resolve_entry(rom_data, args.rom, "ROM")]
+    rom_key = resolve_entry(rom_data, args.rom, "ROM")
+    rom_cfg = rom_data[rom_key]
     versions = rom_cfg.get("versions", {})
     if not versions:
         raise KeyError(f"{rom_cfg['name']} has no configured versions.")
@@ -368,22 +424,40 @@ def run_cli(args, sf_upload: bool, gofile_upload: bool) -> tuple[list[str], list
 
     if len(devices) == 1:
         device = devices[0]
+        target_desc = f"--rom {rom_key} --ver {version} --dev {device}" + (" --kernel-only" if rom_konly else "")
+        label = f"{rom_cfg['name']} {version} - {device}" + (" (Kernel)" if rom_konly else "")
         try:
-            build_rom_device(
-                Path(ver_cfg["work_dir"]), ver_cfg, device, devices_cfg[device], variant,
-                build_target=build_target, upload_type=rom_upload_type,
-                upload_subdir=(f"{device}/{subdir_override}" if subdir_override else None),
-                sf_upload=sf_upload, gofile_upload=gofile_upload, label_prefix=rom_cfg["name"],
-            )
-            successes.append(f"{rom_cfg['name']} {version} - {device}" + (" (Kernel)" if rom_konly else ""))
+            with build_target_session(
+                target_desc,
+                display_label=label,
+                variant=variant,
+                work_dir=ver_cfg["work_dir"],
+                batch_index=1,
+                batch_total=1,
+            ):
+                build_rom_device(
+                    Path(ver_cfg["work_dir"]), ver_cfg, device, devices_cfg[device], variant,
+                    build_target=build_target, upload_type=rom_upload_type,
+                    upload_subdir=(f"{device}/{subdir_override}" if subdir_override else None),
+                    sf_upload=sf_upload, gofile_upload=gofile_upload, label_prefix=rom_cfg["name"],
+                )
+            successes.append(label)
         except Exception as exc:
-            failures.append(f"{rom_cfg['name']} {version} - {device} ({exc})")
+            failures.append(f"{label} ({exc})")
             print(f"\n>>> [ERROR] Failed to build {rom_cfg['name']} for {device}: {exc}", flush=True)
     else:
+        batch_items = [f"{rom_cfg['name']} A{version} • {d}" + (" (Kernel)" if rom_konly else "") for d in devices]
+        announce_batch_start(
+            batch_items,
+            f"--rom {rom_key} --ver {version} --dev {','.join(devices)}" + (" --kernel-only" if rom_konly else ""),
+            variant=variant,
+            work_dir=ver_cfg["work_dir"],
+        )
         ok, failed = build_rom_batch(
             Path(ver_cfg["work_dir"]), rom_cfg, ver_cfg, devices, variant,
-            sf_upload=sf_upload, gofile_upload=gofile_upload,
+            rom_key=rom_key, version=version, sf_upload=sf_upload, gofile_upload=gofile_upload,
             build_target=build_target, upload_type=rom_upload_type, upload_subdir_override=subdir_override,
+            batch_offset=0, batch_total=len(devices),
         )
         successes.extend(f"{rom_cfg['name']} {version} - {d}" for d in ok)
         failures.extend(f"{rom_cfg['name']} {version} - {d}" for d in failed)

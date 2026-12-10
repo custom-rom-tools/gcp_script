@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Telegram Bot & Discord Webhook notifications for build status, links, and error logs."""
+"""Telegram Bot & Discord Webhook notifications for build stages, batch targets, resources, and results."""
 
 from __future__ import annotations
 
@@ -9,15 +9,18 @@ import json
 import mimetypes
 import os
 import re
+import shutil
 import socket
 import sys
 import tempfile
+import threading
+import time
 import urllib.error
 import urllib.request
 import uuid
 from pathlib import Path
 
-from shared.config import find_repo_root, load_env_files
+from shared.config import find_repo_root, get_display_name, load_config, load_env_files
 
 TELEGRAM_MAX_LEN = 4096
 DISCORD_DESC_MAX_LEN = 3900
@@ -26,6 +29,59 @@ LOG_FILE_MAX_BYTES = 5 * 1024 * 1024  # Only attach small text error logs (<= 5 
 
 _LINK_PREFIX_RE = re.compile(r"^\[\d{4}-\d{2}-\d{2}[^\]]+\]\s*")
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+_NINJA_PROGRESS_RE = re.compile(r"^\[\s*(\d+)%\s+(\d+)/(\d+)[^\]]*\]\s*(.*)$")
+_REPO_SYNC_PCT_RE = re.compile(r"(Fetching|Checking out)(?:\s+(?:projects|files))?:\s*(\d+)%\s*\((\d+)/(\d+)\)", re.IGNORECASE)
+_GIT_PROGRESS_RE = re.compile(r"(Receiving objects|Resolving deltas|Compressing objects):\s*(\d+)%\s*\((\d+)/(\d+)\)", re.IGNORECASE)
+_STAGE_KEY_RE = re.compile(r">>>\s*\[STAGE:([a-z0-9_-]+)\]\s*(.*)$", re.IGNORECASE)
+_SOONG_FINAL_BUILD_MARKER = ">>> [SOONG_FINAL_BUILD]"
+_STARTING_NINJA_RE = re.compile(r"^starting ninja(?:\.\.\.)?$", re.IGNORECASE)
+
+_MOUNT_CANDIDATES = ("/mnt/rom", "/mnt/port_rom", "/mnt/recovery", "/mnt/kernel", "/mnt/linux")
+_IGNORED_FS_TYPES = frozenset({"proc", "sysfs", "devtmpfs", "devpts", "tmpfs", "cgroup", "cgroup2", "squashfs", "overlay", "debugfs", "tracefs", "securityfs", "pstore", "efivarfs", "fusectl", "configfs", "hugetlbfs", "mqueue", "binfmt_misc", "autofs"})
+
+_BUILD_STAGE_PIPELINES = {
+    "rom": (
+        ("init", "Init Manifest"),
+        ("sync", "Sync Sources"),
+        ("patch", "Apply Patches"),
+        ("config", "Configure Soong"),
+        ("compile", "Compile ROM"),
+        ("package", "Package OTA"),
+        ("upload", "Upload Release"),
+    ),
+    "port_rom": (
+        ("donor", "Fetch & Unpack Donor"),
+        ("base", "Prepare Base ROM"),
+        ("patch", "Patch & Repack OEM"),
+        ("package", "Build Recovery ZIP"),
+        ("upload", "Upload Release"),
+    ),
+    "recovery": (
+        ("init", "Init Manifest"),
+        ("sync", "Sync Sources"),
+        ("patch", "Apply Patches"),
+        ("config", "Configure Soong"),
+        ("compile", "Compile Recovery"),
+        ("upload", "Upload Release"),
+    ),
+    "kernel": (
+        ("sync", "Sync Kernel & Toolchains"),
+        ("patch", "Apply Patches"),
+        ("compile", "Compile Kernel"),
+        ("package", "Package AnyKernel3"),
+        ("upload", "Upload Release"),
+    ),
+    "linux": (
+        ("init", "Init Manifest"),
+        ("sync", "Sync Sources"),
+        ("patch", "Apply Patches"),
+        ("config", "Configure Soong"),
+        ("compile", "Compile Linux OS"),
+        ("package", "Package Archive"),
+        ("upload", "Upload Release"),
+    ),
+}
+
 _LOG_CANDIDATES = (
     "/mnt/rom/build.log.failed",
     "/mnt/recovery/build.log.failed",
@@ -39,6 +95,45 @@ _LOG_CANDIDATES = (
     "/mnt/port_rom/build.log",
     "/tmp/build.log",
 )
+
+_ACTIVE_LOG_CANDIDATES = (
+    "/mnt/rom/build.log",
+    "/mnt/recovery/build.log",
+    "/mnt/kernel/build.log",
+    "/mnt/linux/build.log",
+    "/mnt/port_rom/build.log",
+    "/tmp/build.log",
+)
+
+_STAGE_EVENT_LOCK = threading.Lock()
+_STAGE_EVENTS: list[tuple[float, str, str]] = []
+_STAGE_WAKE_EVENT = threading.Event()
+
+_TELEMETRY_LOCK = threading.Lock()
+_PREV_CPU_SAMPLE: tuple[int, int] | None = None
+_PREV_NET_SAMPLE: tuple[float, int, int] | None = None
+
+
+def record_stage_event(stage_key: str, label: str = "") -> None:
+    """Record a monotonic timestamp for a build stage transition and wake progress reporter immediately."""
+    key = (stage_key or "").strip().lower()
+    if not key:
+        return
+    with _STAGE_EVENT_LOCK:
+        _STAGE_EVENTS.append((time.monotonic(), key, (label or "").strip()))
+    _STAGE_WAKE_EVENT.set()
+
+
+def clear_stage_events() -> None:
+    """Clear recorded in-process stage transition events before a build target starts."""
+    with _STAGE_EVENT_LOCK:
+        _STAGE_EVENTS.clear()
+    _STAGE_WAKE_EVENT.clear()
+
+
+def _pop_stage_events(cursor: int) -> tuple[list[tuple[float, str, str]], int]:
+    with _STAGE_EVENT_LOCK:
+        return list(_STAGE_EVENTS[cursor:]), len(_STAGE_EVENTS)
 
 
 def _load_runtime_env() -> None:
@@ -79,6 +174,336 @@ def _format_duration(seconds: float | None) -> str:
     return f"{secs}s"
 
 
+def _progress_bar(pct: int, width: int = 12) -> str:
+    """Render a smooth 8-substep fractional Unicode progress bar."""
+    pct = max(0, min(100, int(pct)))
+    partials = " ▏▎▍▌▋▊▉█"
+    exact = (pct / 100.0) * width
+    full = int(exact)
+    rem_idx = round((exact - full) * 8)
+    if rem_idx >= 8:
+        full += 1
+        rem_idx = 0
+    bar = "█" * min(width, full)
+    if len(bar) < width:
+        if rem_idx > 0:
+            bar += partials[rem_idx]
+        bar += "░" * (width - len(bar))
+    return f"[{bar}] {pct}%"
+
+
+def _stage_pipeline_for(build_type: str, target_desc: str = "") -> tuple[tuple[str, str], ...]:
+    pipeline = _BUILD_STAGE_PIPELINES.get(build_type, _BUILD_STAGE_PIPELINES["rom"])
+    if build_type == "rom" and "--kernel-only" in (target_desc or ""):
+        return tuple((k, lbl) for k, lbl in pipeline if k != "package")
+    return pipeline
+
+
+def _parse_target_details(target_desc: str) -> dict[str, str]:
+    """Parse CLI-style target flags (`--rom <key> --ver <ver> --dev <dev>`) into display fields."""
+    raw = (target_desc or "").strip()
+    info = {"target": raw, "device": "", "version": "", "build_type": "rom", "flavor": "", "kernel_only": ""}
+    tokens = raw.split()
+    for i, tok in enumerate(tokens):
+        val = tokens[i + 1] if i + 1 < len(tokens) else ""
+        if tok in ("--rom", "--recovery", "--kernel", "--linux", "--port-rom") and val:
+            btype = "port_rom" if tok == "--port-rom" else tok.lstrip("-")
+            info["build_type"] = btype
+            if val.lower() == "all":
+                info["target"] = "ALL"
+            elif "," in val:
+                info["target"] = ", ".join(get_display_name(btype, p.strip(), default=p.strip().upper()) for p in val.split(",") if p.strip())
+            else:
+                info["target"] = get_display_name(btype, val, default=val.upper())
+        elif tok in ("--ver", "--version") and val:
+            info["version"] = val
+        elif tok in ("--dev", "--device") and val:
+            info["device"] = ", ".join(p.strip() for p in val.split(",") if p.strip()) if "," in val else val
+        elif tok == "--kernel-flavor" and val:
+            info["flavor"] = val
+        elif tok == "--kernel-only":
+            info["kernel_only"] = "1"
+    return info
+
+
+def _classify_soong_phase(line_low: str) -> str | None:
+    """Identify Soong/Kati internal configure phase from a log line, or None if actual compile target."""
+    if "installclean" in line_low:
+        return "Installclean"
+    if any(k in line_low for k in ("/go/soong-", "out/soong/.bootstrap", "bootstrap blueprint", "bpglob", "microfactory", "minibp")):
+        return "Bootstrap"
+    if any(k in line_low for k in ("analyzing android.bp", "soong_build", "generating ninja file")):
+        return "Soong Bp"
+    if any(k in line_low for k in ("packaging system", "packaging rules", "writing packaging", "distdir.mk")):
+        return "Packaging"
+    if any(k in line_low for k in ("running kati", "including ", "legacy make", "ckati", "initializing build system", "installs-", ".mk:", "overriding commands for target")):
+        return "Kati .mk"
+    if "/out/soong/" in line_low or "out/soong/" in line_low or ".mk" in line_low:
+        return "Soong Setup"
+    return None
+
+
+def _render_stage_pipeline(
+    build_type: str,
+    stage_key: str,
+    *,
+    target_desc: str = "",
+    subphase: str = "",
+    pct: int | None = None,
+    tasks: str = "",
+    stage_durations: dict[str, float] | None = None,
+    preset_stages: dict[str, str] | None = None,
+    failed: bool = False,
+    succeeded: bool = False,
+) -> list[str]:
+    """Render build stages with `[✓]` / `[▶]` / `[✗]` / `[ ]`, Soong sub-stage, and timings."""
+    pipeline = _stage_pipeline_for(build_type, target_desc)
+    keys = [k for k, _ in pipeline]
+    active_idx = keys.index(stage_key) if stage_key in keys else -1
+    durs = stage_durations or {}
+    presets = preset_stages or {}
+    lines: list[str] = []
+    for idx, (k, label) in enumerate(pipeline):
+        raw_dur = durs.get(k)
+        dur_txt = _format_duration(raw_dur) if (raw_dur is not None and raw_dur >= 1.0) else ""
+        preset_note = presets.get(k, "")
+        if k == "compile" and build_type in ("rom", "recovery", "linux") and label == "Compile ROM":
+            if "--kernel-only" in (target_desc or ""):
+                label = "Compile Kernel"
+            else:
+                label = {"recovery": "Compile Recovery", "linux": "Compile Linux OS"}.get(build_type, label)
+
+        if succeeded or idx < active_idx:
+            if dur_txt:
+                lines.append(f"  [✓] {label} ({dur_txt})")
+            elif preset_note:
+                lines.append(f"  [✓] {label} ({preset_note})")
+            else:
+                lines.append(f"  [✓] {label}")
+        elif idx == active_idx:
+            parts: list[str] = []
+            if subphase:
+                parts.append(subphase)
+            if pct is not None:
+                parts.append(f"{pct}%")
+            if tasks and stage_key == "sync":
+                parts.append(tasks)
+            if dur_txt:
+                parts.append(dur_txt)
+            suffix = f" ({', '.join(parts)})" if parts else ""
+            mark = "✗" if failed else "▶"
+            lines.append(f"  [{mark}] {label}{suffix}")
+        else:
+            lines.append(f"  [ ] {label}")
+    return lines
+
+
+def _read_proc_stat() -> tuple[int, int] | None:
+    """Read Linux /proc/stat CPU counters matching vm_net_speed.sh (`u n s i w irq sirq st`)."""
+    stat_path = Path("/proc/stat")
+    if not stat_path.is_file():
+        return None
+    try:
+        first = stat_path.read_text(encoding="utf-8", errors="ignore").splitlines()[0]
+    except (OSError, IndexError):
+        return None
+    parts = first.split()
+    if len(parts) < 5 or parts[0] != "cpu":
+        return None
+    vals: list[int] = []
+    for tok in parts[1:9]:
+        try:
+            vals.append(int(tok))
+        except ValueError:
+            vals.append(0)
+    return sum(vals), vals[3] + (vals[4] if len(vals) > 4 else 0)
+
+
+def _read_proc_net_totals() -> tuple[int, int] | None:
+    """Read Linux /proc/net/dev RX/TX bytes excluding virtual interfaces matching vm_net_speed.sh."""
+    net_path = Path("/proc/net/dev")
+    if not net_path.is_file():
+        return None
+    rx = tx = 0
+    try:
+        for line in net_path.read_text(encoding="utf-8", errors="ignore").splitlines()[2:]:
+            if ":" not in line:
+                continue
+            iface, rest = line.split(":", 1)
+            iface = iface.strip()
+            if iface == "lo" or iface.startswith(("veth", "docker", "br-", "virbr")):
+                continue
+            cols = rest.split()
+            if len(cols) >= 10:
+                rx += int(cols[0])
+                tx += int(cols[8])
+        return rx, tx
+    except Exception:
+        return None
+
+
+def _fmt_rate(bps: float) -> str:
+    if bps >= 1048576:
+        return f"{bps / 1048576:.1f} MB/s"
+    if bps >= 1024:
+        return f"{bps / 1024:.0f} KB/s"
+    return "0 KB/s"
+
+
+def _read_cpu_and_net() -> tuple[int | None, str | None]:
+    """Compute Linux CPU busy % and RX/TX network speed using vm_net_speed.sh formulas."""
+    global _PREV_CPU_SAMPLE, _PREV_NET_SAMPLE
+    with _TELEMETRY_LOCK:
+        cur_cpu = _read_proc_stat()
+        cur_net = _read_proc_net_totals()
+        now_t = time.monotonic()
+
+        need_sleep = (
+            (cur_cpu is not None and (_PREV_CPU_SAMPLE is None or cur_cpu[0] <= _PREV_CPU_SAMPLE[0]))
+            or (cur_net is not None and _PREV_NET_SAMPLE is None)
+        )
+        if need_sleep:
+            if cur_cpu is not None:
+                _PREV_CPU_SAMPLE = cur_cpu
+            if cur_net is not None:
+                _PREV_NET_SAMPLE = (now_t, cur_net[0], cur_net[1])
+            time.sleep(0.25)
+            cur_cpu = _read_proc_stat()
+            cur_net = _read_proc_net_totals()
+            now_t = time.monotonic()
+
+        cpu_pct: int | None = None
+        if cur_cpu is not None and _PREV_CPU_SAMPLE is not None:
+            d_tot = cur_cpu[0] - _PREV_CPU_SAMPLE[0]
+            d_idl = cur_cpu[1] - _PREV_CPU_SAMPLE[1]
+            if d_tot > 0 and d_idl >= 0:
+                cpu_pct = max(0, min(100, int(100 * (d_tot - d_idl) / d_tot)))
+        if cur_cpu is not None:
+            _PREV_CPU_SAMPLE = cur_cpu
+
+        net_str: str | None = None
+        if cur_net is not None and _PREV_NET_SAMPLE is not None:
+            dt = now_t - _PREV_NET_SAMPLE[0]
+            drx = cur_net[0] - _PREV_NET_SAMPLE[1]
+            dtx = cur_net[1] - _PREV_NET_SAMPLE[2]
+            if dt > 0 and drx >= 0 and dtx >= 0:
+                net_str = f"DL {_fmt_rate(drx / dt)} | UL {_fmt_rate(dtx / dt)}"
+        if cur_net is not None:
+            _PREV_NET_SAMPLE = (now_t, cur_net[0], cur_net[1])
+
+        return cpu_pct, net_str
+
+
+def _read_ram_and_swap_percent() -> tuple[int | None, int | None]:
+    """Compute Linux RAM and Swap usage % using /proc/meminfo matching vm_net_speed.sh."""
+    meminfo = Path("/proc/meminfo")
+    if not meminfo.is_file():
+        return None, None
+    try:
+        mem_total = mem_avail = swap_total = swap_free = 0
+        for line in meminfo.read_text(encoding="utf-8", errors="ignore").splitlines():
+            if line.startswith("MemTotal:"):
+                mem_total = int(line.split()[1])
+            elif line.startswith("MemAvailable:"):
+                mem_avail = int(line.split()[1])
+            elif line.startswith("SwapTotal:"):
+                swap_total = int(line.split()[1])
+            elif line.startswith("SwapFree:"):
+                swap_free = int(line.split()[1])
+        ram_pct = max(0, min(100, int(100 * (mem_total - mem_avail) / mem_total))) if mem_total > 0 else None
+        swap_pct = max(0, min(100, int(100 * (swap_total - swap_free) / swap_total))) if swap_total > 0 else None
+        return ram_pct, swap_pct
+    except Exception:
+        return None, None
+
+
+def _collect_linux_disks(active_work_dir: str = "") -> list[tuple[str, bool, int, int, int]]:
+    """Return `(label, is_active, used_gb, total_gb, free_gb)` for all mounted VM disks."""
+    mounts_file = Path("/proc/mounts")
+    if not mounts_file.is_file():
+        return []
+
+    mounted_paths: list[str] = []
+    seen_devs: set[int] = set()
+    try:
+        for line in mounts_file.read_text(encoding="utf-8", errors="ignore").splitlines():
+            parts = line.split()
+            if len(parts) < 3:
+                continue
+            mp, fstype = parts[1].replace("\\040", " "), parts[2]
+            if fstype in _IGNORED_FS_TYPES:
+                continue
+            if mp == "/" or mp.startswith("/mnt/"):
+                mounted_paths.append(mp)
+    except OSError:
+        return []
+
+    if "/" not in mounted_paths and Path("/").is_dir():
+        mounted_paths.insert(0, "/")
+
+    # Resolve which mounted path backs active_work_dir
+    active_mp = ""
+    if active_work_dir:
+        cand = str(Path(active_work_dir))
+        best_len = -1
+        for mp in mounted_paths:
+            if cand == mp or (mp == "/" and cand.startswith("/")) or cand.startswith(mp.rstrip("/") + "/"):
+                if len(mp) > best_len:
+                    active_mp = mp
+                    best_len = len(mp)
+
+    entries: list[tuple[str, bool, int, int, int]] = []
+    for mp in sorted(mounted_paths, key=lambda p: (0 if p == active_mp else (2 if p == "/" else 1), p)):
+        try:
+            st = os.stat(mp)
+            if st.st_dev in seen_devs:
+                continue
+            seen_devs.add(st.st_dev)
+            usage = shutil.disk_usage(mp)
+            if usage.total <= 0:
+                continue
+            tot_gb = max(1, round(usage.total / (1024 ** 3)))
+            free_gb = max(0, round(usage.free / (1024 ** 3)))
+            used_gb = max(0, tot_gb - free_gb)
+            label = "root" if mp == "/" else Path(mp).name
+            entries.append((label, mp == active_mp, used_gb, tot_gb, free_gb))
+        except OSError:
+            continue
+    return entries
+
+
+def _vm_telemetry_lines(active_work_dir: str = "", *, show_net: bool = True) -> list[str]:
+    """Collect compact Linux VM telemetry lines (`CPU/RAM/Swap`, `Net`, and all mounted disks)."""
+    lines: list[str] = []
+    cpu_pct, net_str = _read_cpu_and_net()
+    ram_pct, swap_pct = _read_ram_and_swap_percent()
+
+    stat_parts: list[str] = []
+    if cpu_pct is not None:
+        stat_parts.append(f"CPU:{cpu_pct}%")
+    if ram_pct is not None:
+        stat_parts.append(f"RAM:{ram_pct}%")
+    if swap_pct is not None:
+        stat_parts.append(f"Swap:{swap_pct}%")
+    if stat_parts:
+        lines.append("  " + " | ".join(stat_parts))
+    if show_net and net_str:
+        lines.append(f"  Net: {net_str}")
+
+    disks = _collect_linux_disks(active_work_dir=active_work_dir)
+    if disks:
+        pad = max(len(lbl) for lbl, *_ in disks)
+        for lbl, is_active, used_gb, tot_gb, free_gb in disks:
+            mark = "▶ " if is_active else "  "
+            lines.append(f"{mark}{lbl:<{pad}}: {used_gb}/{tot_gb}GB ({free_gb}G free)")
+    return lines
+
+
+def _vm_telemetry_summary(active_work_dir: str = "") -> str:
+    """Compact summary for Discord embeds."""
+    return " | ".join(ln.strip() for ln in _vm_telemetry_lines(active_work_dir=active_work_dir, show_net=False))
+
+
 def _chunk_text(text: str, limit: int) -> list[str]:
     if len(text) <= limit:
         return [text]
@@ -102,6 +527,47 @@ def _chunk_text(text: str, limit: int) -> list[str]:
     return chunks
 
 
+def _request_json(
+    url: str,
+    payload: dict | None,
+    service: str,
+    *,
+    method: str = "POST",
+    timeout: int = HTTP_TIMEOUT_SECS,
+) -> tuple[bool, dict]:
+    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+    req = urllib.request.Request(
+        url,
+        data=data,
+        headers={"Content-Type": "application/json", "User-Agent": "gcp-rom-farm/1.0"},
+        method=method,
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", errors="replace").strip()
+            parsed = json.loads(raw) if raw.startswith("{") else {}
+            return 200 <= resp.status < 300, parsed
+    except urllib.error.HTTPError as exc:
+        body = ""
+        try:
+            body = exc.read().decode("utf-8", errors="replace").strip()[:240]
+        except Exception:
+            pass
+        if "message is not modified" in body.lower():
+            return True, {}
+        parsed_err = {}
+        try:
+            if body.startswith("{"):
+                parsed_err = json.loads(body)
+        except Exception:
+            parsed_err = {}
+        print(f">>> [WARN] {service} HTTP {exc.code}: {body or exc.reason}", flush=True)
+        return False, {"http_code": exc.code, "body": body, **parsed_err}
+    except Exception as exc:
+        print(f">>> [WARN] {service} request failed: {type(exc).__name__}", flush=True)
+        return False, {}
+
+
 def _post_request(req: urllib.request.Request, service: str, *, timeout: int) -> bool:
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
@@ -120,13 +586,8 @@ def _post_request(req: urllib.request.Request, service: str, *, timeout: int) ->
 
 
 def _post_json(url: str, payload: dict, service: str) -> bool:
-    req = urllib.request.Request(
-        url,
-        data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json", "User-Agent": "gcp-rom-farm/1.0"},
-        method="POST",
-    )
-    return _post_request(req, service, timeout=HTTP_TIMEOUT_SECS)
+    ok, _ = _request_json(url, payload, service, method="POST")
+    return ok
 
 
 def _build_multipart_body(
@@ -173,6 +634,58 @@ def send_telegram(message: str, *, parse_mode: str = "HTML") -> bool:
             if not _post_json(url, payload, "Telegram"):
                 all_ok = False
     return all_ok
+
+
+def send_telegram_tracked(message: str, *, parse_mode: str = "HTML") -> dict[str, int]:
+    """Send a Telegram message and return `{chat_id: message_id}` for live in-place editing."""
+    token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+    chat_ids = _telegram_chat_ids()
+    msg_ids: dict[str, int] = {}
+    if not token or not chat_ids:
+        return msg_ids
+
+    url = f"https://api.telegram.org/bot{token}/sendMessage"
+    trimmed = _chunk_text(message, TELEGRAM_MAX_LEN)[0]
+    for chat_id in chat_ids:
+        ok, resp = _request_json(
+            url,
+            {
+                "chat_id": chat_id,
+                "text": trimmed,
+                "parse_mode": parse_mode,
+                "disable_web_page_preview": True,
+            },
+            "Telegram",
+        )
+        msg_id = (resp.get("result") or {}).get("message_id")
+        if ok and isinstance(msg_id, int):
+            msg_ids[chat_id] = msg_id
+    return msg_ids
+
+
+def edit_telegram_message(chat_id: str, message_id: int, message: str, *, parse_mode: str = "HTML") -> tuple[bool, bool, float]:
+    """Update an existing Telegram message in-place; returns `(ok, missing_msg, retry_after_secs)`."""
+    token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+    if not token or not chat_id or not message_id:
+        return False, True, 0.0
+    url = f"https://api.telegram.org/bot{token}/editMessageText"
+    ok, err = _request_json(
+        url,
+        {
+            "chat_id": chat_id,
+            "message_id": int(message_id),
+            "text": _chunk_text(message, TELEGRAM_MAX_LEN)[0],
+            "parse_mode": parse_mode,
+            "disable_web_page_preview": True,
+        },
+        "Telegram Edit",
+    )
+    if ok:
+        return True, False, 0.0
+    body_low = str(err.get("body", "")).lower()
+    missing = any(k in body_low for k in ("message to edit not found", "message_id_invalid"))
+    retry_after = float((err.get("parameters") or {}).get("retry_after") or 0.0)
+    return False, missing, retry_after
 
 
 def send_telegram_document(file_path: Path, caption: str = "", *, parse_mode: str = "HTML") -> bool:
@@ -294,32 +807,645 @@ def _extract_failure_tail(max_lines: int = 25) -> tuple[str, Path | None]:
     tail = "\n".join(clean_lines[-max_lines:])
     snippet_file = Path(tempfile.gettempdir()) / "build_error_tail.txt"
     try:
-        snippet_text = "\n".join(clean_lines[-200:]) + "\n"
-        snippet_file.write_text(snippet_text, encoding="utf-8")
+        snippet_file.write_text("\n".join(clean_lines[-200:]) + "\n", encoding="utf-8")
         return tail, snippet_file
     except OSError:
         return tail, None
 
 
-def notify_build_start(target_desc: str, *, work_dir: str = "") -> dict[str, bool]:
-    """Send build-started notification to Telegram and Discord."""
+def _classify_ota_line(line_low: str) -> tuple[str, str] | None:
+    """Detect ROM OTA / target-files packaging phase during Ninja compilation."""
+    if "package complete:" in line_low:
+        return "package", "Package Complete"
+    if any(k in line_low for k in ("package ota:", "ota_from_target_files", "package target files:")):
+        return "package", "OTA Zip"
+    if any(k in line_low for k in ("building target files:", "build_super_image.py", "add_img_to_target_files.py")):
+        return "compile", "Target Files"
+    return None
+
+
+def _parse_log_snapshot(log_path: Path | None = None) -> dict:
+    """Extract latest stage key, label, subphase, percent, and task count from build log."""
+    path = log_path
+    if path is None:
+        existing = [Path(p) for p in _ACTIVE_LOG_CANDIDATES if Path(p).is_file() and Path(p).stat().st_size > 0]
+        if not existing:
+            return {"stage_key": "init", "stage": "Preparing Build", "subphase": "", "pct": None, "tasks": ""}
+        path = max(existing, key=lambda p: p.stat().st_mtime)
+
+    try:
+        size = path.stat().st_size
+        with path.open("rb") as fh:
+            if size > 262144:
+                fh.seek(size - 262144)
+            raw = fh.read().decode("utf-8", errors="replace").replace("\r", "\n")
+    except OSError:
+        return {"stage_key": "init", "stage": "Running", "subphase": "", "pct": None, "tasks": ""}
+
+    lines = [_ANSI_ESCAPE_RE.sub("", ln).strip() for ln in raw.splitlines() if ln.strip()]
+    stage_key = ""
+    stage = ""
+    subphase = ""
+    pct: int | None = None
+    tasks = ""
+    soong_build_entered = False
+    compile_locked = False
+    package_locked = False
+
+    start_idx = 0
+    for idx, ln in enumerate(lines):
+        m_stage = _STAGE_KEY_RE.search(ln)
+        if m_stage:
+            raw_k = m_stage.group(1).lower()
+            raw_lbl = m_stage.group(2).strip() or raw_k
+            if raw_k == "compile" and any(x in raw_lbl.lower() for x in ("compile ", "bacon", "recovery", "halium", "hybris")):
+                stage_key, stage, subphase = "config", "Configure Soong", "Lunch"
+                soong_build_entered = False
+                compile_locked = False
+                package_locked = False
+            else:
+                stage_key, stage, subphase = raw_k, raw_lbl, ("Installclean" if "installclean" in raw_lbl.lower() else "")
+                package_locked = raw_k == "package"
+                if raw_k == "config":
+                    soong_build_entered = False
+                    compile_locked = False
+            pct, tasks = None, ""
+            start_idx = idx + 1
+
+    for ln in lines[start_idx:]:
+        low = ln.lower()
+        if ln == _SOONG_FINAL_BUILD_MARKER:
+            soong_build_entered = True
+            if stage_key == "config" and not compile_locked:
+                subphase, pct, tasks = "Bootstrap", None, ""
+            continue
+        if stage_key == "config" and not compile_locked and _STARTING_NINJA_RE.match(low):
+            if soong_build_entered or subphase not in ("Lunch", "Installclean"):
+                compile_locked = True
+                stage_key, stage, subphase, pct, tasks = "compile", "Compile", "", None, ""
+            continue
+        m_ninja = _NINJA_PROGRESS_RE.match(ln)
+        if m_ninja:
+            pct_val = int(m_ninja.group(1))
+            done_n, total_n = int(m_ninja.group(2)), int(m_ninja.group(3))
+            tasks = f"{done_n}/{total_n}"
+            pct = pct_val
+            desc_low = m_ninja.group(4).lower()
+            if stage_key == "config" and not compile_locked:
+                subphase = _classify_soong_phase(desc_low) or subphase or "Bootstrap"
+            elif package_locked:
+                ota_hit = _classify_ota_line(desc_low)
+                if ota_hit and ota_hit[0] == "package":
+                    subphase = ota_hit[1]
+            elif stage_key in ("", "init", "sync", "patch", "compile"):
+                compile_locked = True
+                ota_hit = _classify_ota_line(desc_low)
+                if ota_hit and ota_hit[0] == "package":
+                    package_locked = True
+                    stage_key, stage, subphase = "package", "Package OTA", ota_hit[1]
+                elif ota_hit:
+                    stage_key, stage, subphase = "compile", "Compile", ota_hit[1]
+                else:
+                    stage_key, stage, subphase = "compile", "Compile", ""
+            continue
+        if stage_key == "config" and not compile_locked:
+            detected_phase = _classify_soong_phase(low)
+            if detected_phase:
+                subphase = detected_phase
+            continue
+        if (compile_locked or stage_key in ("compile", "package")) and not package_locked:
+            ota_hit = _classify_ota_line(low)
+            if ota_hit and ota_hit[0] == "package":
+                package_locked = True
+                stage_key, stage, subphase = "package", "Package OTA", ota_hit[1]
+                continue
+            if ota_hit:
+                subphase = ota_hit[1]
+                continue
+        if package_locked:
+            ota_hit = _classify_ota_line(low)
+            if ota_hit and ota_hit[0] == "package":
+                subphase = ota_hit[1]
+            continue
+        m_sync = _REPO_SYNC_PCT_RE.search(ln)
+        if m_sync and stage_key in ("", "init", "sync", "base"):
+            if stage_key != "base":
+                stage_key, stage = "sync", "Sync Sources"
+            subphase = m_sync.group(1).capitalize()
+            pct = int(m_sync.group(2))
+            tasks = f"{m_sync.group(3)}/{m_sync.group(4)} repos"
+            continue
+        m_git = _GIT_PROGRESS_RE.search(ln)
+        if m_git and stage_key in ("", "init", "sync", "donor", "base"):
+            subphase = m_git.group(1).split()[0].capitalize()
+            pct = int(m_git.group(2))
+            tasks = f"{m_git.group(3)}/{m_git.group(4)}"
+
+    if not stage_key:
+        stage_key, stage = "init", stage or "Preparing Build"
+    return {"stage_key": stage_key, "stage": stage or stage_key, "subphase": subphase, "pct": pct, "tasks": tasks}
+
+
+def _host_label() -> tuple[str, str]:
+    """Return ('VM', hostname) on Linux build hosts and ('Host', hostname) elsewhere."""
+    host = socket.gethostname()
+    key = "VM" if os.uname().sysname == "Linux" else "Host"
+    return key, host
+
+
+def _format_target_block_tg(target_desc: str, variant: str = "", work_dir: str = "") -> list[str]:
+    parsed = _parse_target_details(target_desc)
+    host_key, host = _host_label()
+    rows = [f"🖥 <b>{host_key}:</b> <code>{html.escape(host)}</code>"]
+    if parsed["target"]:
+        ver_str = f" (Android {parsed['version']})" if parsed["version"] else ""
+        flav_str = f" [{parsed['flavor'].upper()}]" if parsed["flavor"] else ""
+        konly_str = " [Kernel Only]" if parsed.get("kernel_only") else ""
+        rows.append(f"📦 <b>Target:</b> <code>{html.escape(parsed['target'] + ver_str + flav_str + konly_str)}</code>")
+    if parsed["device"]:
+        rows.append(f"📱 <b>Device:</b> <code>{html.escape(parsed['device'])}</code>")
+    if variant:
+        rows.append(f"⚙️ <b>Variant:</b> <code>{html.escape(variant)}</code>")
+    if work_dir:
+        rows.append(f"📁 <b>Workspace:</b> <code>{html.escape(work_dir)}</code>")
+    return rows
+
+
+def notify_build_start(
+    target_desc: str,
+    *,
+    variant: str = "",
+    work_dir: str = "",
+    auto_shutdown: bool | None = None,
+    batch_info: str = "",
+    batch_items: list[str] | None = None,
+) -> dict[str, bool]:
+    """Send formatted build-started (or batch-started) notification to Telegram and Discord."""
+    _load_runtime_env()
     has_tg, has_dc = _has_telegram(), _has_discord()
     if not has_tg and not has_dc:
         return {"telegram": False, "discord": False}
 
     host = socket.gethostname()
-    tg_lines = [
-        "🚀 <b>Build Started</b>",
-        f"Host: <code>{html.escape(host)}</code> | Target: <code>{html.escape(target_desc)}</code>",
-    ]
-    if work_dir:
-        tg_lines.append(f"Workspace: <code>{html.escape(work_dir)}</code>")
+    parsed = _parse_target_details(target_desc)
+    suffix = f" ({batch_info})" if batch_info else ""
+    header = "🚀 <b>BATCH BUILD STARTED" + (f" {html.escape(batch_info)}" if batch_info else "") + "</b>" if batch_items else f"🚀 <b>BUILD STARTED{html.escape(suffix)}</b>"
 
-    dc_desc = f"**Target:** `{target_desc}`" + (f"\n**Workspace:** `{work_dir}`" if work_dir else "")
+    tg_lines = [
+        header,
+        "━━━━━━━━━━━━━━━━━━",
+        *_format_target_block_tg(target_desc, variant=variant, work_dir=work_dir),
+    ]
+    if batch_items:
+        tg_lines.append(f"📋 <b>Queue ({len(batch_items)}):</b>")
+        for idx, item in enumerate(batch_items[:12], start=1):
+            tg_lines.append(f"<code>  {idx}. {html.escape(item)}</code>")
+        if len(batch_items) > 12:
+            tg_lines.append(f"<code>  ... +{len(batch_items) - 12} more</code>")
+    if auto_shutdown is not None:
+        tg_lines.append(f"🔌 <b>Auto-Shutdown:</b> {'On' if auto_shutdown else 'Off'}")
+    res_lines = _vm_telemetry_lines(active_work_dir=work_dir)
+    telem = _vm_telemetry_summary(active_work_dir=work_dir)
+    if res_lines:
+        tg_lines.append("📊 <b>Resources:</b>")
+        tg_lines.extend(f"<code>{html.escape(rl)}</code>" for rl in res_lines)
+    tg_lines.append(f"🕒 <b>Started:</b> {time.strftime('%Y-%m-%d %I:%M %p %Z')}")
+
+    dc_fields = [{"name": "VM", "value": f"`{host}`", "inline": True}]
+    if parsed["target"]:
+        dc_fields.append({"name": "Target", "value": f"`{parsed['target']}`", "inline": True})
+    if parsed["device"]:
+        dc_fields.append({"name": "Device", "value": f"`{parsed['device']}`", "inline": True})
+    if variant:
+        dc_fields.append({"name": "Variant", "value": f"`{variant}`", "inline": True})
+    if telem:
+        dc_fields.append({"name": "Resources", "value": f"`{telem}`", "inline": False})
+
     return {
         "telegram": send_telegram("\n".join(tg_lines)) if has_tg else False,
-        "discord": send_discord("🚀 Build Started", dc_desc, color=0x5865F2, footer=f"VM: {host}") if has_dc else False,
+        "discord": send_discord(f"🚀 Build Started{suffix}", f"Command: `{target_desc}`", color=0x5865F2, fields=dc_fields, footer=f"VM: {host}") if has_dc else False,
     }
+
+
+def notify_build_progress(
+    target_desc: str,
+    *,
+    stage: str,
+    stage_key: str = "",
+    subphase: str = "",
+    pct: int | None = None,
+    tasks: str = "",
+    elapsed_secs: float | None = None,
+    stage_elapsed_secs: float | None = None,
+    stage_durations: dict[str, float] | None = None,
+    preset_stages: dict[str, str] | None = None,
+    work_dir: str = "",
+    batch_info: str = "",
+    tracked_tg: dict[str, int] | None = None,
+    send_discord_milestone: bool = False,
+) -> dict[str, int]:
+    """Create or in-place edit a Telegram live progress card (stages + Soong subphase + elapsed + Linux disks)."""
+    _load_runtime_env()
+    has_tg, has_dc = _has_telegram(), _has_discord()
+    if not has_tg and not has_dc:
+        return tracked_tg or {}
+
+    host_key, host = _host_label()
+    parsed = _parse_target_details(target_desc)
+    dur_str = _format_duration(elapsed_secs) or "0s"
+    batch_suffix = f" {batch_info}" if batch_info else ""
+
+    tg_lines = [
+        f"⏳ <b>BUILD IN PROGRESS{html.escape(batch_suffix)}</b>",
+        "━━━━━━━━━━━━━━━━",
+        f"🖥 <b>{host_key}:</b> <code>{html.escape(host)}</code>",
+    ]
+    label = parsed["target"] or target_desc
+    if parsed["version"]:
+        label = f"{label} (Android {parsed['version']})"
+    if parsed["flavor"]:
+        label = f"{label} [{parsed['flavor'].upper()}]"
+    if parsed.get("kernel_only"):
+        label = f"{label} [Kernel Only]"
+    if parsed["device"]:
+        label = f"{label} • {parsed['device']}"
+    tg_lines.append(f"📦 <b>Target:</b> <code>{html.escape(label)}</code>")
+
+    if pct is not None:
+        task_suffix = f" ({tasks})" if tasks else ""
+        tg_lines.append(f"\n📈 <code>{_progress_bar(pct)}{html.escape(task_suffix)}</code>")
+    else:
+        tg_lines.append("")
+
+    tg_lines.append(f"⏰ <b>Elapsed:</b> <code>{html.escape(dur_str)}</code>")
+
+    live_durs = dict(stage_durations or {})
+    if stage_key and stage_elapsed_secs is not None:
+        live_durs[stage_key] = live_durs.get(stage_key, 0.0) + stage_elapsed_secs
+    stage_rows = _render_stage_pipeline(
+        parsed["build_type"],
+        stage_key,
+        target_desc=target_desc,
+        subphase=subphase,
+        pct=pct,
+        tasks=tasks,
+        stage_durations=live_durs,
+        preset_stages=preset_stages,
+    )
+    if stage_rows:
+        tg_lines.append("\n🧭 <b>Build Stages:</b>")
+        tg_lines.extend(f"<code>{html.escape(row)}</code>" for row in stage_rows)
+
+    res_lines = _vm_telemetry_lines(active_work_dir=work_dir)
+    telem = _vm_telemetry_summary(active_work_dir=work_dir)
+    if res_lines:
+        tg_lines.append("\n📊 <b>Resources:</b>")
+        tg_lines.extend(f"<code>{html.escape(rl)}</code>" for rl in res_lines)
+    tg_lines.append(f"🕒 <i>Updated {time.strftime('%I:%M:%S %p %Z')}</i>")
+    msg_html = "\n".join(tg_lines)
+
+    result_map = dict(tracked_tg or {})
+    if has_tg:
+        if not result_map:
+            result_map = send_telegram_tracked(msg_html)
+        else:
+            for chat_id, msg_id in list(result_map.items()):
+                ok, missing, retry_after = edit_telegram_message(chat_id, msg_id, msg_html)
+                if missing:
+                    new_map = send_telegram_tracked(msg_html)
+                    if new_map:
+                        result_map.update(new_map)
+                    break
+                if retry_after > 0:
+                    result_map["_retry_until"] = time.monotonic() + retry_after
+                    break
+
+    if has_dc and send_discord_milestone:
+        dc_fields = [
+            {"name": "Stage", "value": f"{stage}" + (f" ({subphase})" if subphase else ""), "inline": True},
+            {"name": "Elapsed", "value": f"`{dur_str}`", "inline": True},
+        ]
+        if pct is not None:
+            dc_fields.append({"name": "Progress", "value": f"`{_progress_bar(pct)}` {tasks}".strip(), "inline": True})
+        if stage_rows:
+            dc_fields.append({"name": "Build Stages", "value": "```\n" + "\n".join(stage_rows) + "\n```", "inline": False})
+        send_discord(f"⏳ Build Progress{batch_suffix}: {label}", telem or host, color=0x3498DB, fields=dc_fields, footer=f"VM: {host}")
+
+    return result_map
+
+
+class BuildProgressReporter:
+    """Event-driven daemon that tracks stage transitions & Soong sub-stages and updates Telegram immediately."""
+
+    def __init__(
+        self,
+        target_desc: str,
+        start_monotonic: float,
+        *,
+        work_dir: str = "",
+        batch_info: str = "",
+        preset_stages: dict[str, str] | None = None,
+        poll_secs: float = 0.5,
+        heartbeat_secs: float = 10.0,
+        pct_step: int = 1,
+    ) -> None:
+        self.target_desc = target_desc
+        self.start_monotonic = start_monotonic
+        self.work_dir = work_dir
+        self.batch_info = batch_info
+        self.preset_stages = dict(preset_stages or {})
+        self.poll_secs = poll_secs
+        self.heartbeat_secs = heartbeat_secs
+        self.pct_step = pct_step
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._tracked_tg: dict[str, int] = {}
+        self.stage_durations: dict[str, float] = {}
+        self._stage_started_at: float = start_monotonic
+        self._active_stage_key: str = ""
+        self._stage_label: str = "Preparing Build"
+        self._subphase: str = ""
+        self._build_type = _parse_target_details(target_desc)["build_type"]
+        self._pipeline_keys = [k for k, _ in _stage_pipeline_for(self._build_type, target_desc)]
+        self._event_cursor: int = 0
+        self._initial_offsets: dict[str, int] = {}
+        for p in _ACTIVE_LOG_CANDIDATES:
+            pp = Path(p)
+            if pp.is_file():
+                try:
+                    self._initial_offsets[str(pp)] = pp.stat().st_size
+                except OSError:
+                    pass
+        self._log_path: Path | None = None
+        self._log_offset: int = 0
+        self._cur_pct: int | None = None
+        self._cur_tasks: str = ""
+        self._compile_locked: bool = False
+        self._package_locked: bool = False
+        self._soong_build_entered: bool = False
+        self.last_stage_key: str = ""
+        clear_stage_events()
+
+    def _record_stage_transition(self, stage_key: str, now: float, label: str = "") -> None:
+        self.last_stage_key = stage_key
+        if stage_key == self._active_stage_key:
+            if label:
+                self._stage_label = label
+            return
+        if self._active_stage_key:
+            delta = max(0.0, now - self._stage_started_at)
+            self.stage_durations[self._active_stage_key] = self.stage_durations.get(self._active_stage_key, 0.0) + delta
+            self._stage_started_at = now
+        self._active_stage_key = stage_key
+        if label:
+            self._stage_label = label
+
+    def _consume_stage_events(self) -> None:
+        events, next_cursor = _pop_stage_events(self._event_cursor)
+        self._event_cursor = next_cursor
+        for ev_ts, ev_key, ev_label in events:
+            mapped_key = ev_key
+            new_subphase = ""
+            if ev_key == "compile" and "config" in self._pipeline_keys:
+                mapped_key = "config"
+                ev_label = "Configure Soong"
+                new_subphase = "Lunch"
+                self._compile_locked = False
+                self._package_locked = False
+                self._soong_build_entered = False
+            elif ev_key == "config":
+                new_subphase = "Installclean" if "installclean" in (ev_label or "").lower() else "Bootstrap"
+                self._compile_locked = False
+                self._package_locked = False
+                self._soong_build_entered = False
+            elif ev_key == "package":
+                self._package_locked = True
+            elif ev_key != "compile":
+                self._compile_locked = False
+                self._package_locked = False
+                self._soong_build_entered = False
+            if mapped_key != self._active_stage_key:
+                self._cur_pct = None
+                self._cur_tasks = ""
+                self._subphase = new_subphase
+            elif new_subphase:
+                self._subphase = new_subphase
+            self._record_stage_transition(mapped_key, ev_ts, ev_label)
+
+    def _poll_log_incremental(self, now: float) -> None:
+        existing = [Path(p) for p in _ACTIVE_LOG_CANDIDATES if Path(p).is_file() and Path(p).stat().st_size > 0]
+        if not existing:
+            return
+        newest = max(existing, key=lambda p: p.stat().st_mtime)
+        try:
+            size = newest.stat().st_size
+            if self._log_path != newest:
+                was_unset = self._log_path is None
+                self._log_path = newest
+                self._log_offset = min(size, self._initial_offsets.get(str(newest), 0)) if was_unset else 0
+            elif size < self._log_offset:
+                self._log_offset = 0
+            if size == self._log_offset:
+                return
+            with newest.open("rb") as fh:
+                fh.seek(self._log_offset)
+                chunk = fh.read()
+                self._log_offset += len(chunk)
+        except OSError:
+            return
+
+        raw = chunk.decode("utf-8", errors="replace").replace("\r", "\n")
+        for line in raw.splitlines():
+            ln = _ANSI_ESCAPE_RE.sub("", line).strip()
+            if not ln:
+                continue
+            low = ln.lower()
+
+            m_stage_ln = _STAGE_KEY_RE.search(ln)
+            if m_stage_ln and m_stage_ln.group(1).lower() == "config":
+                self._compile_locked = False
+                self._soong_build_entered = False
+                self._record_stage_transition("config", now, "Configure Soong")
+                self._subphase = "Installclean" if "installclean" in m_stage_ln.group(2).lower() else "Bootstrap"
+                self._cur_pct = None
+                self._cur_tasks = ""
+                continue
+
+            if ln == _SOONG_FINAL_BUILD_MARKER:
+                self._soong_build_entered = True
+                if self._active_stage_key == "config" and not self._compile_locked:
+                    self._subphase = "Bootstrap"
+                    self._cur_pct = None
+                    self._cur_tasks = ""
+                continue
+
+            if self._active_stage_key == "config" and not self._compile_locked and _STARTING_NINJA_RE.match(low):
+                if self._soong_build_entered or self._subphase not in ("Lunch", "Installclean"):
+                    self._compile_locked = True
+                    self._record_stage_transition("compile", now, "Compile ROM")
+                    self._subphase = ""
+                    self._cur_pct = None
+                    self._cur_tasks = ""
+                continue
+
+            m_ninja = _NINJA_PROGRESS_RE.match(ln)
+            if m_ninja:
+                pct_val = int(m_ninja.group(1))
+                done_n, total_n = int(m_ninja.group(2)), int(m_ninja.group(3))
+                self._cur_tasks = f"{done_n}/{total_n}"
+                desc_low = m_ninja.group(4).lower()
+                soong_phase = _classify_soong_phase(desc_low)
+                if self._active_stage_key == "config" and not self._compile_locked:
+                    self._subphase = soong_phase or self._subphase or "Bootstrap"
+                    self._cur_pct = pct_val
+                elif self._package_locked:
+                    self._cur_pct = pct_val
+                    ota_hit = _classify_ota_line(desc_low)
+                    if ota_hit and ota_hit[0] == "package":
+                        self._subphase = ota_hit[1]
+                elif self._active_stage_key == "base":
+                    self._subphase = soong_phase or ""
+                    self._cur_pct = pct_val
+                elif not self._compile_locked and soong_phase and self._active_stage_key in ("", "init", "sync", "patch"):
+                    self._record_stage_transition("config", now, "Configure Soong")
+                    self._subphase = soong_phase
+                    self._cur_pct = pct_val
+                elif self._active_stage_key in ("", "init", "sync", "patch", "compile"):
+                    self._compile_locked = True
+                    ota_hit = _classify_ota_line(desc_low) if "package" in self._pipeline_keys else None
+                    if ota_hit and ota_hit[0] == "package":
+                        self._package_locked = True
+                        self._record_stage_transition("package", now, "Package OTA")
+                        self._subphase = ota_hit[1]
+                    else:
+                        self._record_stage_transition("compile", now, "Compile ROM")
+                        self._subphase = ota_hit[1] if ota_hit else ""
+                    self._cur_pct = pct_val
+                continue
+
+            if self._active_stage_key in ("config",) and not self._compile_locked:
+                if "installclean" in low:
+                    self._subphase = "Installclean"
+                    continue
+                soong_phase = _classify_soong_phase(low)
+                if soong_phase:
+                    self._subphase = soong_phase
+                    continue
+
+            if "package" in self._pipeline_keys and (self._compile_locked or self._active_stage_key in ("compile", "package")):
+                ota_hit = _classify_ota_line(low)
+                if ota_hit:
+                    if ota_hit[0] == "package":
+                        self._package_locked = True
+                        self._record_stage_transition("package", now, "Package OTA")
+                        self._subphase = ota_hit[1]
+                    elif not self._package_locked:
+                        self._subphase = ota_hit[1]
+                    continue
+
+            m_sync = _REPO_SYNC_PCT_RE.search(ln)
+            if m_sync and self._active_stage_key in ("", "init", "sync", "base"):
+                if self._active_stage_key != "base":
+                    self._record_stage_transition("sync", now, "Sync Sources")
+                self._subphase = m_sync.group(1).capitalize()
+                self._cur_pct = int(m_sync.group(2))
+                self._cur_tasks = f"{m_sync.group(3)}/{m_sync.group(4)} repos"
+                continue
+
+            m_git = _GIT_PROGRESS_RE.search(ln)
+            if m_git and self._active_stage_key in ("", "init", "sync", "donor", "base"):
+                self._subphase = m_git.group(1).split()[0].capitalize()
+                self._cur_pct = int(m_git.group(2))
+                self._cur_tasks = f"{m_git.group(3)}/{m_git.group(4)}"
+                continue
+
+    def start(self) -> None:
+        _load_runtime_env()
+        if not (_has_telegram() or _has_discord()):
+            return
+        self._thread = threading.Thread(target=self._run, name="build-progress-notify", daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        _STAGE_WAKE_EVENT.set()
+        if self._thread and self._thread.is_alive():
+            self._thread.join(timeout=3)
+        self._consume_stage_events()
+        if self._active_stage_key:
+            now = time.monotonic()
+            delta = max(0.0, now - self._stage_started_at)
+            self.stage_durations[self._active_stage_key] = self.stage_durations.get(self._active_stage_key, 0.0) + delta
+            self.last_stage_key = self._active_stage_key
+            self._active_stage_key = ""
+
+    def _run(self) -> None:
+        last_stage_key = ""
+        last_subphase = ""
+        last_pct_bucket = -1
+        last_sent_at = 0.0
+
+        # Wake immediately on first stage announcement (max 1.5s wait)
+        _STAGE_WAKE_EVENT.wait(timeout=1.5)
+        while not self._stop.is_set():
+            _STAGE_WAKE_EVENT.clear()
+            now = time.monotonic()
+            self._consume_stage_events()
+            self._poll_log_incremental(now)
+            if not self._active_stage_key:
+                first_key = "init" if "init" in self._pipeline_keys else self._pipeline_keys[0]
+                self._record_stage_transition(first_key, now, "Preparing Build")
+
+            stage_key = self._active_stage_key
+            subphase = self._subphase
+            stage = self._stage_label
+            pct = self._cur_pct
+
+            stage_elapsed = max(0.0, now - self._stage_started_at)
+
+            pct_bucket = (pct // self.pct_step) if pct is not None else -1
+            stage_changed = stage_key != last_stage_key
+            subphase_changed = subphase != last_subphase
+            if stage_changed or subphase_changed:
+                last_pct_bucket = -1
+            pct_jumped = pct is not None and (pct_bucket > last_pct_bucket or (pct > 0 and last_pct_bucket < 0))
+            heartbeat_due = (now - last_sent_at) >= self.heartbeat_secs
+            retry_until = float(self._tracked_tg.get("_retry_until", 0.0) or 0.0) if isinstance(self._tracked_tg, dict) else 0.0
+
+            if now < retry_until:
+                need_update = False
+            elif stage_changed or subphase_changed or heartbeat_due:
+                need_update = True
+            elif pct_jumped and (now - last_sent_at) >= 4.0:
+                need_update = True
+            else:
+                need_update = False
+            if need_update:
+                dc_milestone = stage_changed or (pct is not None and pct // 25 > (last_pct_bucket * self.pct_step) // 25)
+                tg_ids = {k: v for k, v in self._tracked_tg.items() if not str(k).startswith("_")} if isinstance(self._tracked_tg, dict) else {}
+                self._tracked_tg = notify_build_progress(
+                    self.target_desc,
+                    stage=stage,
+                    stage_key=stage_key,
+                    subphase=subphase,
+                    pct=pct,
+                    tasks=self._cur_tasks,
+                    elapsed_secs=now - self.start_monotonic,
+                    stage_elapsed_secs=stage_elapsed,
+                    stage_durations=self.stage_durations,
+                    preset_stages=self.preset_stages,
+                    work_dir=self.work_dir,
+                    batch_info=self.batch_info,
+                    tracked_tg=tg_ids,
+                    send_discord_milestone=dc_milestone,
+                )
+                last_stage_key = stage_key
+                last_subphase = subphase
+                if pct_bucket > last_pct_bucket:
+                    last_pct_bucket = pct_bucket
+                last_sent_at = now
+
+            _STAGE_WAKE_EVENT.wait(timeout=self.poll_secs)
 
 
 def notify_build_result(
@@ -328,56 +1454,94 @@ def notify_build_result(
     upload_links: list[str] | None = None,
     *,
     duration_secs: float | None = None,
+    stage_durations: dict[str, float] | None = None,
+    preset_stages: dict[str, str] | None = None,
     target_desc: str = "",
+    stage_key: str = "",
+    work_dir: str = "",
+    batch_info: str = "",
 ) -> dict[str, bool]:
-    """Dispatch consolidated build summary (and error log snippet on failure)."""
+    """Dispatch single-target build summary with stages, timings, download links & error logs."""
+    _load_runtime_env()
     has_tg, has_dc = _has_telegram(), _has_discord()
     if not has_tg and not has_dc:
         return {"telegram": False, "discord": False}
 
     host = socket.gethostname()
+    parsed = _parse_target_details(target_desc)
     dur_str = _format_duration(duration_secs)
     links = _clean_links(upload_links)
+    batch_suffix = f" {batch_info}" if batch_info else ""
 
     if failures and successes:
-        status_title, emoji, color = "Build Finished With Errors", "⚠️", 0xFEE75C
+        status_title, emoji, color = f"BUILD FINISHED WITH ERRORS{batch_suffix}", "⚠️", 0xFEE75C
     elif failures:
-        status_title, emoji, color = "Build Failed", "❌", 0xED4245
+        status_title, emoji, color = f"BUILD FAILED{batch_suffix}", "❌", 0xED4245
     else:
-        status_title, emoji, color = "Build Succeeded", "✅", 0x57F287
+        status_title, emoji, color = f"BUILD SUCCEEDED{batch_suffix}", "✅", 0x57F287
+
+    snap = _parse_log_snapshot() if (target_desc and not target_desc.startswith("upload ")) else {}
+    resolved_stage_key = stage_key or snap.get("stage_key", "")
+    stage_rows = (
+        _render_stage_pipeline(
+            parsed["build_type"],
+            resolved_stage_key or ("upload" if not failures else "compile"),
+            target_desc=target_desc,
+            stage_durations=stage_durations,
+            preset_stages=preset_stages,
+            failed=bool(failures),
+            succeeded=not failures,
+        )
+        if target_desc and not target_desc.startswith("upload ")
+        else []
+    )
 
     error_tail = ""
     snippet_file: Path | None = None
     if failures:
         error_tail, snippet_file = _extract_failure_tail(max_lines=18)
 
-    tg_lines = [f"{emoji} <b>{html.escape(status_title)}</b>"]
-    meta_parts = [f"Host: <code>{html.escape(host)}</code>"]
-    if target_desc:
-        meta_parts.append(f"Target: <code>{html.escape(target_desc)}</code>")
+    tg_lines = [
+        f"{emoji} <b>{html.escape(status_title)}</b>",
+        "━━━━━━━━━━━━━━━━",
+        *_format_target_block_tg(target_desc),
+    ]
     if dur_str:
-        meta_parts.append(f"Duration: <code>{html.escape(dur_str)}</code>")
-    tg_lines.append(" | ".join(meta_parts))
+        tg_lines.append(f"⏰ <b>Elapsed:</b> <code>{html.escape(dur_str)}</code>")
+    if stage_rows:
+        tg_lines.append("\n🧭 <b>Build Stages:</b>")
+        tg_lines.extend(f"<code>{html.escape(row)}</code>" for row in stage_rows)
 
     if successes:
-        tg_lines.append("\n<b>Succeeded:</b>")
-        tg_lines.extend(f"• {html.escape(item)}" for item in successes)
+        tg_lines.append("\n<b>✅ Succeeded:</b>")
+        tg_lines.extend(f"  • {html.escape(item)}" for item in successes)
     if failures:
-        tg_lines.append("\n<b>Failed:</b>")
-        tg_lines.extend(f"• {html.escape(item)}" for item in failures)
+        tg_lines.append("\n<b>❌ Failed:</b>")
+        tg_lines.extend(f"  • {html.escape(item)}" for item in failures)
     if links:
-        tg_lines.append("\n<b>Download Links:</b>")
-        tg_lines.extend(f"• {html.escape(link)}" for link in links)
+        tg_lines.append("\n<b>🔗 Download Links:</b>")
+        for link in links:
+            url_m = re.search(r"(https?://\S+)", link)
+            if url_m:
+                label = link[: url_m.start()].strip().rstrip(":")
+                url_val = url_m.group(1)
+                prefix = f"<b>{html.escape(label)}:</b> " if label else ""
+                tg_lines.append(f"  • {prefix}<a href=\"{html.escape(url_val)}\">{html.escape(url_val)}</a>")
+            else:
+                tg_lines.append(f"  • {html.escape(link)}")
+    res_lines = _vm_telemetry_lines(active_work_dir=work_dir, show_net=False)
+    if res_lines:
+        tg_lines.append("\n📊 <b>Resources:</b>")
+        tg_lines.extend(f"<code>{html.escape(rl)}</code>" for rl in res_lines)
     if error_tail:
         preview = error_tail[-1400:]
-        tg_lines.append(f"\n<b>Log Tail:</b>\n<pre>{html.escape(preview)}</pre>")
+        tg_lines.append(f"\n<b>📄 Last Log Lines:</b>\n<pre>{html.escape(preview)}</pre>")
 
-    dc_lines: list[str] = []
-    if target_desc:
-        dc_lines.append(f"**Command:** `{target_desc}`")
-    if dur_str:
-        dc_lines.append(f"**Duration:** `{dur_str}`")
     dc_fields: list[dict] = []
+    if dur_str:
+        dc_fields.append({"name": "Elapsed", "value": f"`{dur_str}`", "inline": True})
+    if stage_rows:
+        dc_fields.append({"name": "Build Stages", "value": "```\n" + "\n".join(stage_rows) + "\n```", "inline": False})
     if successes:
         dc_fields.append({"name": "Succeeded", "value": "\n".join(f"- {s}" for s in successes), "inline": False})
     if failures:
@@ -385,12 +1549,12 @@ def notify_build_result(
     if links:
         dc_fields.append({"name": "Download Links", "value": "\n".join(f"- {l}" for l in links), "inline": False})
     if error_tail:
-        dc_fields.append({"name": "Log Tail", "value": f"```\n{error_tail[-950:]}\n```", "inline": False})
+        dc_fields.append({"name": "Last Log Lines", "value": f"```\n{error_tail[-950:]}\n```", "inline": False})
 
     tg_ok = send_telegram("\n".join(tg_lines)) if has_tg else False
     dc_ok = send_discord(
         f"{emoji} {status_title}",
-        "\n".join(dc_lines),
+        f"**Command:** `{target_desc}`" if target_desc else host,
         color=color,
         fields=dc_fields,
         footer=f"VM: {host}",
@@ -398,11 +1562,118 @@ def notify_build_result(
 
     if failures and snippet_file and snippet_file.is_file():
         if has_tg:
-            send_telegram_document(snippet_file, caption=f"📄 Error log tail for <code>{html.escape(target_desc or host)}</code>")
+            send_telegram_document(snippet_file, caption=f"📄 Error log snippet for <code>{html.escape(target_desc or host)}</code>")
         if has_dc:
             send_discord_file(snippet_file, title="📄 build_error_tail.txt", description=target_desc or host, color=0xED4245)
 
     return {"telegram": tg_ok, "discord": dc_ok}
+
+
+def notify_batch_summary(
+    successes: list[str],
+    failures: list[str],
+    upload_links: list[str] | None = None,
+    *,
+    duration_secs: float | None = None,
+) -> dict[str, bool]:
+    """Send final consolidated summary after a multi-ROM or multi-device batch completes."""
+    _load_runtime_env()
+    has_tg, has_dc = _has_telegram(), _has_discord()
+    if not has_tg and not has_dc:
+        return {"telegram": False, "discord": False}
+
+    host_key, host = _host_label()
+    dur_str = _format_duration(duration_secs)
+    links = _clean_links(upload_links)
+
+    if failures and successes:
+        emoji, title, color = "⚠️", "BATCH BUILD FINISHED WITH ERRORS", 0xFEE75C
+    elif failures:
+        emoji, title, color = "❌", "BATCH BUILD FAILED", 0xED4245
+    else:
+        emoji, title, color = "🏁", "BATCH BUILD COMPLETED", 0x57F287
+
+    tg_lines = [
+        f"{emoji} <b>{title}</b>",
+        "━━━━━━━━━━━━━━━━━━",
+        f"🖥 <b>{host_key}:</b> <code>{html.escape(host)}</code>",
+    ]
+    if dur_str:
+        tg_lines.append(f"⏰ <b>Total Time:</b> <code>{html.escape(dur_str)}</code>")
+    if successes:
+        tg_lines.append(f"\n<b>✅ Succeeded ({len(successes)}):</b>")
+        tg_lines.extend(f"  • {html.escape(item)}" for item in successes)
+    if failures:
+        tg_lines.append(f"\n<b>❌ Failed ({len(failures)}):</b>")
+        tg_lines.extend(f"  • {html.escape(item)}" for item in failures)
+    if links:
+        tg_lines.append("\n<b>🔗 All Download Links:</b>")
+        for link in links:
+            url_m = re.search(r"(https?://\S+)", link)
+            if url_m:
+                label = link[: url_m.start()].strip().rstrip(":")
+                url_val = url_m.group(1)
+                prefix = f"<b>{html.escape(label)}:</b> " if label else ""
+                tg_lines.append(f"  • {prefix}<a href=\"{html.escape(url_val)}\">{html.escape(url_val)}</a>")
+            else:
+                tg_lines.append(f"  • {html.escape(link)}")
+
+    dc_fields: list[dict] = []
+    if dur_str:
+        dc_fields.append({"name": "Total Time", "value": f"`{dur_str}`", "inline": True})
+    if successes:
+        dc_fields.append({"name": f"Succeeded ({len(successes)})", "value": "\n".join(f"- {s}" for s in successes)[:1000], "inline": False})
+    if failures:
+        dc_fields.append({"name": f"Failed ({len(failures)})", "value": "\n".join(f"- {f}" for f in failures)[:1000], "inline": False})
+    if links:
+        dc_fields.append({"name": "Download Links", "value": "\n".join(f"- {l}" for l in links)[:1000], "inline": False})
+
+    return {
+        "telegram": send_telegram("\n".join(tg_lines)) if has_tg else False,
+        "discord": send_discord(f"{emoji} {title}", f"{len(successes)} succeeded, {len(failures)} failed", color=color, fields=dc_fields, footer=f"VM: {host}") if has_dc else False,
+    }
+
+
+def notify_vm_status(
+    state: str,
+    *,
+    reason: str = "",
+    duration_secs: float | None = None,
+) -> dict[str, bool]:
+    """Send explicit VM power / billing state notification (`POWERING_OFF`, `ONLINE`, etc.)."""
+    _load_runtime_env()
+    has_tg, has_dc = _has_telegram(), _has_discord()
+    if not has_tg and not has_dc:
+        return {"telegram": False, "discord": False}
+
+    host = socket.gethostname()
+    norm = (state or "STATUS").upper()
+    if norm in ("POWERING_OFF", "SHUTDOWN", "OFF", "STOPPED"):
+        emoji, title, billing_note, color = "🔌", "VM POWERING OFF (BILLING PAUSED)", "Compute charges paused until VM is restarted.", 0x95A5A6
+    elif norm in ("ONLINE", "RUNNING", "KEPT_ONLINE"):
+        emoji, title, billing_note, color = "🟢", "VM REMAINS ONLINE", "VM is still running (30-min idle watchdog active).", 0xFEE75C
+    else:
+        emoji, title, billing_note, color = "🖥️", f"VM STATUS: {norm}", "", 0x5865F2
+
+    dur_str = _format_duration(duration_secs)
+    tg_lines = [
+        f"{emoji} <b>{html.escape(title)}</b>",
+        "━━━━━━━━━━━━━━━━━━",
+        f"🖥 <b>VM:</b> <code>{html.escape(host)}</code>",
+    ]
+    if reason:
+        tg_lines.append(f"💬 <b>Reason:</b> {html.escape(reason)}")
+    if billing_note:
+        tg_lines.append(f"💰 <b>Billing:</b> {html.escape(billing_note)}")
+    if dur_str:
+        tg_lines.append(f"⏰ <b>Elapsed:</b> <code>{html.escape(dur_str)}</code>")
+    tg_lines.append(f"🕒 {time.strftime('%Y-%m-%d %I:%M %p %Z')}")
+
+    dc_desc = "\n".join(p for p in (f"**Reason:** {reason}" if reason else "", billing_note) if p)
+    return {
+        "telegram": send_telegram("\n".join(tg_lines)) if has_tg else False,
+        "discord": send_discord(f"{emoji} {title}", dc_desc or host, color=color, footer=f"VM: {host}") if has_dc else False,
+    }
 
 
 def notify_upload_result(
@@ -435,19 +1706,47 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     if args.test:
-        res = notify_build_result(
-            ["Notification test from GCP ROM Build Farm"],
-            [],
-            ["https://sourceforge.net/projects/realme-atoll/"],
-            duration_secs=5,
-            target_desc="--test",
-        )
-        print(f">>> Notification test results: Telegram={res['telegram']}, Discord={res['discord']}")
-        ok_any = (not has_tg or res["telegram"]) and (not has_dc or res["discord"])
+        rom_cfg = load_config("rom")
+        sample_rom = next(iter(rom_cfg), "rom")
+        versions = rom_cfg.get(sample_rom, {}).get("versions", {})
+        sample_ver = next(iter(versions), "")
+        devs = list((versions.get(sample_ver) or {}).get("devices", {}).keys())
+        sample_dev = devs[0] if devs else ""
+        target_cmd = f"--rom {sample_rom}" + (f" --ver {sample_ver}" if sample_ver else "") + (f" --dev {sample_dev}" if sample_dev else "")
+        host_key, host = _host_label()
+        parsed = _parse_target_details(target_cmd)
+        label = parsed["target"] + (f" (Android {parsed['version']})" if parsed["version"] else "") + (f" • {parsed['device']}" if parsed["device"] else "")
+        stage_rows = _render_stage_pipeline("rom", "config", subphase="Kati .mk", stage_durations={"init": 12.0, "sync": 320.0, "patch": 4.0, "config": 48.0})
+        res_lines = _vm_telemetry_lines()
+        preview_lines = [
+            "🧪 <b>NOTIFICATION TEST (Progress Format Preview)</b>",
+            "━━━━━━━━━━━━━━━━",
+            f"🖥 <b>{host_key}:</b> <code>{html.escape(host)}</code>",
+            f"📦 <b>Target:</b> <code>{html.escape(label)}</code>",
+            "",
+            f"📈 <code>{_progress_bar(40)} (8000/20000)</code>",
+            "⏰ <b>Elapsed:</b> <code>6m 24s</code>",
+            "",
+            "🧭 <b>Build Stages:</b>",
+            *(f"<code>{html.escape(row)}</code>" for row in stage_rows),
+        ]
+        if res_lines:
+            preview_lines.append("\n📊 <b>Resources:</b>")
+            preview_lines.extend(f"<code>{html.escape(rl)}</code>" for rl in res_lines)
+        preview_lines.append(f"🕒 <i>Tested {time.strftime('%Y-%m-%d %I:%M:%S %p %Z')}</i>")
+        tg_ok = send_telegram("\n".join(preview_lines)) if has_tg else False
+        dc_ok = send_discord("🧪 Notification Test", "\n".join(stage_rows), color=0x5865F2, footer=f"{host_key}: {host}") if has_dc else False
+        print(f">>> Notification test results: Telegram={tg_ok}, Discord={dc_ok}")
+        ok_any = (not has_tg or tg_ok) and (not has_dc or dc_ok)
         return 0 if ok_any else 1
 
     msg = args.message.strip() or "GCP ROM Build Farm notification"
     host = socket.gethostname()
+    if "idle" in msg.lower() and "power" in msg.lower():
+        res = notify_vm_status("POWERING_OFF", reason=msg)
+        print(f">>> Sent notification: Telegram={res['telegram']}, Discord={res['discord']}")
+        return 0
+
     tg_ok = send_telegram(f"🔔 <b>{html.escape(host)}</b>\n{html.escape(msg)}") if has_tg else False
     dc_ok = send_discord(f"🔔 {host}", msg, color=0x5865F2) if has_dc else False
     print(f">>> Sent notification: Telegram={tg_ok}, Discord={dc_ok}")
