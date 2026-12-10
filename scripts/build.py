@@ -34,7 +34,7 @@ for _p in (
         sys.path.append(_p)
 
 from builders.common import banner, env_truthy, get_new_upload_links, get_recorded_upload_links, load_env  # noqa: E402
-from shared.notify import notify_batch_summary, notify_build_result, notify_vm_status  # noqa: E402
+from shared.notify import notify_build_result, notify_vm_status  # noqa: E402
 from builders.kernel import run_cli as run_kernel_cli  # noqa: E402
 from builders.linux import run_cli as run_linux_cli  # noqa: E402
 from builders.port_rom import run_cli as run_port_rom_cli  # noqa: E402
@@ -159,6 +159,7 @@ def main(argv: list[str] | None = None) -> int:
     os.environ["GCP_BUILD_DRY_RUN"] = "1" if args.dry_run else "0"
     os.environ.pop("GCP_FARM_PER_TARGET_NOTIFY", None)
     os.environ.pop("GCP_FARM_BATCH_TOTAL", None)
+    os.environ.pop("GCP_FARM_BATCH_ITEMS", None)
     flag, runner_fn = selected[0]
     target_desc = f"--{flag.replace('_', '-')} {getattr(args, flag)}"
     if args.ver:
@@ -192,10 +193,7 @@ def main(argv: list[str] | None = None) -> int:
     rc = report_summary(successes, failures, upload_links=new_links)
     if not args.dry_run:
         per_target = env_truthy("GCP_FARM_PER_TARGET_NOTIFY", False)
-        batch_total = int(os.environ.get("GCP_FARM_BATCH_TOTAL", "1") or "1")
-        if per_target and batch_total > 1:
-            notify_batch_summary(successes, failures, upload_links=new_links, duration_secs=elapsed)
-        elif not per_target:
+        if not per_target:
             notify_build_result(
                 successes,
                 failures,
