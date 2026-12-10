@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import shlex
 import shutil
@@ -76,22 +77,12 @@ def announce_batch_start(
     variant: str = "",
     work_dir: Path | str = "",
 ) -> None:
-    """Send initial batch queue notification once for multi-ROM / multi-device builds."""
+    """Record multi-target batch metadata so each target sends its own 1-2-3 lifecycle."""
     if env_truthy("GCP_BUILD_DRY_RUN", False) or len(batch_items) <= 1:
         return
     os.environ["GCP_FARM_PER_TARGET_NOTIFY"] = "1"
     os.environ["GCP_FARM_BATCH_TOTAL"] = str(len(batch_items))
-    from shared.notify import notify_build_start
-
-    auto_shut = env_truthy("GCP_BUILD_AUTO_SHUTDOWN", False)
-    notify_build_start(
-        target_desc,
-        variant=variant,
-        work_dir=str(work_dir),
-        auto_shutdown=auto_shut,
-        batch_info=f"({len(batch_items)} targets)",
-        batch_items=batch_items,
-    )
+    os.environ["GCP_FARM_BATCH_ITEMS"] = json.dumps(list(batch_items))
 
 
 @contextmanager
@@ -120,8 +111,25 @@ def build_target_session(
     start_ts = time.monotonic()
     label = display_label or target_desc
 
-    if batch_total <= 1:
-        notify_build_start(target_desc, variant=variant, work_dir=str(work_dir), auto_shutdown=auto_shut)
+    batch_items: list[str] | None = None
+    if batch_total > 1 and batch_index == 1:
+        raw_items = os.environ.get("GCP_FARM_BATCH_ITEMS", "").strip()
+        if raw_items:
+            try:
+                parsed_items = json.loads(raw_items)
+                if isinstance(parsed_items, list) and parsed_items:
+                    batch_items = [str(x) for x in parsed_items]
+            except Exception:
+                pass
+
+    notify_build_start(
+        target_desc,
+        variant=variant,
+        work_dir=str(work_dir),
+        auto_shutdown=auto_shut,
+        batch_info=batch_info,
+        batch_items=batch_items,
+    )
 
     reporter = BuildProgressReporter(
         target_desc,
@@ -143,6 +151,7 @@ def build_target_session(
         elapsed = time.monotonic() - start_ts
         new_links = get_new_upload_links(initial_links)
         final_label = str(session_state.get("label") or label)
+        tracked_tg = reporter.tracked_tg_ids
         if err is None:
             notify_build_result(
                 [final_label],
@@ -152,8 +161,10 @@ def build_target_session(
                 stage_durations=reporter.stage_durations,
                 preset_stages=preset_stages,
                 target_desc=target_desc,
+                variant=variant,
                 work_dir=str(work_dir),
                 batch_info=batch_info,
+                tracked_tg=tracked_tg,
             )
         else:
             notify_build_result(
@@ -165,8 +176,10 @@ def build_target_session(
                 preset_stages=preset_stages,
                 target_desc=target_desc,
                 stage_key=reporter.last_stage_key,
+                variant=variant,
                 work_dir=str(work_dir),
                 batch_info=batch_info,
+                tracked_tg=tracked_tg,
             )
 
 

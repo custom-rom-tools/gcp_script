@@ -25,7 +25,8 @@ from shared.config import find_repo_root, get_display_name, load_config, load_en
 TELEGRAM_MAX_LEN = 4096
 DISCORD_DESC_MAX_LEN = 3900
 HTTP_TIMEOUT_SECS = 15
-LOG_FILE_MAX_BYTES = 5 * 1024 * 1024  # Only attach small text error logs (<= 5 MB)
+LOG_FILE_MAX_BYTES = 48 * 1024 * 1024  # Telegram Bot API document limit is 50 MB
+DISCORD_FILE_MAX_BYTES = 8 * 1024 * 1024  # Discord webhook attachment limit
 
 _LINK_PREFIX_RE = re.compile(r"^\[\d{4}-\d{2}-\d{2}[^\]]+\]\s*")
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
@@ -614,6 +615,24 @@ def _build_multipart_body(
     return b"".join(chunks), f"multipart/form-data; boundary={boundary}"
 
 
+def _send_telegram_to_chat(chat_id: str, message: str, *, parse_mode: str = "HTML") -> bool:
+    token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+    if not token or not chat_id:
+        return False
+    url = f"https://api.telegram.org/bot{token}/sendMessage"
+    all_ok = True
+    for chunk in _chunk_text(message, TELEGRAM_MAX_LEN):
+        payload = {
+            "chat_id": chat_id,
+            "text": chunk,
+            "parse_mode": parse_mode,
+            "disable_web_page_preview": True,
+        }
+        if not _post_json(url, payload, "Telegram"):
+            all_ok = False
+    return all_ok
+
+
 def send_telegram(message: str, *, parse_mode: str = "HTML") -> bool:
     """Send an HTML message to every configured Telegram chat ID."""
     token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
@@ -621,18 +640,10 @@ def send_telegram(message: str, *, parse_mode: str = "HTML") -> bool:
     if not token or not chat_ids:
         return False
 
-    url = f"https://api.telegram.org/bot{token}/sendMessage"
     all_ok = True
     for chat_id in chat_ids:
-        for chunk in _chunk_text(message, TELEGRAM_MAX_LEN):
-            payload = {
-                "chat_id": chat_id,
-                "text": chunk,
-                "parse_mode": parse_mode,
-                "disable_web_page_preview": True,
-            }
-            if not _post_json(url, payload, "Telegram"):
-                all_ok = False
+        if not _send_telegram_to_chat(chat_id, message, parse_mode=parse_mode):
+            all_ok = False
     return all_ok
 
 
@@ -688,8 +699,14 @@ def edit_telegram_message(chat_id: str, message_id: int, message: str, *, parse_
     return False, missing, retry_after
 
 
-def send_telegram_document(file_path: Path, caption: str = "", *, parse_mode: str = "HTML") -> bool:
-    """Attach a failure log snippet (.txt) via Telegram sendDocument."""
+def send_telegram_document(
+    file_path: Path,
+    caption: str = "",
+    *,
+    parse_mode: str = "HTML",
+    timeout: int = 120,
+) -> bool:
+    """Attach a log file via Telegram sendDocument."""
     token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
     chat_ids = _telegram_chat_ids()
     if not token or not chat_ids or not file_path.is_file():
@@ -712,7 +729,7 @@ def send_telegram_document(file_path: Path, caption: str = "", *, parse_mode: st
             headers={"Content-Type": content_type, "User-Agent": "gcp-rom-farm/1.0"},
             method="POST",
         )
-        if not _post_request(req, "Telegram Document", timeout=HTTP_TIMEOUT_SECS):
+        if not _post_request(req, "Telegram Document", timeout=timeout):
             all_ok = False
     return all_ok
 
@@ -757,13 +774,13 @@ def send_discord_file(
     description: str = "",
     color: int = 0xED4245,
 ) -> bool:
-    """Attach a failure log snippet (.txt) to DISCORD_WEBHOOK_URL."""
+    """Attach a failure log file to DISCORD_WEBHOOK_URL."""
     webhook_url = os.environ.get("DISCORD_WEBHOOK_URL", "").strip()
     if not webhook_url or not file_path.is_file():
         return False
 
     size = file_path.stat().st_size
-    if size == 0 or size > LOG_FILE_MAX_BYTES:
+    if size == 0 or size > DISCORD_FILE_MAX_BYTES:
         return False
 
     payload: dict = {}
@@ -788,14 +805,43 @@ def _clean_links(raw_links: list[str] | None) -> list[str]:
     return [_LINK_PREFIX_RE.sub("", line.strip()) for line in raw_links if line and line.strip()]
 
 
-def _extract_failure_tail(max_lines: int = 25) -> tuple[str, Path | None]:
+def _find_latest_build_log(work_dir: str = "") -> Path | None:
+    """Return most recently modified non-empty build log across workspace and mount candidates."""
+    candidates: list[Path] = []
+    if work_dir:
+        wp = Path(work_dir)
+        candidates.extend((wp / "build.log", wp.parent / "build.log"))
+    candidates.extend(Path(p) for p in _LOG_CANDIDATES)
+    seen: set[Path] = set()
+    existing: list[Path] = []
+    for p in candidates:
+        try:
+            rp = p.resolve() if p.exists() else p
+        except OSError:
+            rp = p
+        if rp in seen:
+            continue
+        seen.add(rp)
+        if p.is_file():
+            try:
+                if p.stat().st_size > 0:
+                    existing.append(p)
+            except OSError:
+                pass
+    return max(existing, key=lambda p: p.stat().st_mtime) if existing else None
+
+
+def _extract_failure_tail(max_lines: int = 25, log_path: Path | None = None) -> tuple[str, Path | None]:
     """Read tail lines of newest build log on failure and save a clean .txt snippet."""
-    existing = [Path(p) for p in _LOG_CANDIDATES if Path(p).is_file() and Path(p).stat().st_size > 0]
-    if not existing:
+    newest = log_path or _find_latest_build_log()
+    if newest is None or not newest.is_file():
         return "", None
-    newest = max(existing, key=lambda p: p.stat().st_mtime)
     try:
-        raw = newest.read_text(encoding="utf-8", errors="replace").replace("\r", "\n")
+        size = newest.stat().st_size
+        with newest.open("rb") as fh:
+            if size > 524288:
+                fh.seek(size - 524288)
+            raw = fh.read().decode("utf-8", errors="replace").replace("\r", "\n")
     except OSError:
         return "", None
 
@@ -811,6 +857,24 @@ def _extract_failure_tail(max_lines: int = 25) -> tuple[str, Path | None]:
         return tail, snippet_file
     except OSError:
         return tail, None
+
+
+def _upload_log_to_gofile(log_path: Path) -> str:
+    """Upload a failure build log to Gofile when too large/rejected for Telegram, returning URL."""
+    if not log_path.is_file() or log_path.stat().st_size == 0:
+        return ""
+    try:
+        scripts_dir = str(find_repo_root() / "scripts")
+        if scripts_dir not in sys.path:
+            sys.path.append(scripts_dir)
+        from uploader.providers import upload_fallback
+
+        uploaded = upload_fallback([log_path], remote_subdir="logs")
+        if uploaded:
+            return uploaded[0][2]
+    except Exception:
+        pass
+    return ""
 
 
 def _classify_ota_line(line_low: str) -> tuple[str, str] | None:
@@ -946,6 +1010,102 @@ def _parse_log_snapshot(log_path: Path | None = None) -> dict:
     return {"stage_key": stage_key, "stage": stage or stage_key, "subphase": subphase, "pct": pct, "tasks": tasks}
 
 
+def _target_display_label(target_desc: str, *, parsed: dict[str, str] | None = None) -> str:
+    """Build single-line display label like `Lunaris AOSP (Android 16) • RMX2170`."""
+    p = parsed if parsed is not None else _parse_target_details(target_desc)
+    label = p["target"] or target_desc
+    if p["version"]:
+        label = f"{label} (Android {p['version']})"
+    if p["flavor"]:
+        label = f"{label} [{p['flavor'].upper()}]"
+    if p.get("kernel_only"):
+        label = f"{label} [Kernel Only]"
+    if p["device"]:
+        label = f"{label} • {p['device']}"
+    return label
+
+
+def _format_links_tg(links: list[str]) -> list[str]:
+    rows: list[str] = []
+    for link in links:
+        url_m = re.search(r"(https?://\S+)", link)
+        if url_m:
+            label = link[: url_m.start()].strip().rstrip(":")
+            url_val = url_m.group(1)
+            prefix = f"<b>{html.escape(label)}:</b> " if label else ""
+            rows.append(f"  • {prefix}<a href=\"{html.escape(url_val)}\">{html.escape(url_val)}</a>")
+        else:
+            rows.append(f"  • {html.escape(link)}")
+    return rows
+
+
+def _deliver_final_telegram_card(msg_html: str, tracked_tg: dict[str, int] | None) -> bool:
+    """Update tracked progress message(s) in-place, retrying on rate limit or falling back to new send."""
+    chat_ids = _telegram_chat_ids()
+    if not chat_ids:
+        return False
+    tracked = {str(k): int(v) for k, v in (tracked_tg or {}).items() if not str(k).startswith("_") and isinstance(v, int)}
+    if not tracked:
+        return send_telegram(msg_html)
+
+    all_ok = True
+    for chat_id in chat_ids:
+        msg_id = tracked.get(chat_id)
+        if not msg_id:
+            if not _send_telegram_to_chat(chat_id, msg_html):
+                all_ok = False
+            continue
+        ok, missing, retry_after = edit_telegram_message(chat_id, msg_id, msg_html)
+        if not ok and not missing and retry_after > 0:
+            time.sleep(min(retry_after + 0.5, 20.0))
+            ok, missing, _ = edit_telegram_message(chat_id, msg_id, msg_html)
+        if not ok:
+            if not _send_telegram_to_chat(chat_id, msg_html):
+                all_ok = False
+    return all_ok
+
+
+def _build_error_log_caption(batch_suffix: str, target_label: str, error_tail: str, *, limit: int = 1024) -> str:
+    """Build HTML-safe Telegram document caption bounded strictly to <= 1024 characters."""
+    header = [
+        f"📄 <b>ERROR LOG{html.escape(batch_suffix)}</b>",
+        "━━━━━━━━━━━━━━━━",
+    ]
+    if target_label:
+        header.append(f"📦 <b>Target:</b> <code>{html.escape(target_label)}</code>")
+    prefix = "\n".join(header)
+    if not error_tail.strip():
+        return prefix[:limit]
+
+    budget = limit - len(prefix) - len("\n\n<pre></pre>") - 4
+    if budget < 60:
+        return prefix[:limit]
+
+    lines = error_tail.strip().splitlines()
+    chosen: list[str] = []
+    for ln in reversed(lines):
+        candidate = "\n".join([ln, *chosen]) if chosen else ln
+        if len(html.escape(candidate)) > budget:
+            break
+        chosen.insert(0, ln)
+    if not chosen and lines:
+        plain = lines[-1]
+        while plain and len(html.escape(plain)) > budget:
+            plain = plain[max(1, len(plain) - 20):]
+            break
+        raw_tail = lines[-1]
+        # Keep the end of the final error line within the escaped budget
+        step = max(40, budget // 2)
+        raw_tail = raw_tail[-step:]
+        while raw_tail and len(html.escape(raw_tail)) > budget:
+            raw_tail = raw_tail[10:]
+        chosen = [raw_tail] if raw_tail else []
+
+    if not chosen:
+        return prefix[:limit]
+    return f"{prefix}\n\n<pre>{html.escape(chr(10).join(chosen))}</pre>"
+
+
 def _host_label() -> tuple[str, str]:
     """Return ('VM', hostname) on Linux build hosts and ('Host', hostname) elsewhere."""
     host = socket.gethostname()
@@ -988,8 +1148,8 @@ def notify_build_start(
 
     host = socket.gethostname()
     parsed = _parse_target_details(target_desc)
-    suffix = f" ({batch_info})" if batch_info else ""
-    header = "🚀 <b>BATCH BUILD STARTED" + (f" {html.escape(batch_info)}" if batch_info else "") + "</b>" if batch_items else f"🚀 <b>BUILD STARTED{html.escape(suffix)}</b>"
+    suffix = f" {batch_info}" if batch_info else ""
+    header = f"🚀 <b>BUILD STARTED{html.escape(suffix)}</b>"
 
     tg_lines = [
         header,
@@ -1060,15 +1220,7 @@ def notify_build_progress(
         "━━━━━━━━━━━━━━━━",
         f"🖥 <b>{host_key}:</b> <code>{html.escape(host)}</code>",
     ]
-    label = parsed["target"] or target_desc
-    if parsed["version"]:
-        label = f"{label} (Android {parsed['version']})"
-    if parsed["flavor"]:
-        label = f"{label} [{parsed['flavor'].upper()}]"
-    if parsed.get("kernel_only"):
-        label = f"{label} [Kernel Only]"
-    if parsed["device"]:
-        label = f"{label} • {parsed['device']}"
+    label = _target_display_label(target_desc, parsed=parsed)
     tg_lines.append(f"📦 <b>Target:</b> <code>{html.escape(label)}</code>")
 
     if pct is not None:
@@ -1370,7 +1522,7 @@ class BuildProgressReporter:
         self._stop.set()
         _STAGE_WAKE_EVENT.set()
         if self._thread and self._thread.is_alive():
-            self._thread.join(timeout=3)
+            self._thread.join(timeout=5)
         self._consume_stage_events()
         if self._active_stage_key:
             now = time.monotonic()
@@ -1378,6 +1530,17 @@ class BuildProgressReporter:
             self.stage_durations[self._active_stage_key] = self.stage_durations.get(self._active_stage_key, 0.0) + delta
             self.last_stage_key = self._active_stage_key
             self._active_stage_key = ""
+
+    @property
+    def tracked_tg_ids(self) -> dict[str, int]:
+        """Return valid `{chat_id: message_id}` entries for final in-place result edit."""
+        if not isinstance(self._tracked_tg, dict):
+            return {}
+        return {
+            str(k): int(v)
+            for k, v in self._tracked_tg.items()
+            if not str(k).startswith("_") and isinstance(v, int)
+        }
 
     def _run(self) -> None:
         last_stage_key = ""
@@ -1458,113 +1621,166 @@ def notify_build_result(
     preset_stages: dict[str, str] | None = None,
     target_desc: str = "",
     stage_key: str = "",
+    variant: str = "",
     work_dir: str = "",
     batch_info: str = "",
+    tracked_tg: dict[str, int] | None = None,
 ) -> dict[str, bool]:
-    """Dispatch single-target build summary with stages, timings, download links & error logs."""
+    """Update live progress into Success/Failed (stages only on failure) and send Links or Error Log separately."""
     _load_runtime_env()
     has_tg, has_dc = _has_telegram(), _has_discord()
     if not has_tg and not has_dc:
         return {"telegram": False, "discord": False}
 
-    host = socket.gethostname()
+    host_key, host = _host_label()
     parsed = _parse_target_details(target_desc)
+    target_label = _target_display_label(target_desc, parsed=parsed)
     dur_str = _format_duration(duration_secs)
     links = _clean_links(upload_links)
     batch_suffix = f" {batch_info}" if batch_info else ""
 
     if failures and successes:
-        status_title, emoji, color = f"BUILD FINISHED WITH ERRORS{batch_suffix}", "⚠️", 0xFEE75C
+        status_title, emoji, color, time_word = f"BUILD FINISHED WITH ERRORS{batch_suffix}", "⚠️", 0xFEE75C, "Finished"
     elif failures:
-        status_title, emoji, color = f"BUILD FAILED{batch_suffix}", "❌", 0xED4245
+        status_title, emoji, color, time_word = f"BUILD FAILED{batch_suffix}", "❌", 0xED4245, "Failed"
     else:
-        status_title, emoji, color = f"BUILD SUCCEEDED{batch_suffix}", "✅", 0x57F287
+        status_title, emoji, color, time_word = f"BUILD SUCCEEDED{batch_suffix}", "✅", 0x57F287, "Completed"
 
-    snap = _parse_log_snapshot() if (target_desc and not target_desc.startswith("upload ")) else {}
-    resolved_stage_key = stage_key or snap.get("stage_key", "")
-    stage_rows = (
-        _render_stage_pipeline(
+    # Build Stages are shown ONLY on Progress and Failed messages (not on Build Success).
+    stage_rows: list[str] = []
+    if failures and target_desc and not target_desc.startswith("upload "):
+        snap = _parse_log_snapshot()
+        resolved_stage_key = stage_key or snap.get("stage_key", "")
+        stage_rows = _render_stage_pipeline(
             parsed["build_type"],
-            resolved_stage_key or ("upload" if not failures else "compile"),
+            resolved_stage_key or "compile",
             target_desc=target_desc,
             stage_durations=stage_durations,
             preset_stages=preset_stages,
-            failed=bool(failures),
-            succeeded=not failures,
+            failed=True,
+            succeeded=False,
         )
-        if target_desc and not target_desc.startswith("upload ")
-        else []
-    )
-
-    error_tail = ""
-    snippet_file: Path | None = None
-    if failures:
-        error_tail, snippet_file = _extract_failure_tail(max_lines=18)
 
     tg_lines = [
         f"{emoji} <b>{html.escape(status_title)}</b>",
         "━━━━━━━━━━━━━━━━",
-        *_format_target_block_tg(target_desc),
+        f"🖥 <b>{host_key}:</b> <code>{html.escape(host)}</code>",
+        f"📦 <b>Target:</b> <code>{html.escape(target_label)}</code>",
     ]
+    if variant:
+        tg_lines.append(f"⚙️ <b>Variant:</b> <code>{html.escape(variant)}</code>")
     if dur_str:
-        tg_lines.append(f"⏰ <b>Elapsed:</b> <code>{html.escape(dur_str)}</code>")
+        tg_lines.append(f"\n⏰ <b>Elapsed:</b> <code>{html.escape(dur_str)}</code>")
     if stage_rows:
         tg_lines.append("\n🧭 <b>Build Stages:</b>")
         tg_lines.extend(f"<code>{html.escape(row)}</code>" for row in stage_rows)
 
-    if successes:
+    if successes and failures:
         tg_lines.append("\n<b>✅ Succeeded:</b>")
         tg_lines.extend(f"  • {html.escape(item)}" for item in successes)
     if failures:
         tg_lines.append("\n<b>❌ Failed:</b>")
         tg_lines.extend(f"  • {html.escape(item)}" for item in failures)
-    if links:
-        tg_lines.append("\n<b>🔗 Download Links:</b>")
-        for link in links:
-            url_m = re.search(r"(https?://\S+)", link)
-            if url_m:
-                label = link[: url_m.start()].strip().rstrip(":")
-                url_val = url_m.group(1)
-                prefix = f"<b>{html.escape(label)}:</b> " if label else ""
-                tg_lines.append(f"  • {prefix}<a href=\"{html.escape(url_val)}\">{html.escape(url_val)}</a>")
-            else:
-                tg_lines.append(f"  • {html.escape(link)}")
+
     res_lines = _vm_telemetry_lines(active_work_dir=work_dir, show_net=False)
     if res_lines:
         tg_lines.append("\n📊 <b>Resources:</b>")
         tg_lines.extend(f"<code>{html.escape(rl)}</code>" for rl in res_lines)
-    if error_tail:
-        preview = error_tail[-1400:]
-        tg_lines.append(f"\n<b>📄 Last Log Lines:</b>\n<pre>{html.escape(preview)}</pre>")
+    tg_lines.append(f"🕒 <i>{time_word} {time.strftime('%I:%M:%S %p %Z')}</i>")
 
     dc_fields: list[dict] = []
+    if variant:
+        dc_fields.append({"name": "Variant", "value": f"`{variant}`", "inline": True})
     if dur_str:
         dc_fields.append({"name": "Elapsed", "value": f"`{dur_str}`", "inline": True})
     if stage_rows:
         dc_fields.append({"name": "Build Stages", "value": "```\n" + "\n".join(stage_rows) + "\n```", "inline": False})
-    if successes:
+    if successes and failures:
         dc_fields.append({"name": "Succeeded", "value": "\n".join(f"- {s}" for s in successes), "inline": False})
     if failures:
         dc_fields.append({"name": "Failed", "value": "\n".join(f"- {f}" for f in failures), "inline": False})
-    if links:
-        dc_fields.append({"name": "Download Links", "value": "\n".join(f"- {l}" for l in links), "inline": False})
-    if error_tail:
-        dc_fields.append({"name": "Last Log Lines", "value": f"```\n{error_tail[-950:]}\n```", "inline": False})
 
-    tg_ok = send_telegram("\n".join(tg_lines)) if has_tg else False
+    tg_ok = _deliver_final_telegram_card("\n".join(tg_lines), tracked_tg) if has_tg else False
     dc_ok = send_discord(
         f"{emoji} {status_title}",
-        f"**Command:** `{target_desc}`" if target_desc else host,
+        f"**Target:** `{target_label}`" if target_label else host,
         color=color,
         fields=dc_fields,
         footer=f"VM: {host}",
     ) if has_dc else False
 
-    if failures and snippet_file and snippet_file.is_file():
+    # Message 3: Separate Download Links (on success) or Error Log / File / Gofile Link (on failure)
+    if links and (not failures or successes):
         if has_tg:
-            send_telegram_document(snippet_file, caption=f"📄 Error log snippet for <code>{html.escape(target_desc or host)}</code>")
+            link_lines = [
+                f"🔗 <b>DOWNLOAD LINKS{html.escape(batch_suffix)}</b>",
+                "━━━━━━━━━━━━━━━━",
+                f"📦 <b>Target:</b> <code>{html.escape(target_label)}</code>",
+                "",
+                *_format_links_tg(links),
+            ]
+            send_telegram("\n".join(link_lines))
         if has_dc:
-            send_discord_file(snippet_file, title="📄 build_error_tail.txt", description=target_desc or host, color=0xED4245)
+            send_discord(
+                f"🔗 Download Links{batch_suffix}",
+                f"**Target:** `{target_label}`",
+                color=0x57F287,
+                fields=[{"name": "Links", "value": "\n".join(f"- {l}" for l in links)[:1000], "inline": False}],
+                footer=f"VM: {host}",
+            )
+
+    if failures:
+        full_log = _find_latest_build_log(work_dir=work_dir)
+        error_tail, snippet_file = _extract_failure_tail(max_lines=22, log_path=full_log)
+        gofile_url = ""
+
+        if has_tg:
+            sent_log_doc = False
+            if full_log is not None and full_log.is_file():
+                try:
+                    log_size = full_log.stat().st_size
+                except OSError:
+                    log_size = 0
+                if 0 < log_size <= LOG_FILE_MAX_BYTES:
+                    caption = _build_error_log_caption(batch_suffix, target_label, error_tail)
+                    sent_log_doc = send_telegram_document(full_log, caption=caption)
+                if not sent_log_doc and log_size > 0:
+                    gofile_url = _upload_log_to_gofile(full_log)
+
+            if not sent_log_doc:
+                err_lines = [
+                    f"📄 <b>ERROR LOG{html.escape(batch_suffix)}</b>",
+                    "━━━━━━━━━━━━━━━━",
+                    f"📦 <b>Target:</b> <code>{html.escape(target_label)}</code>",
+                ]
+                if gofile_url:
+                    err_lines.append(f"🔗 <b>Full Log (Gofile):</b> <a href=\"{html.escape(gofile_url)}\">{html.escape(gofile_url)}</a>")
+                if error_tail:
+                    err_lines.append(f"\n<pre>{html.escape(error_tail[-1800:])}</pre>")
+                elif failures:
+                    err_lines.append(f"\n❌ <code>{html.escape(failures[-1])}</code>")
+                send_telegram("\n".join(err_lines))
+                if not gofile_url and snippet_file and snippet_file.is_file():
+                    send_telegram_document(snippet_file, caption=f"📄 Error tail for <code>{html.escape(target_label or host)}</code>")
+
+        if has_dc:
+            sent_dc_doc = False
+            if full_log is not None and full_log.is_file():
+                try:
+                    dc_log_size = full_log.stat().st_size
+                except OSError:
+                    dc_log_size = 0
+                if 0 < dc_log_size <= DISCORD_FILE_MAX_BYTES:
+                    sent_dc_doc = send_discord_file(full_log, title=f"📄 Error Log{batch_suffix}", description=target_label or host, color=0xED4245)
+                elif not gofile_url and dc_log_size > 0:
+                    gofile_url = _upload_log_to_gofile(full_log)
+            if not sent_dc_doc:
+                dc_err_fields: list[dict] = []
+                if gofile_url:
+                    dc_err_fields.append({"name": "Full Log (Gofile)", "value": gofile_url, "inline": False})
+                if error_tail:
+                    dc_err_fields.append({"name": "Last Log Lines", "value": f"```\n{error_tail[-950:]}\n```", "inline": False})
+                send_discord(f"📄 Error Log{batch_suffix}", f"**Target:** `{target_label or host}`", color=0xED4245, fields=dc_err_fields, footer=f"VM: {host}")
 
     return {"telegram": tg_ok, "discord": dc_ok}
 
@@ -1608,15 +1824,7 @@ def notify_batch_summary(
         tg_lines.extend(f"  • {html.escape(item)}" for item in failures)
     if links:
         tg_lines.append("\n<b>🔗 All Download Links:</b>")
-        for link in links:
-            url_m = re.search(r"(https?://\S+)", link)
-            if url_m:
-                label = link[: url_m.start()].strip().rstrip(":")
-                url_val = url_m.group(1)
-                prefix = f"<b>{html.escape(label)}:</b> " if label else ""
-                tg_lines.append(f"  • {prefix}<a href=\"{html.escape(url_val)}\">{html.escape(url_val)}</a>")
-            else:
-                tg_lines.append(f"  • {html.escape(link)}")
+        tg_lines.extend(_format_links_tg(links))
 
     dc_fields: list[dict] = []
     if dur_str:
