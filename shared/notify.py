@@ -20,7 +20,7 @@ import urllib.request
 import uuid
 from pathlib import Path
 
-from shared.config import find_repo_root, get_display_name, load_config, load_env_files
+from shared.config import find_repo_root, get_build_defaults, get_display_name, load_config, load_env_files
 
 TELEGRAM_MAX_LEN = 4096
 DISCORD_DESC_MAX_LEN = 3900
@@ -37,7 +37,10 @@ _STAGE_KEY_RE = re.compile(r">>>\s*\[STAGE:([a-z0-9_-]+)\]\s*(.*)$", re.IGNORECA
 _SOONG_FINAL_BUILD_MARKER = ">>> [SOONG_FINAL_BUILD]"
 _STARTING_NINJA_RE = re.compile(r"^starting ninja(?:\.\.\.)?$", re.IGNORECASE)
 
-_MOUNT_CANDIDATES = ("/mnt/rom", "/mnt/port_rom", "/mnt/recovery", "/mnt/kernel", "/mnt/linux")
+_MOUNT_CANDIDATES = tuple(
+    get_build_defaults(target)["disk_mount"]
+    for target in ("rom", "port_rom", "recovery", "kernel", "linux")
+)
 _IGNORED_FS_TYPES = frozenset({"proc", "sysfs", "devtmpfs", "devpts", "tmpfs", "cgroup", "cgroup2", "squashfs", "overlay", "debugfs", "tracefs", "securityfs", "pstore", "efivarfs", "fusectl", "configfs", "hugetlbfs", "mqueue", "binfmt_misc", "autofs"})
 
 _BUILD_STAGE_PIPELINES = {
@@ -83,26 +86,18 @@ _BUILD_STAGE_PIPELINES = {
     ),
 }
 
+_BUILD_MOUNTS = tuple(
+    get_build_defaults(target)["disk_mount"].rstrip("/")
+    for target in ("rom", "recovery", "kernel", "linux", "port_rom")
+)
 _LOG_CANDIDATES = (
-    "/mnt/rom/build.log.failed",
-    "/mnt/recovery/build.log.failed",
-    "/mnt/kernel/build.log.failed",
-    "/mnt/linux/build.log.failed",
-    "/mnt/port_rom/build.log.failed",
-    "/mnt/rom/build.log",
-    "/mnt/recovery/build.log",
-    "/mnt/kernel/build.log",
-    "/mnt/linux/build.log",
-    "/mnt/port_rom/build.log",
+    *(f"{mount}/build.log.failed" for mount in _BUILD_MOUNTS),
+    *(f"{mount}/build.log" for mount in _BUILD_MOUNTS),
     "/tmp/build.log",
 )
 
 _ACTIVE_LOG_CANDIDATES = (
-    "/mnt/rom/build.log",
-    "/mnt/recovery/build.log",
-    "/mnt/kernel/build.log",
-    "/mnt/linux/build.log",
-    "/mnt/port_rom/build.log",
+    *(f"{mount}/build.log" for mount in _BUILD_MOUNTS),
     "/tmp/build.log",
 )
 
@@ -922,7 +917,7 @@ def _parse_log_snapshot(log_path: Path | None = None) -> dict:
         if m_stage:
             raw_k = m_stage.group(1).lower()
             raw_lbl = m_stage.group(2).strip() or raw_k
-            if raw_k == "compile" and any(x in raw_lbl.lower() for x in ("compile ", "bacon", "recovery", "halium", "hybris")):
+            if raw_k == "compile":
                 stage_key, stage, subphase = "config", "Configure Soong", "Lunch"
                 soong_build_entered = False
                 compile_locked = False
@@ -1011,7 +1006,7 @@ def _parse_log_snapshot(log_path: Path | None = None) -> dict:
 
 
 def _target_display_label(target_desc: str, *, parsed: dict[str, str] | None = None) -> str:
-    """Build single-line display label like `Lunaris AOSP (Android 16) • RMX2170`."""
+    """Build a concise display label from configured build metadata."""
     p = parsed if parsed is not None else _parse_target_details(target_desc)
     label = p["target"] or target_desc
     if p["version"]:
@@ -1169,7 +1164,7 @@ def notify_build_start(
     if res_lines:
         tg_lines.append("📊 <b>Resources:</b>")
         tg_lines.extend(f"<code>{html.escape(rl)}</code>" for rl in res_lines)
-    tg_lines.append(f"🕒 <b>Started:</b> {time.strftime('%Y-%m-%d %I:%M %p %Z')}")
+    tg_lines.append(f"🕒 <b>Started:</b> {time.strftime('%d-%m-%Y %I:%M %p %Z')}")
 
     dc_fields = [{"name": "VM", "value": f"`{host}`", "inline": True}]
     if parsed["target"]:

@@ -10,6 +10,7 @@ from pathlib import Path
 from cli.infra.gcloud import REPO_ROOT
 from cli.infra.ssh import is_vm_running, vm_exec, vm_pull
 from cli.targets import ARTIFACT_NAMES, DOWNLOAD_SPECS, get_download_spec
+from shared.config import get_build_defaults
 
 PATTERNS = {k: v["patterns"] for k, v in DOWNLOAD_SPECS.items() if "patterns" in v}
 
@@ -20,7 +21,10 @@ def find_remote_artifacts(vm: dict, artifact_type: str) -> list[tuple[str, str]]
     patterns = spec.get("patterns") or PATTERNS["rom"]
     quoted_patterns = " ".join(f"-name {shlex.quote(pat)}" for pat in patterns)
     quoted_patterns = quoted_patterns.replace(" -name ", " -o -name ")
-    roots = spec.get("roots", "/mnt/rom /mnt/recovery /mnt/kernel /mnt/linux /mnt/port_rom /tmp")
+    roots = spec.get("roots") or " ".join(
+        get_build_defaults(target)["disk_mount"]
+        for target in ("rom", "recovery", "kernel", "linux", "port_rom")
+    ) + " /tmp"
     path_filter = spec.get("path_filter", "-path '*/out/target/product/*'")
     name_filter = spec.get("name_filter", "")
     cmd = (
@@ -94,12 +98,14 @@ def download_log_smart(vm: dict, remote_path: str = "", local_dir: Path | None =
 
     target_remote = remote_path
     if not target_remote:
+        log_paths = " ".join(
+            shlex.quote(f"{get_build_defaults(target)['disk_mount'].rstrip('/')}/{filename}")
+            for target in ("rom", "recovery", "kernel", "linux", "port_rom")
+            for filename in ("build.log.failed", "build.log")
+        )
         res = vm_exec(
             vm,
-            "ls -t /mnt/rom/build.log.failed /mnt/recovery/build.log.failed "
-            "/mnt/kernel/build.log.failed /mnt/linux/build.log.failed /mnt/port_rom/build.log.failed "
-            "/mnt/rom/build.log /mnt/recovery/build.log /mnt/kernel/build.log /mnt/linux/build.log "
-            "/mnt/port_rom/build.log /tmp/build.log 2>/dev/null | head -n 1",
+            f"ls -t {log_paths} /tmp/build.log 2>/dev/null | head -n 1",
             check=False, timeout=15,
         )
         target_remote = (res.stdout or "").strip()

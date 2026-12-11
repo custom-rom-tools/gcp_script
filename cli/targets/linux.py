@@ -1,4 +1,4 @@
-"""Linux OS (Ubuntu Touch / Sailfish OS) target menus, device prompts, CLI args, and runner spec."""
+"""Linux OS target menus, device prompts, CLI args, and runner spec."""
 
 from __future__ import annotations
 
@@ -6,55 +6,71 @@ import argparse
 import os
 import sys
 
-from cli.infra.disk import DISK_PRESETS, resolve_build_disk
+from cli.infra.disk import MOUNT_POINTS, resolve_build_disk
 from cli.infra.runner import dispatch_build
 from cli.ui.prompts import (
-    CYAN, GREEN, MAGENTA, NC, RED, YELLOW,
+    CYAN, GREEN, NC, RED, YELLOW,
     clear_screen, pause, print_divider, print_header,
     prompt_build_options, prompt_build_variant, prompt_simple_device, read_input,
 )
-from shared.config import DEVICE_ORDER, get_display_name, load_config, resolve_entry
+from shared.config import get_display_name, load_config, resolve_entry
 
-CLI_COMMANDS = ("linux", "build-linux", "ubuntu", "sailfish", "halium", "hybris")
-FORCED_COMMANDS = ("ubuntu", "sailfish", "halium", "hybris")
+LINUX_CONFIG = load_config("linux")
+LINUX_COMMANDS = tuple(
+    dict.fromkeys(
+        name
+        for key, cfg in LINUX_CONFIG.items()
+        for name in (key, *(cfg.get("aliases") or []))
+    )
+)
+CLI_COMMANDS = ("linux", "build-linux", *LINUX_COMMANDS)
+FORCED_COMMANDS = LINUX_COMMANDS
 
-DOWNLOAD_SPECS = {
-    "linux": {
-        "label": "Linux OS Builds",
-        "patterns": [
-            "UbuntuTouch*.zip", "SailfishOS*.zip", "*.zip",
-            "halium-boot.img", "hybris-boot.img", "boot.img", "dtbo.img",
-            "system.img", "vendor.img", "odm.img", "*sha256*", "*md5*",
-        ],
-        "roots": "/mnt/linux /mnt/rom /tmp",
-        "path_filter": "-path '*/out/target/product/*'",
-        "name_filter": "-not -iname '*target_files*' -not -iname '*symbols*' -not -iname 'ota*'",
-    },
-    "linux-ubuntu": {
-        "label": "Ubuntu Touch Builds",
-        "patterns": [
-            "UbuntuTouch*.zip", "*halium*.zip", "halium-boot.img", "dtbo.img",
-            "system.img", "vendor.img", "odm.img", "*sha256*", "*md5*",
-        ],
-        "roots": "/mnt/linux /mnt/rom /tmp",
-        "path_filter": "-path '*/ubuntu*'",
-        "name_filter": "-not -iname '*target_files*' -not -iname '*symbols*' -not -iname 'ota*'",
-    },
-    "linux-sailfish": {
-        "label": "Sailfish OS Builds",
-        "patterns": [
-            "SailfishOS*.zip", "*hybris*.zip", "hybris-boot.img", "boot.img", "dtbo.img",
-            "system.img", "vendor.img", "odm.img", "*sha256*", "*md5*",
-        ],
-        "roots": "/mnt/linux /mnt/rom /tmp",
-        "path_filter": "-path '*/sailfish*'",
-        "name_filter": "-not -iname '*target_files*' -not -iname '*symbols*' -not -iname 'ota*'",
-    },
-}
+def _linux_archive_pattern(target: str | None = None) -> str:
+    linux_configs = LINUX_CONFIG
+    configs = [linux_configs[target]] if target else linux_configs.values()
+    prefixes = [cfg["archive_prefix"] for cfg in configs if cfg.get("archive_prefix")]
+    return " ".join(f"{prefix}*.zip" for prefix in prefixes) or "*.zip"
+
+
+def _linux_download_specs() -> dict[str, dict]:
+    shared_patterns = [
+        *_linux_archive_pattern().split(),
+        "*.zip",
+        *(f"{cfg['os_type']}-boot.img" for cfg in LINUX_CONFIG.values()),
+        "boot.img", "dtbo.img", "system.img", "vendor.img", "odm.img",
+        "*sha256*", "*md5*",
+    ]
+    specs = {
+        "linux": {
+            "label": "Linux OS Builds",
+            "patterns": shared_patterns,
+            "roots": f"{MOUNT_POINTS['linux']} {MOUNT_POINTS['rom']} /tmp",
+            "path_filter": "-path '*/out/target/product/*'",
+            "name_filter": "-not -iname '*target_files*' -not -iname '*symbols*' -not -iname 'ota*'",
+        }
+    }
+    for key, cfg in LINUX_CONFIG.items():
+        os_type = cfg["os_type"]
+        specs[f"linux-{key}"] = {
+            "label": f"{cfg['name']} Builds",
+            "patterns": [
+                *_linux_archive_pattern(key).split(),
+                f"*{os_type}*.zip", f"{os_type}-boot.img", "boot.img", "dtbo.img",
+                "system.img", "vendor.img", "odm.img", "*sha256*", "*md5*",
+            ],
+            "roots": f"{MOUNT_POINTS['linux']} {MOUNT_POINTS['rom']} /tmp",
+            "path_filter": f"-path '*/{key}*'",
+            "name_filter": "-not -iname '*target_files*' -not -iname '*symbols*' -not -iname 'ota*'",
+        }
+    return specs
+
+
+DOWNLOAD_SPECS = _linux_download_specs()
 
 
 def load_linux_devices(linux_key: str) -> dict:
-    return load_config("linux").get(linux_key, {}).get("devices", {})
+    return LINUX_CONFIG.get(linux_key, {}).get("devices", {})
 
 
 def prompt_linux_device(linux_label: str, linux_key: str) -> str:
@@ -62,10 +78,12 @@ def prompt_linux_device(linux_label: str, linux_key: str) -> str:
 
 
 def _run_linux_build(vm: dict, linux_key: str, label: str, device: str) -> None:
-    linux_data = load_config("linux")
-    linux_cfg = linux_data.get(linux_key, {})
-    default_var = linux_cfg.get("default_variant", "userdebug")
-    mount = linux_cfg.get("disk_mount") or DISK_PRESETS["general"].get("default_mount")
+    linux_data = LINUX_CONFIG
+    linux_cfg = linux_data.get(linux_key) or next(iter(linux_data.values()), {})
+    if not linux_cfg:
+        raise ValueError("No Linux OS configurations found.")
+    default_var = linux_cfg["default_variant"]
+    mount = linux_cfg["disk_mount"]
     variant = prompt_build_variant(default=default_var)
     if not variant:
         return
@@ -90,7 +108,7 @@ def _run_linux_build(vm: dict, linux_key: str, label: str, device: str) -> None:
 
 
 def submenu_linux_builds(vm: dict) -> None:
-    linux_data = load_config("linux")
+    linux_data = LINUX_CONFIG
     entries = list(linux_data.items())
     mount = entries[0][1].get("disk_mount") if entries else ""
     mount_tag = f", {mount}" if mount else ""
@@ -104,7 +122,7 @@ def submenu_linux_builds(vm: dict) -> None:
             print(f"   {GREEN}{idx}){NC} {cfg['name']}  {CYAN}[{branch}]{NC}")
         all_num = len(entries) + 1
         if len(entries) > 1:
-            print(f"   {MAGENTA}{all_num}){NC} {YELLOW}Batch Sequential ({names}){NC}")
+            print(f"   {GREEN}{all_num}){NC} {YELLOW}Batch Sequential ({names}){NC}")
         print(f"\n   {CYAN}0){NC} Back\n   {RED}q){NC} Quit")
         print_divider()
 
@@ -128,7 +146,7 @@ def submenu_linux_builds(vm: dict) -> None:
 
 
 def submenu_download_linux(vm: dict, download_fn) -> None:
-    linux_data = load_config("linux")
+    linux_data = LINUX_CONFIG
     entries = list(linux_data.items())
     while True:
         clear_screen()
@@ -181,10 +199,10 @@ def runner_spec(
 
 
 def run_cli(vm: dict, add_upload_args, dispatch_options, forced_target: str = "") -> None:
-    linux_data = load_config("linux")
+    linux_data = LINUX_CONFIG
     default_linux = next(iter(linux_data), "")
     def_devs = list((linux_data.get(default_linux) or {}).get("devices", {}).keys())
-    default_dev = def_devs[0] if def_devs else (DEVICE_ORDER[0] if DEVICE_ORDER else "")
+    default_dev = def_devs[0] if def_devs else ""
 
     parser = argparse.ArgumentParser(prog="./gcp_menu.sh linux")
     parser.add_argument("--linux", "--os", dest="linux", default=forced_target or default_linux, help=f"Linux OS target: {', '.join(linux_data)}, all")
@@ -201,7 +219,7 @@ def run_cli(vm: dict, add_upload_args, dispatch_options, forced_target: str = ""
             sys.exit(f"Unknown Linux OS '{args.linux}'. Choose from: {', '.join(linux_data)}, all")
 
     cfg = linux_data.get(l_key, linux_data.get(default_linux, {}))
-    variant = args.type or os.environ.get("BUILD_VARIANT", "").strip().lower() or cfg.get("default_variant", "userdebug")
+    variant = args.type or os.environ.get("BUILD_VARIANT", "").strip().lower() or cfg["default_variant"]
     dispatch_build(
         vm=vm, target_type="linux", name=l_key, version="",
         device=args.dev, variant=variant, **dispatch_options(args),

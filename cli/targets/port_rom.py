@@ -6,28 +6,41 @@ import argparse
 import os
 import sys
 
-from cli.infra.disk import resolve_build_disk
+from cli.infra.disk import MOUNT_POINTS, resolve_build_disk
 from cli.infra.runner import dispatch_build
 from cli.ui.prompts import (
     BOLD, CYAN, DIM, GREEN, NC, RED,
     clear_screen, pause, print_divider, print_header,
     prompt_build_options, prompt_build_variant, prompt_simple_device, read_input,
 )
-from shared.config import DEVICE_ORDER, get_display_name, load_config, resolve_entry
+from shared.config import get_display_name, load_config, resolve_entry
 
 
-CLI_COMMANDS = ("port-rom", "port_rom", "oxygenos", "coloros", "realmeui", "hyperos", "oneui", "nothingos", "originos", "pixel", "helloui", "magicos")
-FORCED_COMMANDS = CLI_COMMANDS[2:]
+PORT_ROM_CONFIG = load_config("port_rom")
+PORT_ROM_COMMANDS = tuple(
+    dict.fromkeys(
+        name
+        for key, cfg in PORT_ROM_CONFIG.items()
+        for name in (key, *(cfg.get("aliases") or []))
+    )
+)
+CLI_COMMANDS = ("port-rom", "port_rom", *PORT_ROM_COMMANDS)
+FORCED_COMMANDS = PORT_ROM_COMMANDS
+
+def _port_rom_artifact_patterns() -> list[str]:
+    prefixes = {
+        str(cfg["archive_prefix"]).strip()
+        for cfg in PORT_ROM_CONFIG.values()
+        if cfg.get("archive_prefix")
+    }
+    return [*(f"{prefix}*.zip" for prefix in sorted(prefixes)), "*-Port-*.zip", "*.zip", "*sha256*", "*md5*"]
+
 
 DOWNLOAD_SPECS = {
     "port_rom": {
         "label": "Port ROMs",
-        "patterns": [
-            "OxygenOS*.zip", "ColorOS*.zip", "RealmeUI*.zip", "HyperOS*.zip", "OneUI*.zip",
-            "NothingOS*.zip", "OriginOS*.zip", "PixelUI*.zip", "HelloUI*.zip", "MagicOS*.zip",
-            "*-Port-*.zip", "*.zip", "*sha256*", "*md5*",
-        ],
-        "roots": "/mnt/port_rom /mnt/rom /tmp",
+        "patterns": _port_rom_artifact_patterns(),
+        "roots": f"{MOUNT_POINTS['port_rom']} {MOUNT_POINTS['rom']} /tmp",
         "path_filter": "-path '*/out/target/product/*'",
         "name_filter": "-not -iname '*target_files*' -not -iname '*symbols*' -not -iname 'ota*' -not -path '*/donor_raw/*' -not -path '*/stage/*' -not -path '*/base_*/*' -not -path '*/ota_stage/*'",
     }
@@ -35,14 +48,14 @@ DOWNLOAD_SPECS = {
 
 
 def load_port_rom_devices(oem_key: str) -> dict:
-    return load_config("port_rom").get(oem_key, {}).get("devices", {})
+    return PORT_ROM_CONFIG.get(oem_key, {}).get("devices", {})
 
 
 def _port_android_version(oem_cfg: dict | None = None) -> str:
     """Return the configured Android version for a Port ROM (or the first one)."""
     if oem_cfg and oem_cfg.get("android_version"):
         return str(oem_cfg["android_version"])
-    for cfg in load_config("port_rom").values():
+    for cfg in PORT_ROM_CONFIG.values():
         if isinstance(cfg, dict) and cfg.get("android_version"):
             return str(cfg["android_version"])
     return ""
@@ -65,7 +78,7 @@ def prompt_port_rom_device(oem_label: str, oem_key: str) -> str:
 def prompt_port_rom_inputs(
     oem_label: str,
     oem_cfg: dict | None = None,
-    default_base_rom: str = "evolution",
+    default_base_rom: str = "",
 ) -> tuple[str, str, bool] | None:
     """Prompt for a verified donor OTA, the target base source, and SELinux boot mode."""
     presets = (oem_cfg or {}).get("donor_presets") or []
@@ -94,7 +107,7 @@ def prompt_port_rom_inputs(
             print(f"{RED}Invalid donor selection.{NC}")
             return None
     else:
-        print(f"   {DIM}Tip: Paste donor{ver_tag} OTA .zip URL or VM file path (e.g. /mnt/port_rom/donors/donor.zip){NC}")
+        print(f"   {DIM}Tip: Paste donor{ver_tag} OTA .zip URL or VM file path (e.g. {MOUNT_POINTS['port_rom']}/donors/donor.zip){NC}")
         donor = read_input(f" Donor{ver_tag} OTA URL or VM path [q=quit, empty=cancel]: ").strip()
 
     if not donor or donor.lower() in ("0", "b", "back"):
@@ -122,23 +135,26 @@ def prompt_port_rom_inputs(
 
 def _run_port_rom_build(vm: dict, oem_key: str, oem_cfg: dict, device: str) -> None:
     dev_cfg = oem_cfg.get("devices", {}).get(device, {})
-    inputs = prompt_port_rom_inputs(oem_cfg["name"], oem_cfg, dev_cfg.get("default_base_rom", "evolution"))
+    inputs = prompt_port_rom_inputs(oem_cfg["name"], oem_cfg, dev_cfg["default_base_rom"])
     if inputs is None:
         return
     donor_input, base_source, permissive = inputs
-    variant = prompt_build_variant(default=oem_cfg.get("default_variant", "userdebug"))
+    variant = prompt_build_variant(default=oem_cfg["default_variant"])
     if not variant:
         return
     opts = prompt_build_options()
     if opts is None:
         return
 
-    print(f"\n>>> Starting {oem_cfg['name']} Port Kitchen for {device} on /mnt/port_rom...", flush=True)
+    print(f"\n>>> Starting {oem_cfg['name']} Port Kitchen for {device}...", flush=True)
+    version = _port_android_version(oem_cfg)
+    if not version:
+        raise ValueError(f"No Android version configured for Port ROM '{oem_key}'.")
     dispatch_build(
         vm,
         target_type="port_rom",
         name=oem_key,
-        version=_port_android_version(oem_cfg) or "16",
+        version=version,
         device=device,
         variant=variant,
         sf_upload=opts["sf_upload"],
@@ -153,14 +169,14 @@ def _run_port_rom_build(vm: dict, oem_key: str, oem_cfg: dict, device: str) -> N
 
 
 def submenu_port_rom_builds(vm: dict) -> None:
-    oem_data = load_config("port_rom")
+    oem_data = PORT_ROM_CONFIG
     entries = list(oem_data.items())
     default_ver = _port_android_version(next(iter(oem_data.values()), {}))
     ver_tag = f"ANDROID {default_ver} " if default_ver else ""
     base_device = _port_base_device(next(iter(oem_data.values()), {}))
     while True:
         clear_screen()
-        print_header(f"{ver_tag}PORT ROMS KITCHEN (/mnt/port_rom)")
+        print_header(f"{ver_tag}PORT ROMS KITCHEN ({MOUNT_POINTS['port_rom']})")
         print(f" Choose Target OEM ROM to Port onto {base_device} Base:\n")
         for idx, (_key, cfg) in enumerate(entries, 1):
             print(f"   {GREEN}{idx}){NC} {cfg['name']}")
@@ -192,7 +208,7 @@ def runner_spec(
     **_extra,
 ) -> dict:
     resolved = resolve_build_disk(vm, "port_rom")
-    port_cfg = load_config("port_rom").get(name.strip(), {})
+    port_cfg = PORT_ROM_CONFIG.get(name.strip(), {})
     android_ver = _port_android_version(port_cfg)
     ver_tag = f" A{android_ver}" if android_ver else ""
     oem_display = get_display_name("port_rom", name.strip(), default=name.strip().upper())
@@ -215,11 +231,11 @@ def runner_spec(
 
 
 def run_cli(vm: dict, add_upload_args, dispatch_options, forced_oem: str = "") -> None:
-    oem_data = load_config("port_rom")
+    oem_data = PORT_ROM_CONFIG
     default_oem = next(iter(oem_data), "")
     all_oems = ", ".join(oem_data)
     def_devs = list((oem_data.get(default_oem) or {}).get("devices", {}).keys())
-    default_dev = def_devs[0] if def_devs else (DEVICE_ORDER[0] if DEVICE_ORDER else "")
+    default_dev = def_devs[0] if def_devs else ""
 
     parser = argparse.ArgumentParser(prog="./gcp_menu.sh port-rom")
     parser.add_argument("--rom", "--oem", default=forced_oem or default_oem, help=f"Port ROM ({all_oems})")
@@ -236,9 +252,9 @@ def run_cli(vm: dict, add_upload_args, dispatch_options, forced_oem: str = "") -
     except KeyError:
         sys.exit(f"Unknown Port ROM '{args.rom}'. Choose from: {all_oems}")
     cfg = oem_data[o_key]
-    variant = args.type or os.environ.get("BUILD_VARIANT", "").strip().lower() or cfg.get("default_variant", "userdebug")
+    variant = args.type or os.environ.get("BUILD_VARIANT", "").strip().lower() or cfg["default_variant"]
     dispatch_build(
-        vm=vm, target_type="port_rom", name=o_key, version=_port_android_version(cfg) or "16",
+        vm=vm, target_type="port_rom", name=o_key, version=_port_android_version(cfg),
         device=args.dev, variant=variant, donor_input=args.donor,
         base_source=args.base, permissive=not args.enforcing, **dispatch_options(args),
     )

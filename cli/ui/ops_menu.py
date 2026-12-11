@@ -35,6 +35,7 @@ from cli.ui.prompts import (
     BOLD, CYAN, GREEN, NC, RED, YELLOW,
     clear_screen, pause, print_divider, print_header, print_kv, print_menu_footer, print_thin_divider, read_input,
 )
+from shared.config import load_config
 
 
 def require_vm_running(vm: dict, action: str = "continue") -> bool:
@@ -139,15 +140,21 @@ def submenu_live_tmux(vm: dict) -> None:
 
 
 def run_downloads_menu(vm: dict) -> None:
+    recovery_names = " / ".join(
+        str(cfg["name"]) for cfg in load_config("recovery").values()
+    )
+    linux_names = " / ".join(
+        str(cfg["name"]) for cfg in load_config("linux").values()
+    )
     while True:
         clear_screen()
         print_header("DOWNLOAD ARTIFACTS & LOGS TO LOCAL")
         print(" Download built ROMs, recoveries, kernels, or build logs from VM:\n")
         print(f"   {GREEN}1){NC} Download Cooked ROMs (.zip)")
         print(f"   {GREEN}2){NC} Download Port ROMs (.zip)")
-        print(f"   {GREEN}3){NC} Download Recoveries (OrangeFox / TWRP .zip/.img)")
+        print(f"   {GREEN}3){NC} Download Recoveries ({recovery_names} .zip/.img)")
         print(f"   {GREEN}4){NC} Download Standalone Kernels (AnyKernel3 / boot / dtbo)")
-        print(f"   {GREEN}5){NC} Download Linux OS (Ubuntu Touch / Sailfish OS)")
+        print(f"   {GREEN}5){NC} Download Linux OS ({linux_names})")
         print(f"   {GREEN}6){NC} Download Build Logs (.log)")
         print_menu_footer()
         print_divider()

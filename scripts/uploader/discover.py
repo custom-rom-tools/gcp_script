@@ -6,9 +6,9 @@ import re
 import time
 from pathlib import Path
 
-from shared.config import collect_configured_devices, load_port_rom_keys, load_rom_flavor_names
+from shared.config import collect_configured_devices, load_config, load_rom_flavor_names
 from uploader.metadata import (
-    detect_twrp_version,
+    detect_recovery_version,
     generate_md5sum,
     generate_sha256sum,
     get_workspace_roots,
@@ -18,6 +18,62 @@ from uploader.metadata import (
 def _load_config_devices() -> tuple[list[str], str]:
     """Load device codes and default recovery device from JSON configs."""
     return collect_configured_devices()
+
+
+def _kernel_artifact_tokens() -> set[str]:
+    tokens = {"kernel", "anykernel"}
+    for key, cfg in load_config("kernel").items():
+        tokens.update((key.lower(), str(cfg.get("name", "")).lower()))
+        tokens.update(str(alias).lower() for alias in cfg.get("aliases", []))
+        for version in (cfg.get("versions") or {}).values():
+            for flavor_key, flavor in (version.get("flavors") or {}).items():
+                tokens.update((flavor_key.lower(), str(flavor.get("name", "")).lower()))
+                tokens.update(str(alias).lower() for alias in flavor.get("aliases", []))
+                if flavor.get("zip_prefix"):
+                    tokens.add(str(flavor["zip_prefix"]).lower())
+    return {token for token in tokens if token}
+
+
+KERNEL_ARTIFACT_TOKENS = _kernel_artifact_tokens()
+RECOVERY_CATALOG = load_config("recovery")
+LINUX_ARTIFACT_TOKENS = {
+    str(token).lower()
+    for cfg in load_config("linux").values()
+    for token in (cfg.get("archive_prefix"), cfg.get("os_type"))
+    if token
+}
+PORT_ROM_ARTIFACT_TOKENS = {
+    str(cfg["archive_prefix"]).lower()
+    for cfg in load_config("port_rom").values()
+    if cfg.get("archive_prefix")
+}
+
+
+def _recovery_tokens(recovery_key: str) -> set[str]:
+    cfg = RECOVERY_CATALOG.get(recovery_key, {})
+    return {
+        str(token).strip().lower()
+        for token in (
+            recovery_key,
+            cfg.get("name", ""),
+            cfg.get("archive_prefix", ""),
+            *(alias for alias in (cfg.get("aliases") or []) if len(str(alias)) >= 4),
+        )
+        if token
+    }
+
+
+def _recovery_key_for(text: str) -> str:
+    lowered = text.lower()
+    return next(
+        (key for key in RECOVERY_CATALOG if any(token in lowered for token in _recovery_tokens(key))),
+        "",
+    )
+
+
+RECOVERY_ARTIFACT_TOKENS = {
+    token for key in RECOVERY_CATALOG for token in _recovery_tokens(key)
+}
 
 
 def get_build_sort_key(file_path: Path) -> tuple[str, float]:
@@ -110,7 +166,7 @@ def is_rom_zip(p: Path) -> bool:
     """Validate whether a zip file is a cooked ROM installer."""
     name = p.name.lower()
     stem = p.stem.lower()
-    if any(ign in name for ign in ("target_files", "target-files", "symbols", "orangefox", "ofrp", "twrp")):
+    if any(ign in name for ign in ("target_files", "target-files", "symbols", *RECOVERY_ARTIFACT_TOKENS)):
         return False
     if any(ign in stem for ign in ("incremental", "ota_update", "ota-package")):
         return False
@@ -133,30 +189,26 @@ def discover_candidates(search_dir: Path, build_type: str, remote_subdir: str = 
 
     if b_type == "recovery":
             all_zips = _glob_product_files(search_dir, ".zip")
-            rec_flavor = ""
-            if any(k in sub_lower for k in ("orangefox", "ofrp")):
-                rec_flavor = "orangefox"
-            elif "twrp" in sub_lower:
-                rec_flavor = "twrp"
-
-            flavor_keys = ("orangefox", "ofrp") if rec_flavor == "orangefox" else ("twrp",)
+            rec_flavor = _recovery_key_for(sub_lower)
             zips = [
                 z for z in all_zips
-                if any(k in z.name.lower() for k in ("orangefox", "ofrp", "twrp", "recovery"))
+                if (_recovery_key_for(z.name) or "recovery" in z.name.lower())
                 and not any(ign in z.name.lower() for ign in ("target_files", "target-files", "symbols", "ota_update"))
             ]
             if rec_flavor:
-                zips = [z for z in zips if any(fk in z.name.lower() for fk in flavor_keys)] or zips
+                flavor_zips = [z for z in zips if _recovery_key_for(z.name) == rec_flavor]
+                zips = flavor_zips or zips
             if zips:
                 zips.sort(key=get_build_sort_key, reverse=True)
                 candidates.append(zips[0])
 
             all_imgs = _glob_product_files(search_dir, ".img")
-            imgs = [i for i in all_imgs if any(k in i.name.lower() for k in ("orangefox", "ofrp", "twrp", "recovery"))]
+            imgs = [i for i in all_imgs if _recovery_key_for(i.name) or "recovery" in i.name.lower()]
             if rec_flavor:
-                imgs = [i for i in imgs if any(fk in i.name.lower() for fk in flavor_keys)] or imgs
+                flavor_imgs = [i for i in imgs if _recovery_key_for(i.name) == rec_flavor]
+                imgs = flavor_imgs or imgs
             if imgs:
-                branded = [i for i in imgs if any(k in i.name.lower() for k in ("orangefox", "ofrp", "twrp"))]
+                branded = [i for i in imgs if _recovery_key_for(i.name)]
                 chosen = branded or imgs
                 chosen.sort(key=lambda x: x.stat().st_mtime, reverse=True)
                 candidates.append(chosen[0])
@@ -169,7 +221,7 @@ def discover_candidates(search_dir: Path, build_type: str, remote_subdir: str = 
         ]
         kernel_branded = [
             z for z in kernel_zips
-            if any(k in z.name.lower() for k in ("kernel", "atoll", "ksu", "sukisu", "anykernel"))
+            if any(k in z.name.lower() for k in KERNEL_ARTIFACT_TOKENS)
         ]
         chosen_kernel_zips = kernel_branded
         if chosen_kernel_zips:
@@ -197,21 +249,25 @@ def discover_candidates(search_dir: Path, build_type: str, remote_subdir: str = 
         all_zips = _glob_product_files(search_dir, ".zip")
         linux_zips = [
             z for z in all_zips
-            if any(k in z.name.lower() for k in ("ubuntutouch", "halium", "sailfish", "hybris"))
+            if any(k in z.name.lower() for k in LINUX_ARTIFACT_TOKENS)
             and not any(ign in z.name.lower() for ign in ("target_files", "target-files", "symbols", "ota_update"))
         ]
         if linux_zips:
             linux_zips.sort(key=get_build_sort_key, reverse=True)
             candidates.append(linux_zips[0])
         else:
-            for img_name in ("halium-boot.img", "hybris-boot.img", "boot.img", "dtbo.img"):
+            image_names = [
+                *(f"{cfg['os_type']}-boot.img" for cfg in load_config("linux").values()),
+                "boot.img", "dtbo.img",
+            ]
+            for img_name in image_names:
                 img_path = search_dir / img_name
                 if img_path.is_file() and img_path.stat().st_size > 0:
                     candidates.append(img_path)
 
     elif b_type in ("port_rom", "port-rom"):
         all_zips = _glob_product_files(search_dir, ".zip")
-        oem_tokens = tuple({*load_port_rom_keys(), "pixelui", "-port-"})
+        oem_tokens = tuple(PORT_ROM_ARTIFACT_TOKENS)
         oem_zips = [
             z for z in all_zips
             if any(k in z.name.lower() for k in oem_tokens)
@@ -239,19 +295,20 @@ def discover_candidates(search_dir: Path, build_type: str, remote_subdir: str = 
 
 
 def normalize_recovery_artifact(artifact: Path, remote_subdir: str = "", target_device: str = "") -> Path:
-    """Ensure OFRP and TWRP recovery artifacts have an 8-digit timestamp (YYYYMMDD)."""
+    """Normalize recovery artifact names using the configured artifact metadata."""
     if not artifact.is_file() or artifact.suffix.lower() not in {".img", ".zip"}:
         return artifact
-    if re.search(r"(20\d{6})", artifact.name) and "TWRP-12.1" not in artifact.name:
-        return artifact
 
-    sub_lower = remote_subdir.lower()
-    name_lower = artifact.name.lower()
-    if any(k in sub_lower or k in name_lower for k in ("orangefox", "ofrp")):
-        flavor = "OrangeFox"
-    elif "twrp" in sub_lower or "twrp" in name_lower:
-        flavor = "TWRP"
-    else:
+    recovery_key = _recovery_key_for(remote_subdir) or _recovery_key_for(artifact.name)
+    if not recovery_key:
+        return artifact
+    rec_cfg = RECOVERY_CATALOG[recovery_key]
+    timestamp_match = re.search(r"(20\d{6})", artifact.name)
+    version_match = re.search(rec_cfg["artifact_version_regex"], artifact.name, re.IGNORECASE)
+    version = version_match.group(0) if version_match else ""
+    if version in rec_cfg.get("artifact_version_ignored", []):
+        version = ""
+    if timestamp_match and version:
         return artifact
 
     known_devs, default_recovery = _load_config_devices()
@@ -264,16 +321,16 @@ def normalize_recovery_artifact(artifact: Path, remote_subdir: str = "", target_
         ts = time.strftime("%Y%m%d")
 
     suffix = artifact.suffix.lower()
-    if flavor == "OrangeFox":
-        ver_match = re.search(r"(?:OrangeFox|OFRP)[_-]?(R\d+\.\d+)", artifact.name, re.IGNORECASE)
-        version = ver_match.group(1).upper() if ver_match else "R12.0"
-        target_name = f"OrangeFox-{version}-{ts}-Unofficial-{dev}{suffix}"
-    else:
-        ver_match = re.search(r"TWRP[_-]?(\d+\.\d+(?:\.\d+)?)", artifact.name, re.IGNORECASE)
-        version = ver_match.group(1) if ver_match else ""
-        if not version or version == "12.1":
-            version = detect_twrp_version()
-        target_name = f"TWRP-{version}_{ts}-Unofficial-{dev}{suffix}"
+    version = version or rec_cfg.get("artifact_release") or detect_recovery_version(
+        recovery_config=rec_cfg
+    )
+    target_name = rec_cfg["artifact_name_template"].format(
+        prefix=rec_cfg["archive_prefix"],
+        version=version,
+        timestamp=ts,
+        device=dev,
+        suffix=suffix,
+    )
 
     new_path = artifact.with_name(target_name)
     if new_path == artifact:
@@ -335,9 +392,7 @@ def resolve_artifacts(raw_inputs: list[str], build_type: str = "rom", remote_sub
     """Resolve cooked artifacts and companions from devices, dirs, or file paths."""
     targets: list[Path] = []
     target_dev = raw_inputs[0] if raw_inputs else ""
-    is_rec = build_type.lower() == "recovery" or any(
-        k in remote_subdir.lower() for k in ("recovery", "orangefox", "ofrp", "twrp")
-    )
+    is_rec = build_type.lower() == "recovery" or bool(_recovery_key_for(remote_subdir))
 
     for item in raw_inputs:
         if not item:

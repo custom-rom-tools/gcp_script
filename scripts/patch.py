@@ -204,6 +204,37 @@ def _rom_patch_candidates(rom: str) -> list[str]:
     return deduped
 
 
+def _target_patch_names(target: str) -> list[str]:
+    """Resolve Android-version patch directory aliases from configured target versions."""
+    norm_target = target.lower().strip()
+    _ensure_shared_import_path()
+    try:
+        from shared.config import TARGET_CONFIGS, load_config
+
+        versions: set[str] = set()
+        for config_name in TARGET_CONFIGS:
+            for entry in load_config(config_name).values():
+                if not isinstance(entry, dict):
+                    continue
+                versions.update(str(version) for version in (entry.get("versions") or {}))
+                for version_cfg in (entry.get("versions") or {}).values():
+                    if isinstance(version_cfg, dict) and version_cfg.get("android_version"):
+                        versions.add(str(version_cfg["android_version"]))
+                if entry.get("android_version"):
+                    versions.add(str(entry["android_version"]))
+
+        for version in versions:
+            aliases = {version.lower(), f"a{version}".lower()}
+            if version.endswith(".0"):
+                aliases.add(version[:-2].lower())
+                aliases.add(f"a{version[:-2]}".lower())
+            if norm_target in aliases:
+                return [f"a{version}", version]
+    except (FileNotFoundError, ImportError):
+        pass
+    return [norm_target]
+
+
 def collect_patch_files(patches_root: Path, target: str, rom: str = "", flavor: str = "") -> list[Path]:
     """Collect all relevant .patch and .diff files for the target build."""
     files: list[Path] = []
@@ -226,13 +257,9 @@ def collect_patch_files(patches_root: Path, target: str, rom: str = "", flavor: 
     add_from_dir(patches_root / "common")
     add_file(patches_root / "common.patch")
 
-    # 2. Target specific (e.g. a16, a17, recovery)
+    # 2. Target-specific patches.
     norm_target = target.lower().strip()
-    target_names = [norm_target]
-    if norm_target in ["16", "a16", "16.0"]:
-        target_names = ["a16", "16"]
-    elif norm_target in ["17", "a17", "17.0"]:
-        target_names = ["a17", "17"]
+    target_names = _target_patch_names(norm_target)
 
     for t_name in target_names:
         add_from_dir(patches_root / t_name)
@@ -249,9 +276,9 @@ def collect_patch_files(patches_root: Path, target: str, rom: str = "", flavor: 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="ROM/Recovery source patch engine")
-    parser.add_argument("--target", default="", help="Target type (16, 17, recovery, kernel)")
-    parser.add_argument("--rom", default="", help="ROM name (e.g. evox, lineage)")
-    parser.add_argument("--flavor", default="", help="Recovery flavor (e.g. twrp, ofox)")
+    parser.add_argument("--target", default="", help="Target type or Android version")
+    parser.add_argument("--rom", default="", help="ROM name or key from the configured ROM catalog")
+    parser.add_argument("--flavor", default="", help="Recovery flavor from the configured recovery catalog")
     parser.add_argument("--device", "--dev", dest="device", default="", help="Target device code")
     args = parser.parse_args()
 

@@ -1,4 +1,4 @@
-"""Donor image unpacking, A16 RMX2170 base partition building/extraction, and boot patching."""
+"""Donor image unpacking, configured base partition building/extraction, and boot patching."""
 
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ from pathlib import Path
 from builders.common import clean_sources, clone_local_manifest, invoke_helper, repo_init, run_command, sync_sources
 from builders.port_rom.package import sdat2img
 from builders.rom import compile_rom, rom_lunch_targets
-from shared.config import load_config, resolve_entry
+from shared.config import get_configured_workspaces, load_config, resolve_entry
 
 BASE_PARTITIONS = ("boot.img", "dtbo.img", "vendor.img", "odm.img", "vbmeta.img")
 SPARSE_HEADER_MAGIC = 0xED26FF3A
@@ -32,15 +32,17 @@ _PAYLOAD_DUMPER_RELEASES = "https://api.github.com/repos/ssut/payload-dumper-go/
 
 
 def locate_host_tool(name: str, work_dir: Path | None = None) -> str | None:
-    """Locate a binary on PATH, /mnt/port_rom/.tools, or compiled AOSP host tools."""
+    """Locate a binary on PATH, the configured tool cache, or compiled AOSP host tools."""
     found = shutil.which(name)
     if found:
         return found
-    candidates: list[Path] = [Path("/mnt/port_rom/.tools") / name, Path("/usr/local/bin") / name]
     if work_dir:
-        candidates.append(work_dir / ".tools" / name)
-    for rom_root in Path("/mnt/rom").glob("*/out/host/linux-x86/bin"):
-        candidates.append(rom_root / name)
+        candidates = [work_dir.parent / ".tools" / name, work_dir / ".tools" / name]
+    else:
+        candidates = []
+    candidates.append(Path("/usr/local/bin") / name)
+    for workspace in sorted(get_configured_workspaces()):
+        candidates.append(Path(workspace) / "out" / "host" / "linux-x86" / "bin" / name)
     for cand in candidates:
         if cand.is_file() and os.access(cand, os.X_OK):
             return str(cand)
@@ -48,7 +50,7 @@ def locate_host_tool(name: str, work_dir: Path | None = None) -> str | None:
 
 
 def _ensure_payload_dumper(tools_dir: Path) -> str:
-    existing = locate_host_tool("payload-dumper-go")
+    existing = locate_host_tool("payload-dumper-go", tools_dir.parent)
     if existing:
         return existing
 
@@ -73,7 +75,7 @@ def _ensure_payload_dumper(tools_dir: Path) -> str:
         f"curl -fsSL {shlex.quote(asset_url)} -o {shlex.quote(str(archive))} && "
         f"tar -xzf {shlex.quote(str(archive))} -C {shlex.quote(str(tools_dir))} && "
         f"chmod +x {shlex.quote(str(bin_path))}",
-        label=">>> Installing payload-dumper-go into /mnt/port_rom/.tools",
+        label=f">>> Installing payload-dumper-go into {tools_dir}",
     )
     archive.unlink(missing_ok=True)
     return str(bin_path)
@@ -221,7 +223,7 @@ def unpack_donor(donor_path: Path, raw_dir: Path, oem_cfg: dict, work_dir: Path)
                 print(">>> Extracting payload.bin from donor OTA zip...", flush=True)
                 with zf.open("payload.bin") as src, payload_bin.open("wb") as dst:
                     shutil.copyfileobj(src, dst, 4 * 1024 * 1024)
-                dumper = _ensure_payload_dumper(Path("/mnt/port_rom/.tools"))
+                dumper = _ensure_payload_dumper(work_dir.parent / ".tools")
                 parts_csv = ",".join(sorted(wanted))
                 run_command(
                     f"{shlex.quote(dumper)} -o {shlex.quote(str(raw_dir))} -p {shlex.quote(parts_csv)} {shlex.quote(str(payload_bin))}",
@@ -299,33 +301,39 @@ def unpack_donor(donor_path: Path, raw_dir: Path, oem_cfg: dict, work_dir: Path)
 
 
 def find_updater_binary(device: str, work_dir: Path, base_dir: Path) -> Path | None:
-    """Locate an ARM64 static Edify ``updater`` ELF binary from A16 base builds/zips."""
+    """Locate an ARM64 static Edify ``updater`` ELF binary from configured base builds/zips."""
     dest = base_dir / "update-binary.elf"
     if dest.is_file() and dest.stat().st_size > 100_000:
         return dest
 
-    elf_candidates = [
-        work_dir / "update-binary.elf",
-        *sorted(Path("/mnt/rom").glob(f"*/out/target/product/{device}/install/bin/updater")),
-        *sorted(Path("/mnt/rom").glob(f"*/out/target/product/{device}/obj/EXECUTABLES/updater_intermediates/updater")),
+    product_dirs = [
+        Path(workspace) / "out" / "target" / "product" / device
+        for workspace in sorted(get_configured_workspaces())
     ]
+    elf_candidates = [work_dir / "update-binary.elf"]
+    for product_dir in product_dirs:
+        elf_candidates.extend((
+            product_dir / "install" / "bin" / "updater",
+            product_dir / "obj" / "EXECUTABLES" / "updater_intermediates" / "updater",
+        ))
     for cand in elf_candidates:
         if cand.is_file() and cand.stat().st_size > 100_000:
             shutil.copy2(cand, dest)
             return dest
 
-    for zpath in sorted(Path("/mnt/rom").glob(f"*/out/target/product/{device}/*.zip")):
-        if zpath.stat().st_size < 100_000_000:
-            continue
-        try:
-            with zipfile.ZipFile(zpath, "r") as zf:
-                if "META-INF/com/google/android/update-binary" in zf.namelist():
-                    data = zf.read("META-INF/com/google/android/update-binary")
-                    if data[:4] == b"\x7fELF":
-                        dest.write_bytes(data)
-                        return dest
-        except Exception:
-            pass
+    for product_dir in product_dirs:
+        for zpath in sorted(product_dir.glob("*.zip")):
+            if zpath.stat().st_size < 100_000_000:
+                continue
+            try:
+                with zipfile.ZipFile(zpath, "r") as zf:
+                    if "META-INF/com/google/android/update-binary" in zf.namelist():
+                        data = zf.read("META-INF/com/google/android/update-binary")
+                        if data[:4] == b"\x7fELF":
+                            dest.write_bytes(data)
+                            return dest
+            except Exception:
+                pass
     return None
 
 
@@ -380,7 +388,7 @@ def resolve_or_build_base(
     *,
     permissive: bool = True,
 ) -> dict[str, Path]:
-    """Locate RMX2170 A16 base partitions (boot, dtbo, vendor, odm) or compile them from A16 ROM source."""
+    """Locate the configured device's base partitions or compile them from ROM source."""
     if base_dir.exists():
         shutil.rmtree(base_dir)
     base_dir.mkdir(parents=True, exist_ok=True)
@@ -404,10 +412,10 @@ def resolve_or_build_base(
                     pbin = base_dir / "payload.bin"
                     with zf.open("payload.bin") as s, pbin.open("wb") as d:
                         shutil.copyfileobj(s, d, 4 * 1024 * 1024)
-                    dumper = _ensure_payload_dumper(Path("/mnt/port_rom/.tools"))
+                    dumper = _ensure_payload_dumper(work_dir.parent / ".tools")
                     run_command(
                         f"{shlex.quote(dumper)} -o {shlex.quote(str(base_dir))} -p boot,dtbo,vendor,odm,vbmeta {shlex.quote(str(pbin))}",
-                        label=">>> Extracting RMX2170 A16 base partitions from zip",
+                        label=f">>> Extracting {device} Android {dev_cfg['default_base_ver']} base partitions from zip",
                     )
                     pbin.unlink(missing_ok=True)
                 else:
@@ -436,19 +444,23 @@ def resolve_or_build_base(
             if permissive and "boot.img" in found:
                 patch_boot_permissive(found["boot.img"], base_dir)
             return found
-        raise FileNotFoundError(f"Base path '{req}' is missing required RMX2170 boot/dtbo/vendor images.")
+        raise FileNotFoundError(f"Base path '{req}' is missing required {device} boot/dtbo/vendor images.")
 
-    rom_key = req if req not in ("", "auto") else dev_cfg.get("default_base_rom", "evolution")
+    rom_key = req if req not in ("", "auto") else dev_cfg["default_base_rom"]
     rom_data = load_config("rom")
-    canon_rom = resolve_entry(rom_data, rom_key, "base A16 ROM")
-    ver_cfg = rom_data[canon_rom]["versions"][dev_cfg.get("default_base_ver", "16")]
-    rom_work = Path(ver_cfg["work_dir"])
+    canon_rom = resolve_entry(rom_data, rom_key, "base ROM")
+    base_version = str(dev_cfg["default_base_ver"])
+    ver_cfg = rom_data[canon_rom]["versions"][base_version]
+    rom_work = Path(rom_data[canon_rom]["work_dir"])
 
     search_roots = [rom_work / "out" / "target" / "product" / device]
-    search_roots.extend(sorted(Path("/mnt/rom").glob(f"*/out/target/product/{device}")))
+    search_roots.extend(
+        Path(workspace) / "out" / "target" / "product" / device
+        for workspace in sorted(get_configured_workspaces())
+    )
     for out_root in search_roots:
         if all((out_root / req_img).is_file() and (out_root / req_img).stat().st_size > 0 for req_img in ("boot.img", "dtbo.img", "vendor.img")):
-            print(f">>> Reusing existing RMX2170 A16 base images from {out_root}", flush=True)
+            print(f">>> Reusing existing {device} Android {base_version} base images from {out_root}", flush=True)
             for name in BASE_PARTITIONS:
                 if (out_root / name).is_file() and (out_root / name).stat().st_size > 0:
                     shutil.copy2(out_root / name, base_dir / name)
@@ -459,11 +471,11 @@ def resolve_or_build_base(
 
     dev_info = ver_cfg["devices"][device]
     rom_work.mkdir(parents=True, exist_ok=True)
-    repo_init(rom_work, ver_cfg["rom_manifest_url"], ver_cfg["rom_manifest_branch"], git_lfs=True)
-    clone_local_manifest(rom_work, dev_info["manifest_url"], dev_info["manifest_branch"])
+    repo_init(rom_work, ver_cfg["base_manifest_url"], ver_cfg["base_manifest_branch"], git_lfs=True)
+    clone_local_manifest(rom_work, dev_info["device_manifest_url"], dev_info["device_manifest_branch"])
     clean_sources(rom_work)
     sync_sources(rom_work)
-    invoke_helper("patch.py", ["--target", "16", "--rom", rom_data[canon_rom]["name"], "--dev", device], rom_work)
+    invoke_helper("patch.py", ["--target", base_version, "--rom", rom_data[canon_rom]["name"], "--dev", device], rom_work)
     compile_rom(rom_work, rom_lunch_targets(ver_cfg, device, variant), "bootimage dtboimage vendorimage odmimage")
     try:
         compile_rom(rom_work, rom_lunch_targets(ver_cfg, device, variant), "updater")
@@ -476,7 +488,7 @@ def resolve_or_build_base(
             shutil.copy2(prod_out / name, base_dir / name)
             found[name] = base_dir / name
     if not all(n in found for n in ("boot.img", "dtbo.img", "vendor.img")):
-        raise RuntimeError(f"Failed to produce RMX2170 A16 base boot/dtbo/vendor images in {prod_out}")
+        raise RuntimeError(f"Failed to produce {device} Android {base_version} base boot/dtbo/vendor images in {prod_out}")
     if permissive and "boot.img" in found:
         patch_boot_permissive(found["boot.img"], base_dir)
     return found

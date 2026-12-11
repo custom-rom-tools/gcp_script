@@ -5,8 +5,12 @@ from __future__ import annotations
 import shlex
 
 from cli.infra.ssh import is_vm_running, vm_exec, vm_exec_stream
+from shared.config import get_build_defaults
 
-SWAP_PATHS = ("/mnt/rom/swapfile", "/mnt/recovery/swapfile", "/mnt/kernel/swapfile", "/mnt/linux/swapfile", "/mnt/port_rom/swapfile", "/swapfile")
+SWAP_PATHS = tuple(
+    f"{get_build_defaults(target)['disk_mount'].rstrip('/')}/swapfile"
+    for target in ("rom", "recovery", "kernel", "linux", "port_rom")
+) + ("/swapfile",)
 
 
 def get_swap_status(vm: dict) -> str:
@@ -70,7 +74,8 @@ def _create_swapfile(vm: dict, path: str, size_gb: int, fstab: bool = False) -> 
     return vm_exec_stream(vm, cmd, timeout=300) == 0
 
 
-def create_swap(vm: dict, size_gb: int = 32, target_dir: str = "/mnt/rom") -> bool:
+def create_swap(vm: dict, size_gb: int = 32, target_dir: str | None = None) -> bool:
+    target_dir = target_dir or get_build_defaults("rom")["disk_mount"]
     return _create_swapfile(vm, f"{target_dir.rstrip('/')}/swapfile", size_gb, fstab=False)
 
 

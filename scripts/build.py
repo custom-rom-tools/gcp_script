@@ -7,7 +7,7 @@ Delegates to isolated per-target builders under ``scripts/builders/``:
   --recovery -> builders.recovery
   --kernel   -> builders.kernel
   --linux    -> builders.linux (Linux Mobile OS)
-  --port-rom -> builders.port_rom (A16 Port ROM Kitchen)
+  --port-rom -> builders.port_rom (Port ROM Kitchen)
 """
 
 from __future__ import annotations
@@ -33,6 +33,8 @@ for _p in (
     if _p not in sys.path:
         sys.path.append(_p)
 
+from shared.config import get_build_defaults
+
 from builders.common import (
     banner,
     env_truthy,
@@ -47,6 +49,7 @@ from builders.linux import run_cli as run_linux_cli  # noqa: E402
 from builders.port_rom import run_cli as run_port_rom_cli  # noqa: E402
 from builders.recovery import run_cli as run_recovery_cli  # noqa: E402
 from builders.rom import run_cli as run_rom_cli  # noqa: E402
+from shared.config import load_config_tokens  # noqa: E402
 
 _BUILD_RUNNERS = (
     ("recovery", run_recovery_cli),
@@ -61,12 +64,12 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Unified Android, Port ROM, Linux OS, Recovery & Kernel Build Dispatcher")
     parser.add_argument("--rom", default=None, help="ROM name or comma-separated list / all")
     parser.add_argument("--ver", "--version", default=None, help="Android version")
-    parser.add_argument("--kernel", default=None, help="Kernel name (atoll)")
-    parser.add_argument("--recovery", "--flavor", default=None, help="Recovery flavor: ofrp, twrp, all")
-    parser.add_argument("--linux", "--os", dest="linux", default=None, help="Linux OS target: ubuntu, sailfish, all")
+    parser.add_argument("--kernel", default=None, help="Kernel name or key from the configured kernel catalog")
+    parser.add_argument("--recovery", "--flavor", default=None, help=f"Recovery flavor: {', '.join(load_config_tokens('recovery', include_display=False))}, all")
+    parser.add_argument("--linux", "--os", dest="linux", default=None, help=f"Linux OS target: {', '.join(load_config_tokens('linux', include_display=False))}, all")
     parser.add_argument("--port-rom", dest="port_rom", default=None, help="Port ROM key")
-    parser.add_argument("--donor", default="auto", help="Donor A16 preset/URL/path (for --port-rom, default: auto)")
-    parser.add_argument("--base", default="auto", help="RMX2170 A16 base ROM key/zip/dir (for --port-rom, default: auto)")
+    parser.add_argument("--donor", default="auto", help="Donor preset/URL/path (for --port-rom, default: auto)")
+    parser.add_argument("--base", default="auto", help="Configured base ROM key, zip, or image directory (for --port-rom)")
     parser.add_argument("--enforcing", action="store_true", help="Keep SELinux enforcing on port-rom boot.img (default: permissive bring-up)")
     parser.add_argument("--dev", "--device", default=None, help="Target device code or all")
     parser.add_argument("--variant", "--type", default=None, help="Build variant: userdebug, user, eng")
@@ -79,7 +82,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--no-shutdown", action="store_true", help="Never power off the VM at the end")
     parser.add_argument("--dry-run", "--validate", action="store_true", help="Validate build configs without compiling")
     parser.add_argument("--reupload", default=None, help="Re-upload an existing artifact file without building (path to .zip/.img/etc)")
-    parser.add_argument("--remote-subdir", default="", help="Remote subdir for re-upload (e.g. RMX2061/Kernel). Derived from path if omitted.")
+    parser.add_argument("--remote-subdir", default="", help="Override the re-upload destination folder (derived from artifact path if omitted)")
     return parser.parse_args(argv)
 
 
@@ -148,13 +151,17 @@ def _derive_build_type(remote_subdir: str, artifact_path: Path) -> str:
     """Determine build_type from remote_subdir or filename (mirrors upload.py logic)."""
     sub_lower = remote_subdir.lower()
     name_lower = artifact_path.name.lower()
-    if any(k in sub_lower for k in ("recovery", "twrp", "orangefox", "ofrp")):
+    if "recovery" in sub_lower or any(
+        k in sub_lower for k in load_config_tokens("recovery") if len(k) >= 4
+    ):
         return "recovery"
     if "kernel" in sub_lower or name_lower in ("boot.img", "dtbo.img") or "kernel" in name_lower:
         return "kernel"
     if any(k in sub_lower for k in ("port_rom", "port-rom", "portrom")):
         return "port_rom"
-    if any(k in sub_lower for k in ("linux", "ubuntu", "sailfish", "halium", "hybris")):
+    if "linux" in sub_lower or any(
+        k in sub_lower for k in load_config_tokens("linux") if len(k) >= 4
+    ):
         return "linux"
     return "rom"
 
@@ -167,11 +174,11 @@ def _derive_remote_subdir(artifact_path: Path, explicit: str) -> str:
     posix = artifact_path.as_posix()
     kind = "ROM"
     for prefix, label in (
-        ("/mnt/kernel/", "Kernel"),
-        ("/mnt/recovery/", "Recovery"),
-        ("/mnt/port_rom/", "PortROM"),
-        ("/mnt/linux/", "Linux"),
-        ("/mnt/rom/", "ROM"),
+        (f"{get_build_defaults('kernel')['disk_mount'].rstrip('/')}/", "Kernel"),
+        (f"{get_build_defaults('recovery')['disk_mount'].rstrip('/')}/", "Recovery"),
+        (f"{get_build_defaults('port_rom')['disk_mount'].rstrip('/')}/", "PortROM"),
+        (f"{get_build_defaults('linux')['disk_mount'].rstrip('/')}/", "Linux"),
+        (f"{get_build_defaults('rom')['disk_mount'].rstrip('/')}/", "ROM"),
     ):
         if posix.startswith(prefix):
             kind = label

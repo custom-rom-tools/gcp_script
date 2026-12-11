@@ -210,36 +210,28 @@
   ],
   "disks": {
     "general": {
-      "name": "gcp-general-disk",
       "size_gb": 500,
       "type": "pd-balanced",
       "device_name": "rom-general",
-      "default_mount": "/mnt/rom",
-      "role": "General Shared ROM & Kernel Disk (/mnt/rom)"
+      "role": "General Shared ROM & Kernel Disk"
     },
     "rom": {
-      "name": "gcp-rom-disk",
       "size_gb": 500,
       "type": "pd-balanced",
       "device_name": "rom-disk",
-      "default_mount": "/mnt/rom",
-      "role": "Dedicated ROM & Kernel Storage (/mnt/rom)"
+      "role": "Dedicated ROM & Kernel Storage"
     },
     "recovery": {
-      "name": "gcp-recovery-disk",
       "size_gb": 300,
       "type": "pd-balanced",
       "device_name": "rom-recovery",
-      "default_mount": "/mnt/recovery",
-      "role": "Dedicated Recovery Storage (/mnt/recovery)"
+      "role": "Dedicated Recovery Storage"
     },
     "kernel": {
-      "name": "gcp-kernel-disk",
       "size_gb": 100,
       "type": "pd-balanced",
       "device_name": "rom-kernel",
-      "default_mount": "/mnt/kernel",
-      "role": "Dedicated Standalone Kernel Storage (/mnt/kernel)"
+      "role": "Dedicated Standalone Kernel Storage"
     },
     "boot": {
       "size_gb": 30,

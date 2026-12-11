@@ -148,8 +148,10 @@ def build_shell_update_binary(
     raw_imgs: list[str],
     *,
     permissive: bool,
+    android_version: str = "",
 ) -> str:
     """Fallback recovery updater script (``#!/sbin/sh``) when AOSP ELF ``updater`` is unavailable."""
+    version_label = f"A{android_version} " if android_version else ""
     lp_cmds = "\n".join(
         f'  lptools unmap {p} 2>/dev/null || true\n'
         f'  lptools remove {p} 2>/dev/null || true\n'
@@ -176,10 +178,10 @@ def build_shell_update_binary(
         "ui_print() { echo \"ui_print $1\" > /proc/self/fd/$OUTFD; echo \"ui_print\" > /proc/self/fd/$OUTFD; }\n"
         "abort() { ui_print \"! ERROR: $1\"; exit 1; }\n"
         f'ui_print "========================================"\n'
-        f'ui_print "  {oem_name} A16 Port ({device})"\n'
+        f'ui_print "  {oem_name} {version_label}Port ({device})"\n'
         f'ui_print "  SELinux: {"permissive (bring-up)" if permissive else "enforcing"}"\n'
         f'ui_print "========================================"\n'
-        "command -v lptools >/dev/null 2>&1 || abort \"Recovery lacks lptools; use OrangeFox A12+/fastbootd\"\n"
+        "command -v lptools >/dev/null 2>&1 || abort \"Recovery lacks lptools; use a compatible recovery or fastbootd\"\n"
         f"{lp_cmds}\n"
         f"{flash_lp}\n"
         f"{flash_raw}\n"
@@ -257,7 +259,7 @@ def package_oem_release(
     }
 
     if updater_elf:
-        print(f">>> Packaging native OrangeFox/TWRP Edify OTA zip ({bundle_path.name})...", flush=True)
+        print(f">>> Packaging native recovery Edify OTA zip ({bundle_path.name})...", flush=True)
         ota_stage = work_dir / "ota_stage"
         if ota_stage.exists():
             shutil.rmtree(ota_stage)
@@ -265,7 +267,7 @@ def package_oem_release(
 
         script_lines = [
             'ui_print("========================================");',
-            f'ui_print("  {oem_cfg["name"]} A16 Port ({device})");',
+            f'ui_print("  {oem_cfg["name"]} A{oem_cfg["android_version"]} Port ({device})");',
             f'ui_print("  SELinux: {"permissive (bring-up)" if permissive else "enforcing"}");',
             'ui_print("========================================");',
             'assert(update_dynamic_partitions(package_extract_file("dynamic_partitions_op_list")));',
@@ -311,7 +313,8 @@ def package_oem_release(
     for fname, img_path in all_imgs:
         sha_lines.append(f"{_sha256_file(img_path)}  images/{fname}")
     shell_updater = build_shell_update_binary(
-        oem_cfg["name"], device, logical_sizes, group_name, list(raw_boot_imgs.keys()), permissive=permissive,
+        oem_cfg["name"], device, logical_sizes, group_name, list(raw_boot_imgs.keys()),
+        permissive=permissive, android_version=oem_cfg["android_version"],
     )
     with zipfile.ZipFile(bundle_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=3, allowZip64=True) as zf:
         zi = zipfile.ZipInfo("META-INF/com/google/android/update-binary")

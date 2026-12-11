@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import io
 import json
+import re
 import shlex
 import sys
 import tarfile
@@ -17,7 +18,7 @@ from cli.infra.disk import MOUNT_POINTS, ensure_disk_attached, resolve_build_dis
 from cli.infra.gcloud import REPO_ROOT
 from cli.infra.ssh import VM_SHUTDOWN_STATES, get_vm_state, is_mac_screen_locked, reset_ssh_control_sockets, vm_exec, vm_exec_tty, vm_push, wait_for_ssh_reconnect, wait_while_mac_locked
 from cli.infra.vm import ensure_running, ensure_vm_online
-from shared.config import get_work_folder
+from shared.config import get_work_folder, load_config, load_config_tokens
 
 REMOTE_FARM = "~/.gcp_farm"
 _HOST_DIR = REPO_ROOT / "scripts" / "host"
@@ -26,6 +27,37 @@ _HOST_DIR = REPO_ROOT / "scripts" / "host"
 def _read_host_asset(filename: str) -> str:
     path = _HOST_DIR / filename
     return path.read_text(encoding="utf-8") if path.is_file() else ""
+
+
+def _configured_build_targets() -> set[str]:
+    targets = {"recoveryimage", "otapackage", "bootimage", "dtboimage", "droid"}
+
+    def collect(value: object) -> None:
+        if isinstance(value, dict):
+            for key, child in value.items():
+                if key in {"build_target", "build_targets", "optional_targets"}:
+                    values = child if isinstance(child, list) else [child]
+                    for target in values:
+                        targets.update(str(target).split())
+                collect(child)
+        elif isinstance(value, list):
+            for child in value:
+                collect(child)
+
+    for config_name in ("rom", "recovery", "kernel", "linux", "port_rom"):
+        collect(load_config(config_name))
+    return {target for target in targets if target}
+
+
+def _build_process_pattern() -> str:
+    target_pattern = "|".join(
+        re.escape(target) for target in sorted(_configured_build_targets(), key=len, reverse=True)
+    )
+    return (
+        r"[g]cp_build_script|[s]oong_ui .*--build-mode|[/]build/soong/bin/m .*("
+        + target_pattern
+        + r")|[r]epo sync|[n]inja|[c]kati|[p]ayload-dumper-go"
+    )
 
 
 def net_speed_setup_cmd() -> str:
@@ -126,7 +158,7 @@ def check_build_slot(vm: dict) -> bool:
         return False
 
     cmd = r"""
-active=$(ps -eo pid=,etime=,args= | grep -vE "bash -c|grep -E|script -qefc " | grep -E "[g]cp_build_script|[s]oong_ui .*--build-mode|[/]build/soong/bin/m .*(recoveryimage|otapackage|bacon|droid|bootimage|dtboimage|halium-boot|hybris-boot|hybris-hal|systemimage|vendorimage|odmimage)|[r]epo sync|[n]inja|[c]kati|[p]ayload-dumper-go" || true)
+active=$(ps -eo pid=,etime=,args= | grep -vE "bash -c|grep -E|script -qefc " | grep -E __ACTIVE_PROCESS_PATTERN__ || true)
 if [ -z "$active" ] && ! tmux has-session -t rom-build 2>/dev/null; then
     [ -e /run/gcp-build-active ] && { sudo rm -f /run/gcp-build-active 2>/dev/null || rm -f /run/gcp-build-active 2>/dev/null || true; }
     echo BUILD_SLOT_FREE
@@ -150,6 +182,9 @@ else
 fi
 """
     cmd = cmd.replace(
+        "__ACTIVE_PROCESS_PATTERN__",
+        shlex.quote(_build_process_pattern()),
+    ).replace(
         "__TARGET_FILES__",
         " ".join(f"{mp}/.gcp_build_target" for mp in MOUNT_POINTS.values()),
     ).replace(
@@ -576,19 +611,30 @@ def _is_same_build_source(
     if p_type and p_name and _target_work_folder(p_type, p_name, p_ver) == target_work_folder and target_work_folder:
         return True
     if (t_type == "kernel" or mount_point == MOUNT_POINTS["kernel"]) and (
-        p_type == "kernel" or target_work_folder in dir_list or any(k in p_clean for k in ("kernel", "atoll"))
+        p_type == "kernel" or target_work_folder in dir_list or any(
+            token in p_clean for token in ("kernel", *load_config_tokens("kernel"))
+        )
     ):
         return True
     if (t_type == "recovery" or mount_point == MOUNT_POINTS["recovery"]) and (
-        p_type == "recovery" or any(r in p_clean for r in ("recovery", "ofrp", "fox", "twrp"))
+        p_type == "recovery" or any(
+            r in p_clean
+            for r in ("recovery", *(token for token in load_config_tokens("recovery") if len(token) >= 4))
+        )
     ):
         return True
     if (t_type == "linux" or mount_point == MOUNT_POINTS["linux"]) and (
-        p_type == "linux" or any(p in p_clean for p in ("linux", "ubuntu", "sailfish", "halium", "hybris"))
+        p_type == "linux" or any(
+            token in p_clean
+            for token in ("linux", *(token for token in load_config_tokens("linux") if len(token) >= 4))
+        )
     ):
         return True
     if (t_type in ("port_rom", "port-rom") or mount_point == MOUNT_POINTS["port_rom"]) and (
-        p_type in ("port_rom", "port-rom") or any(o in p_clean for o in ("port_rom", "port-rom", *load_port_rom_keys()))
+        p_type in ("port_rom", "port-rom") or any(
+            token in p_clean
+            for token in ("port_rom", "port-rom", *(token for token in load_config_tokens("port_rom") if len(token) >= 4))
+        )
     ):
         return True
     if t_name and t_name in p_clean and (not t_ver or t_ver in p_clean or t_type in ("recovery", "linux", "port_rom", "port-rom")):
@@ -705,7 +751,7 @@ def dispatch_build(
     vm: dict,
     target_type: str,
     name: str,
-    version: str = "16",
+    version: str = "",
     device: str = "all",
     variant: str = "userdebug",
     sf_upload: bool = False,

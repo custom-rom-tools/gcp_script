@@ -1,4 +1,4 @@
-"""Standalone SM7125 Kernel + AnyKernel3 zip builder."""
+"""Standalone kernel + AnyKernel3 zip builder."""
 
 from __future__ import annotations
 
@@ -10,20 +10,6 @@ import time
 from pathlib import Path
 
 from builders.common import announce_batch_start, announce_stage, banner, build_target_session, invoke_helper, run_command, shell_join, upload_artifacts
-
-KERNEL_FLAVOR_ALIASES = {
-    "kernelsu": "ksu",
-    "kernelsu-next": "ksu",
-    "ksu-next": "ksu",
-    "atoll-ksu": "ksu",
-    "sukisu-ultra": "sukisu",
-    "atoll-sukisu": "sukisu",
-    "nonksu": "stock",
-    "non-ksu": "stock",
-    "vanilla": "stock",
-    "aosp": "stock",
-}
-
 
 def _sync_git_repo(
     repo_dir: Path,
@@ -88,13 +74,19 @@ def _ensure_kernel_host_tools() -> None:
 def _write_anykernel_script(
     stage_dir: Path,
     *,
+    kernel_name: str,
+    device_names: list[str],
+    supported_versions: str,
     flavor_name: str,
     version: str,
     short_sha: str,
 ) -> None:
-    """Write a unified AnyKernel3 installer script for SM7125 (RMX2061/RMX2170/RMX3081)."""
+    """Write an AnyKernel3 installer script from the configured device metadata."""
+    device_checks = "\n".join(
+        f"device.name{index}={name}" for index, name in enumerate(device_names, 1)
+    )
     script = f"""### AnyKernel3 Ramdisk Mod Script
-## Realme Atoll Unified Kernel (RMX2061 / RMX2170 / RMX3081)
+## {kernel_name}
 ## Based on osm0sis @ xda-developers
 
 ### AnyKernel setup
@@ -105,18 +97,8 @@ do.modules=0
 do.systemless=1
 do.cleanup=1
 do.cleanuponabort=0
-device.name1=RMX2061
-device.name2=RMX2170
-device.name3=RMX3081
-device.name4=atoll
-device.name5=reatoll
-device.name6=realme6pro
-device.name7=realme7pro
-device.name8=realme8pro
-device.name9=rmx2061
-device.name10=rmx2170
-device.name11=rmx3081
-supported.versions=12-17
+{device_checks}
+supported.versions={supported_versions}
 supported.patchlevels=
 supported.vendorpatchlevels=
 '; }}
@@ -138,28 +120,31 @@ flash_dtbo;
     ak_sh.chmod(0o755)
 
 
+def _kernel_devices(kern_cfg: dict, ver_cfg: dict) -> dict:
+    return ver_cfg.get("devices", kern_cfg.get("devices", {}))
+
+
 def resolve_kernel_flavors(ver_cfg: dict, kern_cfg: dict, raw_flavor: str | None) -> list[tuple[str, dict]]:
     """Resolve kernel flavor selector (ksu, sukisu, stock, custom, all) into ordered entries."""
     flavors_cfg = ver_cfg.get("flavors") or {}
     if not flavors_cfg:
-        return [(
-            "stock",
-            {
-                "name": kern_cfg.get("name", "Realme Atoll Kernel"),
-                "kernel_branch": ver_cfg["kernel_branch"],
-                "zip_prefix": "Atoll-Kernel",
-            },
-        )]
+        raise KeyError(f"No kernel flavors configured for {kern_cfg['name']}.")
 
     wanted = (raw_flavor or kern_cfg.get("default_flavor") or "custom").strip().lower()
+    flavor_aliases = {
+        str(alias).strip().lower(): flavor_key
+        for flavor_key, cfg in flavors_cfg.items()
+        for alias in cfg.get("aliases", [])
+    }
     if wanted == "all":
         keys = list(flavors_cfg.keys())
     elif wanted in ("custom", "both"):
-        keys = [k for k in ("ksu", "sukisu") if k in flavors_cfg] or list(flavors_cfg.keys())
+        custom_flavors = kern_cfg.get("custom_flavors") or []
+        keys = [k for k in custom_flavors if k in flavors_cfg] or list(flavors_cfg.keys())
     else:
         keys = []
         for tok in (t.strip() for t in wanted.replace(" ", ",").split(",") if t.strip()):
-            canon = KERNEL_FLAVOR_ALIASES.get(tok, tok)
+            canon = flavor_aliases.get(tok, tok)
             if canon not in flavors_cfg:
                 raise KeyError(
                     f"Unknown kernel flavor '{tok}'. Available: {', '.join(flavors_cfg)}, custom, all"
@@ -181,7 +166,7 @@ def build_standalone_kernel(
     sf_upload: bool,
     gofile_upload: bool,
 ) -> Path:
-    """Compile the SM7125 kernel standalone and package a flashable AnyKernel3 .zip."""
+    """Compile the configured kernel standalone and package a flashable AnyKernel3 zip."""
     work_dir.mkdir(parents=True, exist_ok=True)
     toolchains_dir = work_dir / "toolchains"
     clang_dir = toolchains_dir / "clang"
@@ -197,9 +182,9 @@ def build_standalone_kernel(
     f_cfg = flavor_cfg or {}
     kernel_branch = f_cfg.get("kernel_branch") or ver_cfg["kernel_branch"]
     flavor_name = f_cfg.get("name") or kern_cfg["name"]
-    zip_prefix = f_cfg.get("zip_prefix") or "Atoll-Kernel"
-    defconfig = kern_cfg.get("defconfig", "atoll_defconfig")
-    page_size = int(kern_cfg.get("page_size", 4096))
+    zip_prefix = f_cfg["zip_prefix"]
+    defconfig = kern_cfg["defconfig"]
+    page_size = int(kern_cfg["page_size"])
 
     banner(
         f"Building {flavor_name} (Android {version}) - Standalone AnyKernel3\n"
@@ -224,7 +209,7 @@ def build_standalone_kernel(
     _sync_git_repo(src_dir, kernel_url, kernel_branch,
                    label=f">>> Syncing kernel source [{kernel_branch}]", clean_tree=True)
 
-    invoke_helper("patch.py", ["--target", "kernel", "--rom", "atoll", "--dev", device], src_dir)
+    invoke_helper("patch.py", ["--target", "kernel", "--rom", kern_cfg["patch_key"], "--dev", device], src_dir)
 
     sha_res = subprocess.run(
         ["git", "-C", str(src_dir), "rev-parse", "--short=7", "HEAD"],
@@ -306,10 +291,21 @@ def build_standalone_kernel(
             label=f">>> Building dtbo.img from {len(dtbo_files)} DTBO(s)",
         )
 
-    _write_anykernel_script(stage_dir, flavor_name=flavor_name, version=version, short_sha=short_sha)
+    anykernel_cfg = kern_cfg["anykernel"]
+    device_configs = _kernel_devices(kern_cfg, ver_cfg)
+    _write_anykernel_script(
+        stage_dir,
+        kernel_name=anykernel_cfg["title"],
+        device_names=kern_cfg.get("device_names") or list(device_configs),
+        supported_versions=anykernel_cfg["supported_versions"],
+        flavor_name=flavor_name,
+        version=version,
+        short_sha=short_sha,
+    )
 
     stamp = time.strftime("%Y%m%d-%H%M")
-    dev_tag = device.lower() if device.lower() == "sm7125" else device.upper()
+    device_cfg = device_configs[device]
+    dev_tag = device_cfg.get("artifact_tag", device.upper())
     zip_name = f"{zip_prefix}-A{version}-{dev_tag}-{stamp}-{short_sha}.zip"
     zip_path = zips_dir / zip_name
     zip_path.unlink(missing_ok=True)
@@ -350,9 +346,10 @@ def run_cli(args, sf_upload: bool, gofile_upload: bool) -> tuple[list[str], list
     if version not in versions:
         raise KeyError(f"Version '{version}' not configured for {kern_cfg['name']}. Available: {', '.join(versions)}")
     ver_cfg = versions[version]
-    devices_cfg = ver_cfg.get("devices", {})
+    devices_cfg = _kernel_devices(kern_cfg, ver_cfg)
     if not args.dev or args.dev.lower() == "all":
-        devices = ["sm7125"] if "sm7125" in devices_cfg else ordered_devices(devices_cfg)
+        configured_batch = ver_cfg.get("all_devices") or []
+        devices = [d for d in configured_batch if d in devices_cfg] or ordered_devices(devices_cfg)
     else:
         devices = [resolve_device(devices_cfg, args.dev)]
 
@@ -362,11 +359,11 @@ def run_cli(args, sf_upload: bool, gofile_upload: bool) -> tuple[list[str], list
         print(f" Mode      : {kern_cfg.get('build_mode', 'standalone_anykernel3')}")
         print(f" Version   : Android {version}")
         print(f" Kernel    : {kern_cfg['kernel_repo_url']}")
-        print(f" Defconfig : {kern_cfg.get('defconfig', 'atoll_defconfig')}")
-        print(f" Devices   : {devices} (AnyKernel3 supports RMX2061/RMX2170/RMX3081)")
+        print(f" Defconfig : {kern_cfg['defconfig']}")
+        print(f" Devices   : {devices}")
         print(f" Work Dir  : {ver_cfg['work_dir']}")
         for f_key, f_cfg in flavors:
-            print(f"  * Flavor [{f_key}]: {f_cfg['name']} | branch={f_cfg['kernel_branch']} | zip={f_cfg.get('zip_prefix', 'Atoll-Kernel')}-A{version}-*.zip")
+            print(f"  * Flavor [{f_key}]: {f_cfg['name']} | branch={f_cfg['kernel_branch']} | zip={f_cfg['zip_prefix']}-A{version}-*.zip")
         for device in devices:
             print(f"  - Upload {device} -> {device.upper()}/{ver_cfg['upload_subdir']}")
         return successes, failures, True

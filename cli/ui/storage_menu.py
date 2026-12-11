@@ -150,7 +150,7 @@ def attach_disk_action(vm: dict, target_disk: str = "") -> bool:
     if meta["is_general"]:
         print(f">>> General disk '{disk_name}' attached (mounts automatically when a build starts).")
     elif is_vm_running(vm):
-        return mount_disk_on_vm(vm, disk_name, meta["default_mount"] or "/mnt/rom")
+        return mount_disk_on_vm(vm, disk_name, meta["default_mount"] or MOUNT_POINTS["rom"])
     else:
         print(f">>> Disk is attached and will auto-mount to {meta['default_mount']} at boot.")
     return True
@@ -197,7 +197,7 @@ def mount_disk_action(vm: dict, target_disk: str = "", mount_point: str = "") ->
             status = (
                 f"{GREEN}Mounted at {mp}{NC} (Used: {info.get('used', '-')}, Free: {info.get('free', '-')})"
                 if mp and mp != "(unmounted)"
-                else f"{YELLOW}Not mounted{NC} (Suggested: {meta.get('default_mount') or '/mnt/rom'})"
+                else f"{YELLOW}Not mounted{NC} (Suggested: {meta.get('default_mount') or MOUNT_POINTS['rom']})"
             )
             disk_rows.append([f"{GREEN}{idx}{NC}", f"{BOLD}{d_name}{NC}", f"[{dev}]", status])
         print_table(["#", "DISK", "DEVICE", "STATUS"], disk_rows, indent="   ", right_align=(0,), min_widths={0: 2, 1: 20, 2: 16})
@@ -208,7 +208,7 @@ def mount_disk_action(vm: dict, target_disk: str = "", mount_point: str = "") ->
             return False
         target_disk = attached[int(sel) - 1]["name"]
 
-    default_mp = get_disk_meta(target_disk, vm).get("default_mount") or "/mnt/rom"
+    default_mp = get_disk_meta(target_disk, vm).get("default_mount") or MOUNT_POINTS["rom"]
     if not mount_point:
         mp_input = read_input(f"\nEnter mount point [default: {default_mp}, q=quit]: ").strip()
         if mp_input.lower() in ("q", "quit", "exit"):

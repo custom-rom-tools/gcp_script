@@ -1,13 +1,32 @@
 {
+  "_defaults": {
+    "default_variant": "release",
+    "disk_mount": "/mnt/kernel",
+    "disk_name": "gcp-kernel-disk"
+  },
   "atoll": {
     "name": "Realme Atoll Kernel",
-    "aliases": [
-      "kernel",
-      "atoll"
-    ],
     "build_mode": "standalone_anykernel3",
+    "patch_key": "atoll",
+    "custom_flavors": ["ksu", "sukisu"],
+    "anykernel": {
+      "title": "Realme Atoll Unified Kernel",
+      "supported_versions": "12-17"
+    },
+    "device_names": [
+      "RMX2061",
+      "RMX2170",
+      "RMX3081",
+      "atoll",
+      "reatoll",
+      "realme6pro",
+      "realme7pro",
+      "realme8pro",
+      "rmx2061",
+      "rmx2170",
+      "rmx3081"
+    ],
     "default_flavor": "custom",
-    "default_variant": "release",
     "kernel_repo_url": "https://github.com/realme-atoll/android_kernel_realme_sm7125.git",
     "defconfig": "atoll_defconfig",
     "page_size": 4096,
@@ -22,9 +41,8 @@
     "versions": {
       "16": {
         "name": "Android 16",
+        "all_devices": ["sm7125"],
         "work_dir": "/mnt/kernel/atoll",
-        "disk_mount": "/mnt/kernel",
-        "disk_name": "gcp-kernel-disk",
         "kernel_branch": "android/16",
         "upload_subdir": "Kernel/16",
         "flavors": {
@@ -46,7 +64,8 @@
         },
         "devices": {
           "sm7125": {
-            "name": "Realme Atoll Unified (RMX2061/RMX2170/RMX3081)"
+            "name": "Realme Atoll Unified (RMX2061/RMX2170/RMX3081)",
+            "artifact_tag": "sm7125"
           },
           "RMX2170": {
             "name": "Realme 7 Pro"
@@ -61,9 +80,8 @@
       },
       "17": {
         "name": "Android 17",
+        "all_devices": ["sm7125"],
         "work_dir": "/mnt/kernel/atoll",
-        "disk_mount": "/mnt/kernel",
-        "disk_name": "gcp-kernel-disk",
         "kernel_branch": "android/17",
         "upload_subdir": "Kernel/17",
         "flavors": {
@@ -85,7 +103,8 @@
         },
         "devices": {
           "sm7125": {
-            "name": "Realme Atoll Unified (RMX2061/RMX2170/RMX3081)"
+            "name": "Realme Atoll Unified (RMX2061/RMX2170/RMX3081)",
+            "artifact_tag": "sm7125"
           },
           "RMX2170": {
             "name": "Realme 7 Pro"

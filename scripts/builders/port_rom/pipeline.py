@@ -1,4 +1,4 @@
-"""Android 16 Port ROM Kitchen orchestrator."""
+"""Port ROM Kitchen orchestrator."""
 
 from __future__ import annotations
 
@@ -24,7 +24,7 @@ def dry_run_port_rom(
     base_source: str = "auto",
     permissive: bool = True,
 ) -> None:
-    """Validate and print resolved OEM A16 Port Kitchen settings without running builds."""
+    """Validate and print resolved Port ROM settings without running builds."""
     banner(f"=== [DRY-RUN] OEM Port Kitchen Valid: {oem_cfg['name']} ===")
     print(f" Port Key : {oem_key} (family: {oem_cfg.get('oem_family', '')})")
     print(f" Work Dir : {oem_cfg['work_dir']}")
@@ -38,8 +38,8 @@ def dry_run_port_rom(
     for device in devices:
         dcfg = oem_cfg.get("devices", {}).get(device, {})
         print(
-            f"  - {device}: base={dcfg.get('default_base_rom', 'evolution')} A{dcfg.get('default_base_ver', '16')} "
-            f"| super={dcfg.get('super_size', 8476688384)} -> Upload {device.upper()}/{oem_cfg['upload_subdir']}"
+            f"  - {device}: base={dcfg['default_base_rom']} A{dcfg['default_base_ver']} "
+            f"| super={dcfg['super_size']} -> Upload {device.upper()}/{oem_cfg['upload_subdir']}"
         )
 
 
@@ -99,7 +99,7 @@ def build_port_rom(
             ):
                 if dev_idx == 0:
                     announce_stage("donor", f"Fetch & Unpack Donor ({oem_cfg['name']})")
-                    donor_path = _fetch_or_resolve_donor(donor_input or "auto", Path("/mnt/port_rom/donors"), oem_cfg=oem_cfg)
+                    donor_path = _fetch_or_resolve_donor(donor_input or "auto", work_dir.parent / "donors", oem_cfg=oem_cfg)
                     raw_donor_imgs = _unpack_donor(donor_path, work_dir / "donor_raw", oem_cfg, work_dir)
 
                 announce_stage("base", f"Prepare Base ROM ({device})")
@@ -130,7 +130,7 @@ def build_port_rom(
 
 
 def run_cli(args, sf_upload: bool, gofile_upload: bool) -> tuple[list[str], list[str], bool]:
-    """Execute or dry-run an A16 Port ROM build from parsed CLI arguments."""
+    """Execute or dry-run a Port ROM build from parsed CLI arguments."""
     from shared.config import load_config, resolve_entry, select_devices
 
     successes: list[str] = []
@@ -146,7 +146,7 @@ def run_cli(args, sf_upload: bool, gofile_upload: bool) -> tuple[list[str], list
     for oem_key in oem_keys:
         cfg = oem_data[oem_key]
         devices = select_devices(cfg.get("devices", {}), args.dev)
-        variant = args.variant or os.environ.get("BUILD_VARIANT") or cfg.get("default_variant", "userdebug")
+        variant = args.variant or os.environ.get("BUILD_VARIANT") or cfg["default_variant"]
         plan.append((oem_key, cfg, devices, variant))
 
     if args.dry_run:

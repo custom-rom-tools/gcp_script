@@ -6,10 +6,10 @@ import argparse
 import os
 import sys
 
-from cli.infra.disk import DISK_PRESETS, resolve_build_disk
+from cli.infra.disk import DISK_PRESETS, MOUNT_POINTS, resolve_build_disk
 from cli.infra.runner import dispatch_build
 from cli.ui.prompts import (
-    BOLD, CYAN, GREEN, MAGENTA, NC, RED, YELLOW,
+    BOLD, CYAN, GREEN, NC, RED, YELLOW,
     clear_screen, device_label, ordered_device_items, pause, print_divider, print_header,
     prompt_build_options, read_input,
 )
@@ -18,11 +18,22 @@ from shared.config import get_display_name, load_config, load_kernel_config, res
 
 CLI_COMMANDS = ("kernel", "build-kernel")
 
+def _kernel_artifact_patterns() -> list[str]:
+    prefixes = {
+        str(flavor.get("zip_prefix", "")).strip()
+        for kernel_cfg in load_config("kernel").values()
+        for version_cfg in (kernel_cfg.get("versions") or {}).values()
+        for flavor in (version_cfg.get("flavors") or {}).values()
+        if flavor.get("zip_prefix")
+    }
+    return [*(f"{prefix}*.zip" for prefix in sorted(prefixes)), "*.zip", "boot.img", "dtbo.img", "*sha256*", "*md5*"]
+
+
 DOWNLOAD_SPECS = {
     "kernel": {
         "label": "Kernel Builds",
-        "patterns": ["*-AnyKernel3-*.zip", "*Atoll-Kernel*.zip", "*KSU*.zip", "*SukiSU*.zip", "*.zip", "boot.img", "dtbo.img", "*sha256*", "*md5*"],
-        "roots": "/mnt/kernel /mnt/rom /tmp",
+        "patterns": _kernel_artifact_patterns(),
+        "roots": f"{MOUNT_POINTS['kernel']} {MOUNT_POINTS['rom']} /tmp",
         "path_filter": "",
         "name_filter": "-not -iname '*target_files*' -not -iname '*symbols*' -not -iname 'ota*' -not -path '*/toolchains/*'",
     }
@@ -30,9 +41,10 @@ DOWNLOAD_SPECS = {
 
 
 def load_kernel_devices(kernel_key: str, version: str) -> dict:
-    versions = load_config("kernel").get(kernel_key, {}).get("versions", {})
+    kernel_cfg = load_config("kernel").get(kernel_key, {})
+    versions = kernel_cfg.get("versions", {})
     ver_cfg = versions.get(str(version)) or next(iter(versions.values()), {})
-    return ver_cfg.get("devices", {})
+    return ver_cfg.get("devices", kernel_cfg.get("devices", {}))
 
 
 def load_kernel_flavors(kernel_key: str, version: str) -> dict:
@@ -47,6 +59,7 @@ def _default_kernel_key() -> str:
 
 def prompt_kernel_flavor(version: str, kernel_key: str = "") -> str:
     kernel_key = kernel_key or _default_kernel_key()
+    kernel_cfg = load_config("kernel").get(kernel_key, {})
     flavors = load_kernel_flavors(kernel_key, version)
     items = list(flavors.items())
     while True:
@@ -65,8 +78,9 @@ def prompt_kernel_flavor(version: str, kernel_key: str = "") -> str:
 
         if len(items) > 1:
             names = " + ".join(cfg.get("name", k) for k, cfg in items)
-            print(f"   {MAGENTA}{num}){NC} {YELLOW}All Flavors sequentially ({names}){NC}")
-            index[str(num)] = "custom" if set(flavors) >= {"ksu", "sukisu"} else "all"
+            print(f"   {GREEN}{num}){NC} {YELLOW}All Flavors sequentially ({names}){NC}")
+            custom_flavors = set(kernel_cfg.get("custom_flavors") or [])
+            index[str(num)] = "custom" if custom_flavors and custom_flavors.issubset(flavors) else "all"
             default_num = str(num)
         else:
             default_num = "1"
@@ -113,10 +127,11 @@ def prompt_kernel_device(version: str, kernel_key: str = "") -> str:
         pause()
 
 
-def submenu_atoll_kernel(vm: dict, version: str = "16") -> None:
+def submenu_kernel_target_build(vm: dict, version: str = "") -> None:
     kdata = load_kernel_config()
     kernel_key = next(iter(kdata), "")
     kernel_cfg = kdata.get(kernel_key, {})
+    version = version or next(iter(kernel_cfg.get("versions", {})), "")
     name = kernel_cfg.get("name", kernel_key or "Kernel")
     flavor = prompt_kernel_flavor(version, kernel_key=kernel_key)
     if not flavor:
@@ -128,14 +143,15 @@ def submenu_atoll_kernel(vm: dict, version: str = "16") -> None:
     if opts is None:
         return
 
-    print(f"\n>>> Starting standalone {name} A{version} ({flavor}) AnyKernel3 build on /mnt/kernel...", flush=True)
+    mount = kernel_cfg["disk_mount"]
+    print(f"\n>>> Starting standalone {name} A{version} ({flavor}) AnyKernel3 build on {mount}...", flush=True)
     dispatch_build(
         vm,
         target_type="kernel",
         name=kernel_key,
         version=version,
         device=dev,
-        variant="userdebug",
+        variant=kernel_cfg["default_variant"],
         sf_upload=opts["sf_upload"],
         gofile_upload=opts["gofile_upload"],
         auto_shutdown=opts["auto_shutdown"],
@@ -150,11 +166,11 @@ def submenu_kernel_builds(vm: dict) -> None:
     kernel_key = next(iter(kdata), "")
     kernel_cfg = kdata.get(kernel_key, {})
     kernel_name = kernel_cfg.get("name", kernel_key or "Kernel")
-    versions = list((kernel_cfg.get("versions") or {"16": {}, "17": {}}).keys())
+    versions = list(kernel_cfg.get("versions", {}))
     while True:
         clear_screen()
-        print_header("STANDALONE KERNEL BUILDS MENU (AnyKernel3 / /mnt/kernel)")
-        print(f" Builds flashable AnyKernel3 .zip using dedicated {DISK_PRESETS['kernel']['name']}:\n")
+        print_header(f"STANDALONE KERNEL BUILDS MENU (AnyKernel3 / {MOUNT_POINTS['kernel']})")
+        print(f" Builds flashable AnyKernel3 .zip using dedicated {DISK_PRESETS['kernel']['name']} at {MOUNT_POINTS['kernel']}:\n")
         for idx, ver in enumerate(versions, 1):
             print(f"   {GREEN}{idx}){NC} Android {ver} Kernel ({kernel_name} AnyKernel3)")
         print(f"\n   {CYAN}0){NC} Back\n   {RED}q){NC} Quit")
@@ -163,7 +179,7 @@ def submenu_kernel_builds(vm: dict) -> None:
         if choice == "0":
             return
         if choice.isdigit() and 1 <= int(choice) <= len(versions):
-            submenu_atoll_kernel(vm, version=versions[int(choice) - 1])
+            submenu_kernel_target_build(vm, version=versions[int(choice) - 1])
         else:
             print(f"{RED}Invalid choice.{NC}")
             pause()
@@ -202,10 +218,14 @@ def run_cli(vm: dict, add_upload_args, dispatch_options) -> None:
     default_kernel = next(iter(kernel_data), "")
     def_versions = kernel_data.get(default_kernel, {}).get("versions", {})
     default_ver = next(iter(def_versions), "")
-    def_devs = list((def_versions.get(default_ver) or {}).get("devices", {}).keys())
+    def_devs = list(load_kernel_devices(default_kernel, default_ver))
     default_dev = def_devs[0] if def_devs else ""
     def_flavors = list((def_versions.get(default_ver) or {}).get("flavors", {}).keys())
-    default_flavor = "custom" if set(def_flavors) >= {"ksu", "sukisu"} else (def_flavors[0] if def_flavors else "")
+    custom_flavors = set(kernel_data.get(default_kernel, {}).get("custom_flavors") or [])
+    default_flavor = (
+        "custom" if custom_flavors and custom_flavors.issubset(def_flavors)
+        else (def_flavors[0] if def_flavors else "")
+    )
 
     parser = argparse.ArgumentParser(prog="./gcp_menu.sh kernel")
     parser.add_argument("--kernel", default=default_kernel, help="Kernel key from configs/kernel.json")
@@ -225,7 +245,7 @@ def run_cli(vm: dict, add_upload_args, dispatch_options) -> None:
     version = str(args.ver)
     if version not in versions:
         sys.exit(f"Unknown kernel version '{version}'. Choose from: {', '.join(versions)}")
-    variant = args.type or os.environ.get("BUILD_VARIANT", "").strip().lower() or kernel_cfg.get("default_variant", "release")
+    variant = args.type or os.environ.get("BUILD_VARIANT", "").strip().lower() or kernel_cfg["default_variant"]
 
     dispatch_build(
         vm=vm, target_type="kernel", name=kernel_key, version=version,

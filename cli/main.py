@@ -69,6 +69,9 @@ def run_build_dashboard(vm: dict) -> None:
         rom_versions = _rom_versions()
         rom_v1 = rom_versions[0] if rom_versions else ""
         rom_v2 = rom_versions[1] if len(rom_versions) > 1 else ""
+        linux_names = " / ".join(
+            str(cfg["name"]) for cfg in shared_config.load_config("linux").values()
+        )
         prompts.clear_screen()
         prompts.print_header("GCP BUILD & DOWNLOAD MANAGER")
         print(f" {prompts.CYAN}Checking VM status...{prompts.NC}", flush=True)
@@ -102,7 +105,7 @@ def run_build_dashboard(vm: dict) -> None:
         print(f"   {prompts.GREEN}8){prompts.NC} Download Port ROM (.zip)")
         print(f"   {prompts.GREEN}9){prompts.NC} Download Recovery (.img/.zip)")
         print(f"  {prompts.GREEN}10){prompts.NC} Download Kernel (.zip/.img)")
-        print(f"  {prompts.GREEN}11){prompts.NC} Download Linux OS (Ubuntu Touch / Sailfish OS)")
+        print(f"  {prompts.GREEN}11){prompts.NC} Download Linux OS (.zip)")
         print(f"  {prompts.GREEN}12){prompts.NC} Download Build Log (.log)")
         print()
         prompts.print_section("[MONITOR]")
@@ -188,7 +191,8 @@ def _print_help() -> None:
     print("  ./gcp_menu.sh port-rom                Port OEM ROM (configs/port_rom.json)")
     print("  ./gcp_menu.sh recovery                Build a recovery (configs/recovery.json)")
     print("  ./gcp_menu.sh kernel                  Build standalone kernel zip (configs/kernel.json)")
-    print("  ./gcp_menu.sh linux                   Build Linux OS (ubuntu / sailfish / all)")
+    linux_targets = ", ".join(shared_config.load_config("linux"))
+    print(f"  ./gcp_menu.sh linux                   Build Linux OS ({linux_targets} / all)")
     print("  ./gcp_menu.sh start | stop | restart | status")
     print("  ./gcp_menu.sh ssh                     Open an SSH shell on the VM")
     print("  ./gcp_menu.sh tmux                    Attach to the live build session")
@@ -291,7 +295,7 @@ def main() -> None:
         storage_menu.submenu_swap_manager(vm)
     elif command == "swap-create":
         size = int(sys.argv[2]) if len(sys.argv) > 2 and sys.argv[2].isdigit() else 16
-        mount = (sys.argv[3].rsplit("/", 1)[0] or "/") if len(sys.argv) > 3 else "/mnt/rom"
+        mount = (sys.argv[3].rsplit("/", 1)[0] or "/") if len(sys.argv) > 3 else disk.MOUNT_POINTS["rom"]
         swap.create_swap(vm, size_gb=size, target_dir=mount)
     elif command in ("swap-off", "swapoff"):
         swap.disable_all_swap(vm)
@@ -338,9 +342,13 @@ def main() -> None:
             for idx, arg in enumerate(rest):
                 if arg in ("--os", "--target") and idx + 1 < len(rest):
                     os_filter = rest[idx + 1].lower()
-            artifact = "linux-ubuntu" if os_filter in ("ubuntu", "ut", "halium") else (
-                "linux-sailfish" if os_filter in ("sailfish", "sfos", "hybris") else "linux"
-            )
+            linux_config = shared_config.load_config("linux")
+            try:
+                linux_target = shared_config.resolve_entry(linux_config, os_filter, "Linux OS")
+            except KeyError:
+                linux_target = ""
+            candidate = f"linux-{linux_target}"
+            artifact = candidate if candidate in target_linux.DOWNLOAD_SPECS else "linux"
         elif command == "download-port-rom":
             artifact = "port_rom"
         else:
