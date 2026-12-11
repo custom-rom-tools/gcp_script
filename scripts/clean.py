@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """
-Clean and reset script for Android ROM / Recovery source trees.
+Clean and align Android source projects before repo sync.
 - Kills orphaned git network processes from aborted syncs.
 - Cleans stale lock files (*.lock, index.lock, HEAD.lock) and 0-byte .git/index files.
 - Removes unmanaged/manual clones under configured workspaces.
-- Resets dirty changes and detaches HEAD on repo-managed trees so repo sync succeeds.
+- Resets local changes and detaches projects at active manifest revisions.
 - NOTE: NEVER touches out/ (intermediate build objects are 100% preserved).
 """
 
@@ -141,40 +141,13 @@ def _git(repo_dir: Path, args: list[str], timeout: int = 300) -> bool:
         return False
 
 
-def _reset_single_repo(repo_dir: Path, repo_root: Path) -> str | None:
-    """Reset one repo-managed target repository. Returns a short status line or None."""
-    rel = str(repo_dir.relative_to(repo_root))
-
-    # Clean locks inside repo
-    for lock in ["index.lock", "HEAD.lock", "config.lock"]:
-        lp = repo_dir / ".git" / lock
-        if lp.is_file():
-            try:
-                lp.unlink()
-            except OSError:
-                pass
-
-    # Detach from any branch and discard tracked modifications in one pass.
-    # Fall back to reset --hard for unusual repositories where --detach fails.
-    if not _git(repo_dir, ["checkout", "-f", "--detach"]):
-        _git(repo_dir, ["reset", "--hard", "HEAD"])
-    # Remove untracked patch leftovers, but keep ignored build outputs so
-    # incremental builds remain fast. This is much quicker than `clean -fdx`
-    # because git does not have to walk every ignored directory.
-    _git(repo_dir, ["clean", "-fd"])
-    return rel
-
-
-def reset_manual_repos(repo_root: Path) -> None:
-    """Delink unmanaged clones and reset dirty/branch conflicts on repos before repo sync."""
+def prepare_target_repos(repo_root: Path) -> None:
+    """Remove unmanaged target clones before processing manifest projects."""
     target_repos = find_target_repos(repo_root)
     if not target_repos:
         return
 
     print(f">>> Inspecting {len(target_repos)} target repositories...", flush=True)
-
-    # 1. Delink manual symlinks and remove unmanaged clones (filesystem ops, sequential)
-    repo_managed: list[Path] = []
     for repo_dir in target_repos:
         rel = repo_dir.relative_to(repo_root)
 
@@ -188,42 +161,81 @@ def reset_manual_repos(repo_root: Path) -> None:
             shutil.rmtree(repo_dir, ignore_errors=True)
             continue
 
-        repo_managed.append(repo_dir)
 
-    # 2. Parallelize per-repo git restores (the slow part with 78+ repos)
-    if repo_managed:
-        workers = min(16, os.cpu_count() or 4)
-        started = time.monotonic()
-        print(
-            f">>> [CLEAN] Restoring {len(repo_managed)} repositories in parallel "
-            f"({workers} workers)...",
-            flush=True,
+def _inspect_manifest_projects(repo_root: Path, workers: int) -> dict[str, dict[str, str]]:
+    """Read each project's manifest target and Git state in one parallel repo-tool pass."""
+    shell_script = (
+        'status=$(git status --porcelain=v2 --branch 2>/dev/null); status_rc=$?; '
+        'head=$(printf "%s\\n" "$status" | sed -n "s/^# branch.oid //p" | head -n 1); '
+        'branch=$(printf "%s\\n" "$status" | sed -n "s/^# branch.head //p" | head -n 1); '
+        'expected=$(git rev-parse --verify "${REPO_LREV}^{commit}" 2>/dev/null || true); '
+        'if [ -n "$status" ]; then '
+        'dirty=$(printf "%s\\n" "$status" | awk \'substr($0,1,1)!="#" {found=1} END {print found+0}\'); '
+        'else dirty=0; fi; '
+        'printf "%s\\t%s\\t%s\\t%s\\t%s\\t%s\\n" '
+        '"$REPO_PATH" "$expected" "$head" "$branch" "$dirty" "$status_rc"'
+    )
+    command = [
+        "repo", "forall", "-j", str(workers), "-c", shell_script,
+    ]
+    try:
+        result = subprocess.run(
+            command, cwd=repo_root, capture_output=True, text=True, timeout=120,
         )
-        done = 0
-        with ThreadPoolExecutor(max_workers=workers) as executor:
-            futures = {executor.submit(_reset_single_repo, r, repo_root): r for r in repo_managed}
-            for fut in as_completed(futures):
-                done += 1
-                try:
-                    fut.result()
-                except Exception:
-                    pass
-                if done % 10 == 0 or done == len(repo_managed):
-                    print(f"\r>>> [CLEAN] Restored {done}/{len(repo_managed)} repositories...", end="", flush=True)
-        elapsed = time.monotonic() - started
-        print(f"\r>>> [CLEAN] Restored {len(repo_managed)} repositories in {elapsed:.1f}s.          ", flush=True)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        print(f">>> [ERROR] Could not read project revisions from repo manifest: {exc}", flush=True)
+        return {}
 
-    # Reset common patched core repositories if present
-    for core in ["build/soong", "bootable/recovery"]:
-        core_dir = repo_root / core
-        if (core_dir / ".git").exists():
-            _git(core_dir, ["reset", "--hard", "HEAD"])
-            _git(core_dir, ["clean", "-fd"])
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout).strip()
+        print(">>> [ERROR] Could not inspect projects through the active repo manifest.", flush=True)
+        if detail:
+            print(detail[-2000:], flush=True)
+        return {}
+
+    states: dict[str, dict[str, str]] = {}
+    for line in result.stdout.splitlines():
+        parts = line.split("\t")
+        if len(parts) == 6 and parts[0]:
+            states[parts[0]] = {
+                "expected": parts[1],
+                "head": parts[2],
+                "branch": parts[3],
+                "dirty": parts[4],
+                "status_rc": parts[5],
+            }
+    return states
 
 
+def _normalize_repo(
+    repo_dir: Path,
+    repo_root: Path,
+    *,
+    expected: str,
+    dirty: bool,
+    attached: bool,
+    wrong_revision: bool,
+) -> tuple[str | None, str | None]:
+    """Reset local changes if present, then detach the project at its manifest revision."""
+    rel = str(repo_dir.relative_to(repo_root))
+    try:
+        if dirty:
+            if not _git(repo_dir, ["reset", "--hard", "HEAD"]):
+                return None, rel
+            # Remove untracked patch leftovers but retain ignored build outputs.
+            if not _git(repo_dir, ["clean", "-fd"]):
+                return None, rel
 
-def reset_all_dirty_repos(repo_root: Path) -> None:
-    """Scan all repos across the source tree and reset any repo that has uncommitted/local changes."""
+        if attached or wrong_revision:
+            if not _git(repo_dir, ["checkout", "--force", "--detach", expected]):
+                return None, rel
+        return rel, None
+    except OSError:
+        return None, rel
+
+
+def reset_all_dirty_repos(repo_root: Path) -> bool:
+    """Inspect all synced projects once, normalizing only dirty or misaligned repos."""
     repos: list[Path] = []
 
     plist = repo_root / ".repo" / "project.list"
@@ -238,50 +250,78 @@ def reset_all_dirty_repos(repo_root: Path) -> None:
         except Exception:
             pass
 
-    # Fallback/supplement with common core trees if project.list is absent
-    if not repos:
+    # Fall back to discovered target/core trees only when repo has no project list.
+    if not repos and not plist.is_file():
+        repos = [
+            repo for repo in find_target_repos(repo_root)
+            if (repo / ".git").exists() or (repo / ".git").is_file()
+        ]
         for prefix in ["frameworks/base", "build/make", "build/soong", "system/core", "bootable/recovery"]:
             p = repo_root / prefix
             if (p / ".git").exists() or (p / ".git").is_file():
                 repos.append(p)
+        repos = list(dict.fromkeys(repos))
 
     if not repos:
-        return
+        return True
 
-    def _check_and_reset(p: Path) -> str | None:
-        try:
-            r = subprocess.run(
-                # --no-optional-locks avoids index.lock contention when scanning in parallel
-                ["git", "--no-optional-locks", "-C", str(p), "status", "--porcelain"],
-                capture_output=True,
-                text=True,
-                timeout=30,
-            )
-            if r.returncode == 0 and r.stdout.strip():
-                rel = str(p.relative_to(repo_root))
-                subprocess.run(["git", "-C", str(p), "reset", "--hard", "HEAD"], capture_output=True, timeout=30)
-                subprocess.run(["git", "-C", str(p), "clean", "-fd"], capture_output=True, timeout=30)
-                return rel
-        except Exception:
-            pass
-        return None
+    workers = min(32, max(12, (os.cpu_count() or 4) * 2))
+    print(
+        f">>> [CLEAN] Checking {len(repos)} repositories in one pass "
+        f"({workers} workers; comparing against manifest revisions)...",
+        flush=True,
+    )
+    states = _inspect_manifest_projects(repo_root, workers)
+    if not states:
+        return False
 
-    workers = min(16, os.cpu_count() or 4)
+    tasks: list[tuple[Path, str, bool, bool, bool]] = []
+    failed_list: list[str] = []
+    for repo_dir in repos:
+        rel = str(repo_dir.relative_to(repo_root))
+        state = states.get(rel)
+        if not state or state["status_rc"] != "0" or not state["expected"] or not state["head"]:
+            failed_list.append(rel)
+            continue
+        dirty = state["dirty"] == "1"
+        attached = state["branch"] not in ("", "(detached)")
+        wrong_revision = state["head"] != state["expected"]
+        if dirty or attached or wrong_revision:
+            tasks.append((repo_dir, state["expected"], dirty, attached, wrong_revision))
+
     started = time.monotonic()
-    print(f">>> [CLEAN] Scanning {len(repos)} repositories for local changes ({workers} workers)...", flush=True)
-    reset_list: list[str] = []
+    normalized_list: list[str] = []
     with ThreadPoolExecutor(max_workers=workers) as executor:
-        futures = [executor.submit(_check_and_reset, r) for r in repos]
-        for fut in as_completed(futures):
-            rel = fut.result()
+        futures = [
+            executor.submit(
+                _normalize_repo, repo_dir, repo_root,
+                expected=expected, dirty=dirty, attached=attached, wrong_revision=wrong_revision,
+            )
+            for repo_dir, expected, dirty, attached, wrong_revision in tasks
+        ]
+        for done, fut in enumerate(as_completed(futures), start=1):
+            rel, failed = fut.result()
             if rel:
-                reset_list.append(rel)
+                normalized_list.append(rel)
+            if failed:
+                failed_list.append(failed)
+            if done % 100 == 0 or done == len(tasks):
+                print(
+                    f"\r>>> [CLEAN] Normalized {done}/{len(tasks)} changed repositories...",
+                    end="",
+                    flush=True,
+                )
 
-    if reset_list:
-        print(f">>> [CLEAN] Reset {len(reset_list)} repository/repositories with local changes:")
-        for r in sorted(reset_list):
+    if normalized_list:
+        print(f">>> [CLEAN] Normalized {len(normalized_list)} dirty or misaligned repositories:")
+        for r in sorted(normalized_list):
             print(f"    - {r}")
-    print(f">>> [CLEAN] Dirty-repo scan completed in {time.monotonic() - started:.1f}s.", flush=True)
+    if failed_list:
+        print(f">>> [WARNING] Could not verify/reset {len(failed_list)} repositories:")
+        for r in sorted(failed_list):
+            print(f"    - {r}")
+    print(f"\r>>> [CLEAN] Repository check completed in {time.monotonic() - started:.1f}s.          ", flush=True)
+    return not failed_list
 
 
 
@@ -297,8 +337,9 @@ def main() -> int:
     print(f"=== Starting Source Workspace Cleanup in {repo_root} ===")
     kill_stale_processes()
     clean_locks(repo_root)
-    reset_manual_repos(repo_root)
-    reset_all_dirty_repos(repo_root)
+    prepare_target_repos(repo_root)
+    if not reset_all_dirty_repos(repo_root):
+        return 1
     print("=== Cleanup Complete (out/ directory preserved) ===")
     return 0
 
