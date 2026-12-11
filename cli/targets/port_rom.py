@@ -1,4 +1,4 @@
-"""Android 16 Port ROM Kitchen target menus, donor prompts, CLI args, and runner spec."""
+"""Android Port ROM Kitchen target menus, donor prompts, CLI args, and runner spec."""
 
 from __future__ import annotations
 
@@ -38,6 +38,26 @@ def load_port_rom_devices(oem_key: str) -> dict:
     return load_config("port_rom").get(oem_key, {}).get("devices", {})
 
 
+def _port_android_version(oem_cfg: dict | None = None) -> str:
+    """Return the configured Android version for a Port ROM (or the first one)."""
+    if oem_cfg and oem_cfg.get("android_version"):
+        return str(oem_cfg["android_version"])
+    for cfg in load_config("port_rom").values():
+        if isinstance(cfg, dict) and cfg.get("android_version"):
+            return str(cfg["android_version"])
+    return ""
+
+
+def _port_base_device(oem_cfg: dict | None = None) -> str:
+    """Human label for the first configured Port ROM target device."""
+    devices = (oem_cfg or {}).get("devices") or {}
+    for code, info in devices.items():
+        if isinstance(info, dict):
+            return str(info.get("name") or info.get("codename") or code)
+        return str(code)
+    return "target device"
+
+
 def prompt_port_rom_device(oem_label: str, oem_key: str) -> str:
     return prompt_simple_device(oem_label, load_port_rom_devices(oem_key))
 
@@ -47,13 +67,16 @@ def prompt_port_rom_inputs(
     oem_cfg: dict | None = None,
     default_base_rom: str = "evolution",
 ) -> tuple[str, str, bool] | None:
-    """Prompt for verified donor A16 preset/URL, RMX2170 A16 base source, and SELinux boot mode."""
+    """Prompt for a verified donor OTA, the target base source, and SELinux boot mode."""
     presets = (oem_cfg or {}).get("donor_presets") or []
+    android_ver = _port_android_version(oem_cfg)
+    ver_tag = f" A{android_ver}" if android_ver else ""
+    base_device = _port_base_device(oem_cfg)
     clear_screen()
     print_header(f"DONOR & BASE SETUP ({oem_label})")
     donor = ""
     if presets:
-        print(f" {BOLD}Verified Snapdragon/ARM64 A16 Donor Sources:{NC}")
+        print(f" {BOLD}Verified Snapdragon/ARM64{ver_tag} Donor Sources:{NC}")
         for idx, p in enumerate(presets, 1):
             rec = f" {GREEN}(Recommended){NC}" if idx == 1 else ""
             print(f"   {GREEN}{idx}){NC} {p['label']}{rec}")
@@ -66,24 +89,24 @@ def prompt_port_rom_inputs(
         if d_choice.isdigit() and 1 <= int(d_choice) <= len(presets):
             donor = f"preset:{int(d_choice)}"
         elif d_choice == str(custom_num):
-            donor = read_input(" Donor A16 OTA URL or VM path [q=quit, empty=cancel]: ").strip()
+            donor = read_input(f" Donor{ver_tag} OTA URL or VM path [q=quit, empty=cancel]: ").strip()
         else:
             print(f"{RED}Invalid donor selection.{NC}")
             return None
     else:
-        print(f"   {DIM}Tip: Paste donor A16 OTA .zip URL or VM file path (e.g. /mnt/port_rom/donors/donor.zip){NC}")
-        donor = read_input(" Donor A16 OTA URL or VM path [q=quit, empty=cancel]: ").strip()
+        print(f"   {DIM}Tip: Paste donor{ver_tag} OTA .zip URL or VM file path (e.g. /mnt/port_rom/donors/donor.zip){NC}")
+        donor = read_input(f" Donor{ver_tag} OTA URL or VM path [q=quit, empty=cancel]: ").strip()
 
     if not donor or donor.lower() in ("0", "b", "back"):
         return None
 
     while True:
-        print(f"\n {BOLD}RMX2170 A16 Base (kernel + dtbo + vendor + odm):{NC}")
-        print(f"   {GREEN}1){NC} Auto-reuse or build from A16 tree ({default_base_rom})")
-        print(f"   {GREEN}2){NC} Use custom A16 base .zip / folder path on VM")
+        print(f"\n {BOLD}{base_device}{ver_tag} Base (kernel + dtbo + vendor + odm):{NC}")
+        print(f"   {GREEN}1){NC} Auto-reuse or build from{ver_tag} tree ({default_base_rom})")
+        print(f"   {GREEN}2){NC} Use custom{ver_tag} base .zip / folder path on VM")
         base_choice = read_input(" Select base option [1-2, default: 1]: ").strip().lower() or "1"
         if base_choice == "2":
-            base_source = read_input(" Enter RMX2170 A16 base .zip or image folder path on VM: ").strip()
+            base_source = read_input(f" Enter {base_device}{ver_tag} base .zip or image folder path on VM: ").strip()
             if not base_source:
                 return None
             break
@@ -115,7 +138,7 @@ def _run_port_rom_build(vm: dict, oem_key: str, oem_cfg: dict, device: str) -> N
         vm,
         target_type="port_rom",
         name=oem_key,
-        version="16",
+        version=_port_android_version(oem_cfg) or "16",
         device=device,
         variant=variant,
         sf_upload=opts["sf_upload"],
@@ -132,10 +155,13 @@ def _run_port_rom_build(vm: dict, oem_key: str, oem_cfg: dict, device: str) -> N
 def submenu_port_rom_builds(vm: dict) -> None:
     oem_data = load_config("port_rom")
     entries = list(oem_data.items())
+    default_ver = _port_android_version(next(iter(oem_data.values()), {}))
+    ver_tag = f"ANDROID {default_ver} " if default_ver else ""
+    base_device = _port_base_device(next(iter(oem_data.values()), {}))
     while True:
         clear_screen()
-        print_header("ANDROID 16 PORT ROMS KITCHEN (/mnt/port_rom)")
-        print(" Choose Target OEM ROM to Port onto RMX2170 A16 Base:\n")
+        print_header(f"{ver_tag}PORT ROMS KITCHEN (/mnt/port_rom)")
+        print(f" Choose Target OEM ROM to Port onto {base_device} Base:\n")
         for idx, (_key, cfg) in enumerate(entries, 1):
             print(f"   {GREEN}{idx}){NC} {cfg['name']}")
         print(f"\n   {CYAN}0){NC} Back\n   {RED}q){NC} Quit")
@@ -166,6 +192,9 @@ def runner_spec(
     **_extra,
 ) -> dict:
     resolved = resolve_build_disk(vm, "port_rom")
+    port_cfg = load_config("port_rom").get(name.strip(), {})
+    android_ver = _port_android_version(port_cfg)
+    ver_tag = f" A{android_ver}" if android_ver else ""
     oem_display = get_display_name("port_rom", name.strip(), default=name.strip().upper())
     args = [
         "--port-rom", name, "--dev", device, "--variant", variant,
@@ -177,10 +206,10 @@ def runner_spec(
         "resolved": resolved,
         "branch": "port_rom",
         "target_label": f"{oem_display} Port",
-        "build_label": "PORT ROM A16",
+        "build_label": f"PORT ROM{ver_tag}",
         "win_label": f"port-rom-{name}-{device}".lower(),
         "detail_label": f"{name.upper()} • {device.strip().upper()}",
-        "target_id": f"port_rom:{name.lower()}:16",
+        "target_id": f"port_rom:{name.lower()}:{android_ver}",
         "args": args,
     }
 
@@ -196,8 +225,8 @@ def run_cli(vm: dict, add_upload_args, dispatch_options, forced_oem: str = "") -
     parser.add_argument("--rom", "--oem", default=forced_oem or default_oem, help=f"Port ROM ({all_oems})")
     parser.add_argument("--dev", "--device", default=default_dev, help="Target device")
     parser.add_argument("--type", "--variant", default="", help="Variant: userdebug, user, eng")
-    parser.add_argument("--donor", default="auto", help="Donor A16 preset/URL/path (default: auto)")
-    parser.add_argument("--base", default="auto", help="RMX2170 A16 base ROM key/zip/dir (default: auto)")
+    parser.add_argument("--donor", default="auto", help="Donor OTA preset/URL/path (default: auto)")
+    parser.add_argument("--base", default="auto", help="Target base ROM key/zip/dir (default: auto)")
     parser.add_argument("--enforcing", action="store_true", help="Keep SELinux enforcing on boot.img (default: permissive bring-up)")
     add_upload_args(parser)
     args = parser.parse_args(sys.argv[2:])
@@ -209,7 +238,7 @@ def run_cli(vm: dict, add_upload_args, dispatch_options, forced_oem: str = "") -
     cfg = oem_data[o_key]
     variant = args.type or os.environ.get("BUILD_VARIANT", "").strip().lower() or cfg.get("default_variant", "userdebug")
     dispatch_build(
-        vm=vm, target_type="port_rom", name=o_key, version="16",
+        vm=vm, target_type="port_rom", name=o_key, version=_port_android_version(cfg) or "16",
         device=args.dev, variant=variant, donor_input=args.donor,
         base_source=args.base, permissive=not args.enforcing, **dispatch_options(args),
     )

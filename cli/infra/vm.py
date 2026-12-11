@@ -476,6 +476,15 @@ def stop_vm(vm: dict) -> bool:
         print(f" ✅ VM '{vm['instance']}' has been STOPPED successfully!")
         print("    Compute billing has been PAUSED immediately.")
         print("=" * 60)
+        try:
+            from shared.notify import notify_vm_status
+            notify_vm_status(
+                "POWERING_OFF",
+                reason=f"VM '{vm['instance']}' was stopped manually from the CLI.",
+                host=vm.get("instance", ""),
+            )
+        except Exception:
+            pass
         return True
     print(f" ✖ Failed to stop VM: {(res.stderr or res.stdout).strip()}")
     return False

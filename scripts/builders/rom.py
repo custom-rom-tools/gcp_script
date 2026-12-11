@@ -196,16 +196,40 @@ def build_rom_device(
     compile_rom(work_dir, lunch_targets, target, installclean=run_installclean)
     _save_build_identity(work_dir, device, build_identity)
 
+    # Kernel-only ROM builds must upload exactly boot.img/dtbo.img. Without this,
+    # stale full-ROM zips in the shared out/ directory can be picked up by the
+    # generic artifact discovery and re-uploaded by mistake.
+    explicit_paths: list[Path] | None = None
+    if upload_type == "kernel":
+        product_out = work_dir / "out" / "target" / "product" / device
+        explicit_paths = [
+            p for p in (product_out / "boot.img", product_out / "dtbo.img")
+            if p.is_file() and p.stat().st_size > 0
+        ]
+        if not explicit_paths:
+            raise RuntimeError(
+                "Kernel-only build produced no boot.img/dtbo.img; refusing to fall back "
+                "to generic artifact discovery (it could upload a stale ROM zip)."
+            )
+        print(
+            ">>> [UPLOAD] Kernel-only build: uploading explicitly built "
+            + ", ".join(p.name for p in explicit_paths),
+            flush=True,
+        )
+
     if upload_queue is not None:
         upload_queue.submit(
             device, work_dir, remote_subdir, device, upload_type,
             sf_upload=sf_upload, gofile_upload=gofile_upload,
+            artifact_paths=explicit_paths,
         )
     elif not upload_artifacts(
         work_dir, remote_subdir, device, upload_type,
         sf_upload=sf_upload, gofile_upload=gofile_upload,
+        artifact_paths=explicit_paths,
     ):
         raise RuntimeError(f"Upload failed for {device}")
+
 
 
 def build_rom_batch(

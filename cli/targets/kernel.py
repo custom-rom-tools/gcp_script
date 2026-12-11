@@ -9,7 +9,7 @@ import sys
 from cli.infra.disk import DISK_PRESETS, resolve_build_disk
 from cli.infra.runner import dispatch_build
 from cli.ui.prompts import (
-    BOLD, CYAN, GREEN, MAGENTA, NC, PREFERRED_DEVICE_ORDER, RED, YELLOW,
+    BOLD, CYAN, GREEN, MAGENTA, NC, RED, YELLOW,
     clear_screen, device_label, ordered_device_items, pause, print_divider, print_header,
     prompt_build_options, read_input,
 )
@@ -41,7 +41,12 @@ def load_kernel_flavors(kernel_key: str, version: str) -> dict:
     return ver_cfg.get("flavors", {})
 
 
-def prompt_kernel_flavor(version: str, kernel_key: str = "atoll") -> str:
+def _default_kernel_key() -> str:
+    return next(iter(load_kernel_config()), "")
+
+
+def prompt_kernel_flavor(version: str, kernel_key: str = "") -> str:
+    kernel_key = kernel_key or _default_kernel_key()
     flavors = load_kernel_flavors(kernel_key, version)
     items = list(flavors.items())
     while True:
@@ -79,7 +84,8 @@ def prompt_kernel_flavor(version: str, kernel_key: str = "atoll") -> str:
         pause()
 
 
-def prompt_kernel_device(version: str, kernel_key: str = "atoll") -> str:
+def prompt_kernel_device(version: str, kernel_key: str = "") -> str:
+    kernel_key = kernel_key or _default_kernel_key()
     entries = ordered_device_items(load_kernel_devices(kernel_key, version))
     while True:
         clear_screen()
@@ -90,8 +96,6 @@ def prompt_kernel_device(version: str, kernel_key: str = "atoll") -> str:
         index: dict[str, str] = {}
         for idx, (code, info) in enumerate(entries, 1):
             label = device_label(code, info)
-            if code == "sm7125":
-                label = f"Unified sm7125 ({', '.join(PREFERRED_DEVICE_ORDER)}) - Recommended"
             print(f"   {GREEN}{idx}){NC} {label}")
             index[str(idx)] = code
 
@@ -99,7 +103,7 @@ def prompt_kernel_device(version: str, kernel_key: str = "atoll") -> str:
         print(f"   {RED}q){NC} Quit")
         print(f"{CYAN}{'-' * 65}{NC}")
 
-        def_kern = entries[0][0] if entries else "sm7125"
+        def_kern = entries[0][0] if entries else ""
         choice = read_input(f" Select target [0-{len(entries)}, q, default: 1 ({def_kern})]: ").strip().lower() or "1"
         if choice == "0":
             return ""
@@ -111,12 +115,13 @@ def prompt_kernel_device(version: str, kernel_key: str = "atoll") -> str:
 
 def submenu_atoll_kernel(vm: dict, version: str = "16") -> None:
     kdata = load_kernel_config()
-    atoll = kdata.get("atoll", {})
-    name = atoll.get("name", "Realme Atoll Kernel")
-    flavor = prompt_kernel_flavor(version, kernel_key="atoll")
+    kernel_key = next(iter(kdata), "")
+    kernel_cfg = kdata.get(kernel_key, {})
+    name = kernel_cfg.get("name", kernel_key or "Kernel")
+    flavor = prompt_kernel_flavor(version, kernel_key=kernel_key)
     if not flavor:
         return
-    dev = prompt_kernel_device(version, kernel_key="atoll")
+    dev = prompt_kernel_device(version, kernel_key=kernel_key)
     if not dev:
         return
     opts = prompt_build_options()
@@ -127,7 +132,7 @@ def submenu_atoll_kernel(vm: dict, version: str = "16") -> None:
     dispatch_build(
         vm,
         target_type="kernel",
-        name="atoll",
+        name=kernel_key,
         version=version,
         device=dev,
         variant="userdebug",
@@ -142,13 +147,16 @@ def submenu_atoll_kernel(vm: dict, version: str = "16") -> None:
 
 def submenu_kernel_builds(vm: dict) -> None:
     kdata = load_kernel_config()
-    versions = list((kdata.get("atoll", {}).get("versions") or {"16": {}, "17": {}}).keys())
+    kernel_key = next(iter(kdata), "")
+    kernel_cfg = kdata.get(kernel_key, {})
+    kernel_name = kernel_cfg.get("name", kernel_key or "Kernel")
+    versions = list((kernel_cfg.get("versions") or {"16": {}, "17": {}}).keys())
     while True:
         clear_screen()
         print_header("STANDALONE KERNEL BUILDS MENU (AnyKernel3 / /mnt/kernel)")
         print(f" Builds flashable AnyKernel3 .zip using dedicated {DISK_PRESETS['kernel']['name']}:\n")
         for idx, ver in enumerate(versions, 1):
-            print(f"   {GREEN}{idx}){NC} Android {ver} Kernel (Realme sm7125 Unified AnyKernel3)")
+            print(f"   {GREEN}{idx}){NC} Android {ver} Kernel ({kernel_name} AnyKernel3)")
         print(f"\n   {CYAN}0){NC} Back\n   {RED}q){NC} Quit")
         print_divider()
         choice = read_input(f" Select option [0-{len(versions)}, q, default: 1]: ").strip().lower() or "1"

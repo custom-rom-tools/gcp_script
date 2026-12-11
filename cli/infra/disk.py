@@ -16,6 +16,16 @@ from shared.config import load_config
 
 BOOT_DISK_MARKERS = ("gcp-boot-ccache-disk",)
 
+# Canonical mount point for each target type. These are also used by the
+# re-upload scanner, so every artifact a build can produce is reachable.
+MOUNT_POINTS = {
+    "rom": "/mnt/rom",
+    "kernel": "/mnt/kernel",
+    "recovery": "/mnt/recovery",
+    "port_rom": "/mnt/port_rom",
+    "linux": "/mnt/linux",
+}
+
 _DISKS_CACHE: dict[str, tuple[float, list[dict]]] = {}
 _MOUNT_CACHE: dict[str, tuple[float, dict]] = {}
 
@@ -111,12 +121,12 @@ def get_disk_meta(target_disk: str, vm: dict | None = None) -> dict:
 def get_disk_role_label(target_disk: str, vm: dict | None = None) -> str:
     meta = get_disk_meta(target_disk, vm)
     role, mp = meta.get("role"), meta.get("default_mount")
-    if role == "kernel" or mp == "/mnt/kernel":
-        return "Kernel Storage -> /mnt/kernel"
-    if role == "recovery" or mp == "/mnt/recovery":
-        return "Recovery Storage -> /mnt/recovery"
-    if role == "rom" or mp == "/mnt/rom":
-        return "ROM & Shared Storage -> /mnt/rom"
+    if role == "kernel" or mp == MOUNT_POINTS["kernel"]:
+        return f"Kernel Storage -> {MOUNT_POINTS['kernel']}"
+    if role == "recovery" or mp == MOUNT_POINTS["recovery"]:
+        return f"Recovery Storage -> {MOUNT_POINTS['recovery']}"
+    if role == "rom" or mp == MOUNT_POINTS["rom"]:
+        return f"ROM & Shared Storage -> {MOUNT_POINTS['rom']}"
     return "Custom Secondary Disk"
 
 
@@ -214,12 +224,12 @@ def resolve_build_disk(vm: dict, target_category: str) -> dict:
     general = vm.get("general_disk") or GENERAL_DISK
 
     category_map = (
-        (("kernel", "kern", "atoll", "standalone-kernel"), DISK_PRESETS["kernel"]["name"], "/mnt/kernel", "specific", "shared-kernel"),
-        (("recovery", "rec", "ofrp", "twrp"), DISK_PRESETS["recovery"]["name"], "/mnt/recovery", "specific", "shared-recovery"),
-        (("port_rom", "port-rom", *load_port_rom_names()), None, "/mnt/port_rom", "general", "shared-port-rom"),
-        (("linux", "halium", "hybris", "ubuntu", "sailfish", "ut", "sfos"), None, "/mnt/linux", "general", "shared-linux"),
+        (("kernel", "kern", "atoll", "standalone-kernel"), DISK_PRESETS["kernel"]["name"], MOUNT_POINTS["kernel"], "specific", "shared-kernel"),
+        (("recovery", "rec", "ofrp", "twrp"), DISK_PRESETS["recovery"]["name"], MOUNT_POINTS["recovery"], "specific", "shared-recovery"),
+        (("port_rom", "port-rom", *load_port_rom_names()), None, MOUNT_POINTS["port_rom"], "general", "shared-port-rom"),
+        (("linux", "halium", "hybris", "ubuntu", "sailfish", "ut", "sfos"), None, MOUNT_POINTS["linux"], "general", "shared-linux"),
     )
-    specific, mount_point, mode, shared_mode = rom_disk, "/mnt/rom", "rom", None
+    specific, mount_point, mode, shared_mode = rom_disk, MOUNT_POINTS["rom"], "rom", None
     for keys, preset_disk, mp, primary_mode, fallback_mode in category_map:
         if cat in keys:
             specific, mount_point, mode, shared_mode = preset_disk, mp, primary_mode, fallback_mode
@@ -240,6 +250,55 @@ def resolve_build_disk(vm: dict, target_category: str) -> dict:
                 return {"disk": r_name, "mount_point": mount_point, "mode": shared_mode}
 
     return {"disk": general, "mount_point": mount_point, "mode": "general"}
+
+
+def mount_all_build_disks(vm: dict) -> list[dict]:
+    """Attach and mount every configured build disk for a read-only artifact scan.
+
+    During a normal build only the disk required by that target is mounted, and a
+    shared (general) disk is mounted at whatever path the target uses. Re-upload
+    must see all of them, so mount each physical disk once at a canonical path and
+    return the list of ``{disk, mount_point, kind}`` entries that are usable.
+
+    Dedicated disks win their canonical mount point; the general disk falls back to
+    ``/mnt/port_rom`` (then ``/mnt/linux``) when ``/mnt/rom`` is already taken.
+    """
+    if not ensure_vm_online(vm):
+        return []
+
+    existing = {d.get("name") for d in list_disks(vm)}
+    general = vm.get("general_disk") or GENERAL_DISK
+    candidates = [
+        (DISK_PRESETS["kernel"]["name"], MOUNT_POINTS["kernel"], "kernel"),
+        (DISK_PRESETS["recovery"]["name"], MOUNT_POINTS["recovery"], "recovery"),
+        (DISK_PRESETS["rom"]["name"], MOUNT_POINTS["rom"], "rom"),
+        (general, MOUNT_POINTS["rom"], "general"),
+    ]
+
+    mounted: list[dict] = []
+    used_disks: set[str] = set()
+    used_mounts: set[str] = set()
+    for disk_name, canonical_mount, kind in candidates:
+        if not disk_name or disk_name in used_disks or disk_name not in existing:
+            continue
+
+        mount_point = canonical_mount
+        if mount_point in used_mounts:
+            mount_point = next(
+                (mp for mp in MOUNT_POINTS.values() if mp not in used_mounts),
+                mount_point,
+            )
+
+        print(f">>> Mounting {kind} storage ({disk_name}) at {mount_point}...", flush=True)
+        if not ensure_disk_attached(vm, disk_name):
+            continue
+        if not mount_disk_on_vm(vm, disk_name, mount_point):
+            continue
+        mounted.append({"disk": disk_name, "mount_point": mount_point, "kind": kind})
+        used_disks.add(disk_name)
+        used_mounts.add(mount_point)
+
+    return mounted
 
 
 def build_vm_resolve_dev_cmd(target_disk: str, fallback_dev: str, actual_dev: str) -> str:
@@ -354,7 +413,7 @@ def unmount_disk_on_vm(vm: dict, target_disk: str) -> bool:
     disk_name = normalize_disk_name(target_disk, vm)
     meta = get_disk_meta(disk_name, vm)
     actual_dev = get_attached_device_name(vm, disk_name, meta["device_name"])
-    fallback_mp = meta["default_mount"] or "/mnt/rom"
+    fallback_mp = meta["default_mount"] or MOUNT_POINTS["rom"]
     cmd = f"""DEV=''
 for c in '/dev/disk/by-id/google-{actual_dev}' '/dev/disk/by-id/google-{meta['device_name']}' '/dev/disk/by-id/google-{disk_name}'; do
     if [ -b "$c" ]; then DEV="$c"; break; fi
@@ -452,7 +511,7 @@ fi
         print(f">>> General disk '{disk_name}' is initialized and ready!")
         return True
 
-    mp = meta["default_mount"] or "/mnt/rom"
+    mp = meta["default_mount"] or MOUNT_POINTS["rom"]
     if not mount_disk_on_vm(vm, disk_name, mp):
         return False
     print(f">>> Disk {disk_name} is formatted and ready at {mp}!")

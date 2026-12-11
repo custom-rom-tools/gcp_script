@@ -306,6 +306,7 @@ def upload_artifacts(
     sf_upload: bool,
     gofile_upload: bool,
     artifact_path: Path | None = None,
+    artifact_paths: list[Path] | None = None,
 ) -> bool:
     candidates = [
         SCRIPT_DIR / "upload.py",
@@ -319,13 +320,23 @@ def upload_artifacts(
         print(">>> [WARN] upload.py is missing; artifacts were not uploaded.", flush=True)
         return False
 
-    target_arg = str(artifact_path) if artifact_path else device
+    explicit = [p for p in (artifact_paths or []) if p.is_file() and p.stat().st_size > 0]
+    if explicit:
+        target_args = [str(p) for p in explicit]
+    elif artifact_path:
+        target_args = [str(artifact_path)]
+    else:
+        target_args = [device]
+
+    first_target = target_args[0]
+    extra_targets = target_args[1:]
     uploader_cmd = [
         "python3",
         shlex.quote(str(uploader)),
         shlex.quote(remote_subdir),
-        shlex.quote(target_arg),
+        shlex.quote(first_target),
         shlex.quote(build_type),
+        *(shlex.quote(a) for a in extra_targets),
         "--sf" if sf_upload else "--no-sf",
         "--gofile" if gofile_upload else "--no-gofile",
     ]
@@ -339,6 +350,7 @@ def upload_artifacts(
     if rc != 0:
         print(f">>> [ERROR] Upload failed for {device} ({remote_subdir}).", flush=True)
     return rc == 0
+
 
 
 def get_recorded_upload_links() -> list[str]:

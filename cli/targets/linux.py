@@ -6,7 +6,7 @@ import argparse
 import os
 import sys
 
-from cli.infra.disk import resolve_build_disk
+from cli.infra.disk import DISK_PRESETS, resolve_build_disk
 from cli.infra.runner import dispatch_build
 from cli.ui.prompts import (
     CYAN, GREEN, MAGENTA, NC, RED, YELLOW,
@@ -63,7 +63,9 @@ def prompt_linux_device(linux_label: str, linux_key: str) -> str:
 
 def _run_linux_build(vm: dict, linux_key: str, label: str, device: str) -> None:
     linux_data = load_config("linux")
-    default_var = linux_data.get(linux_key, {}).get("default_variant", "userdebug")
+    linux_cfg = linux_data.get(linux_key, {})
+    default_var = linux_cfg.get("default_variant", "userdebug")
+    mount = linux_cfg.get("disk_mount") or DISK_PRESETS["general"].get("default_mount")
     variant = prompt_build_variant(default=default_var)
     if not variant:
         return
@@ -71,7 +73,7 @@ def _run_linux_build(vm: dict, linux_key: str, label: str, device: str) -> None:
     if opts is None:
         return
 
-    print(f"\n>>> Starting {label} Linux OS build on /mnt/linux...", flush=True)
+    print(f"\n>>> Starting {label} Linux OS build on {mount}...", flush=True)
     dispatch_build(
         vm,
         target_type="linux",
@@ -90,16 +92,19 @@ def _run_linux_build(vm: dict, linux_key: str, label: str, device: str) -> None:
 def submenu_linux_builds(vm: dict) -> None:
     linux_data = load_config("linux")
     entries = list(linux_data.items())
+    mount = entries[0][1].get("disk_mount") if entries else ""
+    mount_tag = f", {mount}" if mount else ""
+    names = " + ".join(str(cfg.get("name", key)) for key, cfg in entries)
     while True:
         clear_screen()
-        print_header("LINUX OS BUILDS (Ubuntu Touch / Sailfish OS, /mnt/linux)")
+        print_header(f"LINUX OS BUILDS ({names}{mount_tag})")
         print(" Choose Linux OS Target:\n")
         for idx, (_key, cfg) in enumerate(entries, 1):
             branch = cfg.get("device_manifest_branch", "")
             print(f"   {GREEN}{idx}){NC} {cfg['name']}  {CYAN}[{branch}]{NC}")
         all_num = len(entries) + 1
         if len(entries) > 1:
-            print(f"   {MAGENTA}{all_num}){NC} {YELLOW}Batch Sequential (Ubuntu Touch + Sailfish OS){NC}")
+            print(f"   {MAGENTA}{all_num}){NC} {YELLOW}Batch Sequential ({names}){NC}")
         print(f"\n   {CYAN}0){NC} Back\n   {RED}q){NC} Quit")
         print_divider()
 
@@ -109,7 +114,7 @@ def submenu_linux_builds(vm: dict) -> None:
             return
         if len(entries) > 1 and choice == str(all_num):
             first_key = entries[0][0]
-            dev = prompt_linux_device("Ubuntu Touch + Sailfish OS", first_key)
+            dev = prompt_linux_device(names, first_key)
             if dev:
                 _run_linux_build(vm, "all", f"All Linux OS ({dev})", dev)
         elif choice.isdigit() and 1 <= int(choice) <= len(entries):
@@ -123,26 +128,29 @@ def submenu_linux_builds(vm: dict) -> None:
 
 
 def submenu_download_linux(vm: dict, download_fn) -> None:
+    linux_data = load_config("linux")
+    entries = list(linux_data.items())
     while True:
         clear_screen()
-        print_header("DOWNLOAD LINUX OS BUILDS (/mnt/linux)")
+        mount = entries[0][1].get("disk_mount") if entries else ""
+        print_header(f"DOWNLOAD LINUX OS BUILDS ({mount})" if mount else "DOWNLOAD LINUX OS BUILDS")
         print(" Select Linux OS target to download:\n")
-        print(f"   {GREEN}1){NC} Ubuntu Touch (Halium 11.0)")
-        print(f"   {GREEN}2){NC} Sailfish OS (Hybris 18.1)")
-        print(f"   {GREEN}3){NC} All Linux OS Builds")
+        for idx, (_key, cfg) in enumerate(entries, 1):
+            print(f"   {GREEN}{idx}){NC} {cfg['name']}")
+        all_num = len(entries) + 1
+        print(f"   {GREEN}{all_num}){NC} All Linux OS Builds")
         print(f"\n   {CYAN}0){NC} Back\n   {RED}q){NC} Quit")
         print_divider()
 
-        choice = read_input(" Select option [0-3, q, default: 3]: ").strip().lower() or "3"
+        choice = read_input(f" Select option [0-{all_num}, q, default: {all_num}]: ").strip().lower() or str(all_num)
         if choice == "0":
             return
-        if choice == "1":
-            download_fn(vm, "linux-ubuntu", "Ubuntu Touch builds")
+        if choice.isdigit() and 1 <= int(choice) <= len(entries):
+            key, cfg = entries[int(choice) - 1]
+            spec_key = f"linux-{key}" if f"linux-{key}" in DOWNLOAD_SPECS else "linux"
+            download_fn(vm, spec_key, cfg.get("name", key))
             return
-        if choice == "2":
-            download_fn(vm, "linux-sailfish", "Sailfish OS builds")
-            return
-        if choice == "3":
+        if choice == str(all_num):
             download_fn(vm, "linux", "Linux OS builds")
             return
         print(f"{RED}Invalid choice.{NC}")

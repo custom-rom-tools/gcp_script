@@ -54,10 +54,21 @@ def reload_all() -> None:
         importlib.reload(module)
 
 
+def _rom_versions() -> list[str]:
+    """Android ROM versions available across every ROM in configs/rom.json."""
+    versions: set[str] = set()
+    for cfg in shared_config.load_config("rom").values():
+        versions.update(str(v) for v in (cfg.get("versions") or {}))
+    return sorted(versions, key=lambda v: (not v.isdigit(), int(v) if v.isdigit() else 0, v))
+
+
 def run_build_dashboard(vm: dict) -> None:
     """Main Build & Operations Dashboard interactive loop."""
     do_refresh = False
     while True:
+        rom_versions = _rom_versions()
+        rom_v1 = rom_versions[0] if rom_versions else ""
+        rom_v2 = rom_versions[1] if len(rom_versions) > 1 else ""
         prompts.clear_screen()
         prompts.print_header("GCP BUILD & DOWNLOAD MANAGER")
         print(f" {prompts.CYAN}Checking VM status...{prompts.NC}", flush=True)
@@ -77,8 +88,10 @@ def run_build_dashboard(vm: dict) -> None:
         prompts.print_divider()
 
         prompts.print_section("[BUILD TARGETS]")
-        print(f"   {prompts.GREEN}1){prompts.NC} Android 16 ROMs")
-        print(f"   {prompts.GREEN}2){prompts.NC} Android 17 ROMs")
+        if rom_v1:
+            print(f"   {prompts.GREEN}1){prompts.NC} Android {rom_v1} ROMs")
+        if rom_v2:
+            print(f"   {prompts.GREEN}2){prompts.NC} Android {rom_v2} ROMs")
         print(f"   {prompts.GREEN}3){prompts.NC} Port ROMs")
         print(f"   {prompts.GREEN}4){prompts.NC} Recovery")
         print(f"   {prompts.GREEN}5){prompts.NC} Kernel")
@@ -126,8 +139,6 @@ def run_build_dashboard(vm: dict) -> None:
             continue
 
         actions = {
-            "1": lambda: target_android.submenu_android_builds(vm, "16"),
-            "2": lambda: target_android.submenu_android_builds(vm, "17"),
             "3": lambda: target_port_rom.submenu_port_rom_builds(vm),
             "4": lambda: target_recovery.submenu_recovery_builds(vm),
             "5": lambda: target_kernel.submenu_kernel_builds(vm),
@@ -150,6 +161,10 @@ def run_build_dashboard(vm: dict) -> None:
             "25": lambda: setup_menu.run_tools_menu(vm),
             "26": lambda: ops_menu.submenu_upload_links(vm),
         }
+        if rom_v1:
+            actions["1"] = lambda v=rom_v1: target_android.submenu_android_builds(vm, v)
+        if rom_v2:
+            actions["2"] = lambda v=rom_v2: target_android.submenu_android_builds(vm, v)
         if choice in actions:
             actions[choice]()
         elif choice in ("18", "19", "20"):
@@ -170,7 +185,7 @@ def _print_help() -> None:
     print("Usage:")
     print("  ./gcp_menu.sh                         Interactive dashboard")
     print("  ./gcp_menu.sh build                   Build a ROM (defaults from configs/rom.json)")
-    print("  ./gcp_menu.sh port-rom                Port A16 OEM ROM (configs/port_rom.json)")
+    print("  ./gcp_menu.sh port-rom                Port OEM ROM (configs/port_rom.json)")
     print("  ./gcp_menu.sh recovery                Build a recovery (configs/recovery.json)")
     print("  ./gcp_menu.sh kernel                  Build standalone kernel zip (configs/kernel.json)")
     print("  ./gcp_menu.sh linux                   Build Linux OS (ubuntu / sailfish / all)")

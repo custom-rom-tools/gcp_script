@@ -221,13 +221,14 @@ def submenu_create_vm(project: str) -> dict | None:
         return None
 
     existing_vms = [v["name"] for v in discover_instances(project)]
-    if "rom-build-farm" not in existing_vms:
-        default_name = "rom-build-farm"
+    base_name = str(preset.get("default_instance_name") or "rom-build-farm")
+    if base_name not in existing_vms:
+        default_name = base_name
     else:
         idx = 2
-        while f"rom-build-farm-{idx}" in existing_vms:
+        while f"{base_name}-{idx}" in existing_vms:
             idx += 1
-        default_name = f"rom-build-farm-{idx}"
+        default_name = f"{base_name}-{idx}"
 
     new_vm = read_input(f"\nEnter VM name [default: {default_name}, q=quit]: ").strip() or default_name
 

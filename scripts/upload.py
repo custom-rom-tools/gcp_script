@@ -104,7 +104,7 @@ def main() -> None:
             build_type = "recovery"
         elif "kernel" in sub_lower:
             build_type = "kernel"
-        elif any(k in sub_lower for k in ("port_rom", "port-rom")):
+        elif any(k in sub_lower for k in ("port_rom", "port-rom", "portrom")):
             build_type = "port_rom"
         elif any(k in sub_lower for k in ("linux", "ubuntu", "sailfish", "halium", "hybris")):
             build_type = "linux"

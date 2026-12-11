@@ -33,7 +33,14 @@ for _p in (
     if _p not in sys.path:
         sys.path.append(_p)
 
-from builders.common import banner, env_truthy, get_new_upload_links, get_recorded_upload_links, load_env  # noqa: E402
+from builders.common import (
+    banner,
+    env_truthy,
+    get_new_upload_links,
+    get_recorded_upload_links,
+    load_env,
+    upload_artifacts,
+)  # noqa: E402
 from shared.notify import notify_build_result, notify_vm_status  # noqa: E402
 from builders.kernel import run_cli as run_kernel_cli  # noqa: E402
 from builders.linux import run_cli as run_linux_cli  # noqa: E402
@@ -71,6 +78,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--no-gofile", action="store_true", help="Skip Gofile.io upload")
     parser.add_argument("--no-shutdown", action="store_true", help="Never power off the VM at the end")
     parser.add_argument("--dry-run", "--validate", action="store_true", help="Validate build configs without compiling")
+    parser.add_argument("--reupload", default=None, help="Re-upload an existing artifact file without building (path to .zip/.img/etc)")
+    parser.add_argument("--remote-subdir", default="", help="Remote subdir for re-upload (e.g. RMX2061/Kernel). Derived from path if omitted.")
     return parser.parse_args(argv)
 
 
@@ -116,13 +125,6 @@ def maybe_shutdown(failures: list[str], args: argparse.Namespace, *, duration_se
     # after metadata & upload logs finish and the 30-second cancel window expires.
     if "WRAPPER_SHUTDOWN" in os.environ:
         return
-    if failures:
-        notify_vm_status(
-            "ONLINE",
-            reason="Build failed; keeping VM online for log inspection (30-min idle watchdog active).",
-            duration_secs=duration_secs,
-        )
-        return
     if args.no_shutdown or not env_truthy("DEFAULT_AUTO_SHUTDOWN", True):
         why = "--no-shutdown flag passed" if args.no_shutdown else "DEFAULT_AUTO_SHUTDOWN is disabled"
         notify_vm_status(
@@ -131,14 +133,99 @@ def maybe_shutdown(failures: list[str], args: argparse.Namespace, *, duration_se
             duration_secs=duration_secs,
         )
         return
-    notify_vm_status(
-        "POWERING_OFF",
-        reason="Build and upload finished cleanly; powering off VM in 10s.",
-        duration_secs=duration_secs,
-    )
-    print("\nAuto-shutdown enabled: Powering down VM in 10 seconds to stop billing...", flush=True)
+    if failures:
+        reason = "Build finished with failures; powering off VM as requested (auto-shutdown enabled)."
+        print("\nAuto-shutdown enabled: Powering down VM in 10 seconds after the failed build...", flush=True)
+    else:
+        reason = "Build and upload finished cleanly; powering off VM in 10s."
+        print("\nAuto-shutdown enabled: Powering down VM in 10 seconds to stop billing...", flush=True)
+    notify_vm_status("POWERING_OFF", reason=reason, duration_secs=duration_secs)
     time.sleep(10)
     subprocess.run(["sudo", "poweroff"], check=False)
+
+
+def _derive_build_type(remote_subdir: str, artifact_path: Path) -> str:
+    """Determine build_type from remote_subdir or filename (mirrors upload.py logic)."""
+    sub_lower = remote_subdir.lower()
+    name_lower = artifact_path.name.lower()
+    if any(k in sub_lower for k in ("recovery", "twrp", "orangefox", "ofrp")):
+        return "recovery"
+    if "kernel" in sub_lower or name_lower in ("boot.img", "dtbo.img") or "kernel" in name_lower:
+        return "kernel"
+    if any(k in sub_lower for k in ("port_rom", "port-rom", "portrom")):
+        return "port_rom"
+    if any(k in sub_lower for k in ("linux", "ubuntu", "sailfish", "halium", "hybris")):
+        return "linux"
+    return "rom"
+
+
+def _derive_remote_subdir(artifact_path: Path, explicit: str) -> str:
+    """Derive remote subdir from artifact path if not explicitly provided."""
+    if explicit:
+        return explicit.strip("/")
+
+    posix = artifact_path.as_posix()
+    kind = "ROM"
+    for prefix, label in (
+        ("/mnt/kernel/", "Kernel"),
+        ("/mnt/recovery/", "Recovery"),
+        ("/mnt/port_rom/", "PortROM"),
+        ("/mnt/linux/", "Linux"),
+        ("/mnt/rom/", "ROM"),
+    ):
+        if posix.startswith(prefix):
+            kind = label
+            break
+
+    # Standard Android layout: <mount>/<workspace>/out/target/product/<device>/<file>
+    marker = "/out/target/product/"
+    if marker in posix:
+        device = posix.split(marker, 1)[1].split("/", 1)[0].strip()
+        if device:
+            return f"{device.upper()}/{kind}"
+
+    # Non-standard layout: only use the parent folder when it carries a real name.
+    generic = {"out", "kernel", "target", "product", "rom", "recovery", "port_rom", "linux", "tmp", ""}
+    parent = artifact_path.parent.name
+    if parent.lower() in generic:
+        return kind
+    return f"{parent.upper()}/{kind}"
+
+
+
+def reupload_artifact(
+    artifact_path: Path,
+    remote_subdir: str,
+    device: str,
+    build_type: str,
+    sf_upload: bool,
+    gofile_upload: bool,
+) -> bool:
+    """Re-upload an existing artifact file without rebuilding."""
+    if not artifact_path.is_file():
+        print(f">>> [ERROR] Artifact not found: {artifact_path}", flush=True)
+        return False
+    if artifact_path.stat().st_size == 0:
+        print(f">>> [ERROR] Artifact is empty: {artifact_path}", flush=True)
+        return False
+
+    print(f"\n>>> [REUPLOAD] Preparing to re-upload: {artifact_path.name}", flush=True)
+    print(f"    Remote subdir: {remote_subdir}", flush=True)
+    print(f"    Device       : {device}", flush=True)
+    print(f"    Build type   : {build_type}", flush=True)
+    print(f"    SourceForge  : {'enabled' if sf_upload else 'disabled'}", flush=True)
+    print(f"    Gofile.io    : {'enabled' if gofile_upload else 'disabled'}", flush=True)
+
+    work_dir = artifact_path.parent
+    return upload_artifacts(
+        work_dir,
+        remote_subdir,
+        device,
+        build_type,
+        sf_upload=sf_upload,
+        gofile_upload=gofile_upload,
+        artifact_path=artifact_path,
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -149,6 +236,72 @@ def main(argv: list[str] | None = None) -> int:
     initial_links = get_recorded_upload_links()
     successes: list[str] = []
     failures: list[str] = []
+
+    # Handle re-upload mode: skip building, just upload an existing artifact
+    if args.reupload:
+        artifact_path = Path(args.reupload).expanduser().resolve()
+        remote_subdir = _derive_remote_subdir(artifact_path, args.remote_subdir)
+        device = args.dev or artifact_path.parent.name.upper()
+        build_type = _derive_build_type(remote_subdir, artifact_path)
+        target_desc = f"--reupload {artifact_path}"
+
+        os.environ["GCP_FARM_NOTIFY_HANDLED"] = "1"
+        os.environ["GCP_BUILD_DRY_RUN"] = "1" if args.dry_run else "0"
+        if "WRAPPER_SHUTDOWN" in os.environ:
+            auto_shut = (not args.no_shutdown) and env_truthy("WRAPPER_SHUTDOWN", False)
+        else:
+            auto_shut = (not args.no_shutdown) and env_truthy("DEFAULT_AUTO_SHUTDOWN", True)
+        os.environ["GCP_BUILD_AUTO_SHUTDOWN"] = "1" if auto_shut else "0"
+
+        if args.dry_run:
+            if not artifact_path.is_file() or artifact_path.stat().st_size == 0:
+                print(f"\n>>> [ERROR] Artifact not found or empty: {artifact_path}")
+                return 1
+            print("\n>>> [DRY-RUN] Would re-upload existing artifact (no upload performed).")
+            print(f"    Artifact : {artifact_path}")
+            print(f"    Subdir   : {remote_subdir}")
+            print(f"    Device   : {device}")
+            print(f"    Type     : {build_type}")
+            return 0
+
+        try:
+            ok = reupload_artifact(
+                artifact_path,
+                remote_subdir,
+                device,
+                build_type,
+                sf_upload,
+                gofile_upload,
+            )
+        except Exception as exc:
+            print(f"\n>>> [ERROR] {exc}")
+            return 1
+
+        new_links = get_new_upload_links(initial_links)
+        if ok:
+            print("\n>>> [REUPLOAD] Re-upload completed successfully.", flush=True)
+            notify_build_result(
+                [f"reupload: {artifact_path.name}"],
+                [],
+                upload_links=new_links,
+                duration_secs=time.monotonic() - start_ts,
+                target_desc=target_desc,
+            )
+            if not args.dry_run:
+                maybe_shutdown([], args, duration_secs=time.monotonic() - start_ts)
+            return 0
+        else:
+            print("\n>>> [REUPLOAD] Re-upload failed.", flush=True)
+            notify_build_result(
+                [],
+                [f"reupload: {artifact_path.name}"],
+                upload_links=new_links,
+                duration_secs=time.monotonic() - start_ts,
+                target_desc=target_desc,
+            )
+            if not args.dry_run:
+                maybe_shutdown(["reupload failed"], args, duration_secs=time.monotonic() - start_ts)
+            return 1
 
     selected = [(flag, fn) for flag, fn in _BUILD_RUNNERS if getattr(args, flag, None)]
     if len(selected) != 1:
