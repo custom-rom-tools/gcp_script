@@ -22,6 +22,7 @@ from cli.infra.gcloud import (
     run_gcloud,
 )
 from cli.infra.ssh import get_vm_ip, get_vm_state, is_vm_running, vm_exec, wait_for_ssh
+from shared.config import get_build_defaults
 
 ACTIVE_VM_FILE = Path.home() / ".gcp_active_vm"
 _COMPUTE_API_CACHE: dict[str, bool] = {}
@@ -51,7 +52,7 @@ def _load_vm_defaults() -> tuple[list[str], dict[str, tuple[str, str]], str, str
         details[mtype] = (price, note)
     def_mt = preset["default_machine_type"]
     def_zone = preset["default_zone"]
-    def_disk = preset["disks"]["general"]["name"]
+    def_disk = get_build_defaults("linux")["disk_name"]
     return machines, details, def_mt, def_zone, def_disk
 
 
@@ -440,7 +441,12 @@ def start_vm(vm: dict) -> bool:
         return False
 
     ip = get_vm_ip(vm)
-    res = vm_exec(vm, 'for d in /mnt/rom /mnt/recovery /mnt/kernel /mnt/linux /mnt/port_rom; do mountpoint -q "$d" && echo "$d"; done', check=False, timeout=15)
+    mount_dirs = tuple(
+        get_build_defaults(target)["disk_mount"]
+        for target in ("rom", "recovery", "kernel", "linux", "port_rom")
+    )
+    quoted_mounts = " ".join(shlex.quote(mount) for mount in mount_dirs)
+    res = vm_exec(vm, f'for d in {quoted_mounts}; do mountpoint -q "$d" && echo "$d"; done', check=False, timeout=15)
     mounts = [line.strip() for line in (res.stdout or "").splitlines() if line.strip()]
     print("")
     print("=" * 60)
@@ -452,7 +458,8 @@ def start_vm(vm: dict) -> bool:
         print("    ℹ No build disk mounted yet.")
     print("=" * 60)
     print("")
-    res = vm_exec(vm, "df -h / /mnt/rom /mnt/recovery /mnt/kernel /mnt/linux /mnt/port_rom 2>/dev/null; free -h", check=False, timeout=15)
+    quoted_mounts = " ".join(shlex.quote(mount) for mount in mount_dirs)
+    res = vm_exec(vm, f"df -h / {quoted_mounts} 2>/dev/null; free -h", check=False, timeout=15)
     if res.stdout:
         print(res.stdout)
     return True

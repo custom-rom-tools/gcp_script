@@ -1,17 +1,18 @@
 {
+  "_defaults": {
+    "default_variant": "userdebug",
+    "disk_mount": "/mnt/port_rom",
+    "disk_name": "gcp-general-disk"
+  },
   "oxygenos": {
     "name": "OxygenOS (OOS A16)",
-    "aliases": ["oos", "oxygen", "oos16"],
-    "oem_family": "oplus",
     "android_version": "16",
-    "default_variant": "userdebug",
+    "merge_extra_partitions": true,
+    "oem_family": "oplus",
     "work_dir": "/mnt/port_rom/oxygenos",
-    "disk_mount": "/mnt/port_rom",
-    "disk_name": "gcp-general-disk",
     "upload_subdir": "Port-ROM/OxygenOS-16",
     "archive_prefix": "OxygenOS-A16-Port",
     "donor_partitions": ["system", "system_ext", "product", "my_product", "my_stock", "my_heytap", "my_region", "my_manifest", "my_engineering", "my_company", "my_carrier"],
-    "merge_extra_partitions": true,
     "debloat_globs": ["my_preload/*", "product/app/YouTube*", "product/priv-app/*Feedback*"],
     "donor_presets": [
       {
@@ -38,17 +39,13 @@
   },
   "coloros": {
     "name": "ColorOS (COS A16)",
-    "aliases": ["cos", "color", "cos16"],
-    "oem_family": "oplus",
     "android_version": "16",
-    "default_variant": "userdebug",
+    "merge_extra_partitions": true,
+    "oem_family": "oplus",
     "work_dir": "/mnt/port_rom/coloros",
-    "disk_mount": "/mnt/port_rom",
-    "disk_name": "gcp-general-disk",
     "upload_subdir": "Port-ROM/ColorOS-16",
     "archive_prefix": "ColorOS-A16-Port",
     "donor_partitions": ["system", "system_ext", "product", "my_product", "my_stock", "my_heytap", "my_region", "my_manifest", "my_engineering", "my_company", "my_carrier"],
-    "merge_extra_partitions": true,
     "debloat_globs": ["my_preload/*", "product/app/HeyTap*"],
     "donor_presets": [
       {
@@ -75,17 +72,13 @@
   },
   "realmeui": {
     "name": "Realme UI (RUI A16)",
-    "aliases": ["rui", "realme", "rui7", "rui16"],
-    "oem_family": "oplus",
     "android_version": "16",
-    "default_variant": "userdebug",
+    "merge_extra_partitions": true,
+    "oem_family": "oplus",
     "work_dir": "/mnt/port_rom/realmeui",
-    "disk_mount": "/mnt/port_rom",
-    "disk_name": "gcp-general-disk",
     "upload_subdir": "Port-ROM/RealmeUI-16",
     "archive_prefix": "RealmeUI-A16-Port",
     "donor_partitions": ["system", "system_ext", "product", "my_product", "my_stock", "my_heytap", "my_region", "my_manifest", "my_engineering", "my_company", "my_carrier"],
-    "merge_extra_partitions": true,
     "debloat_globs": ["my_preload/*"],
     "donor_presets": [
       {
@@ -112,17 +105,13 @@
   },
   "hyperos": {
     "name": "HyperOS (A16)",
-    "aliases": ["hos", "hyper", "miui", "hyperos3"],
-    "oem_family": "xiaomi",
     "android_version": "16",
-    "default_variant": "userdebug",
+    "merge_extra_partitions": true,
+    "oem_family": "xiaomi",
     "work_dir": "/mnt/port_rom/hyperos",
-    "disk_mount": "/mnt/port_rom",
-    "disk_name": "gcp-general-disk",
     "upload_subdir": "Port-ROM/HyperOS-16",
     "archive_prefix": "HyperOS-A16-Port",
     "donor_partitions": ["system", "system_ext", "product", "mi_ext"],
-    "merge_extra_partitions": true,
     "debloat_globs": ["product/data-app/*", "product/app/MSA*"],
     "donor_presets": [
       {
@@ -151,17 +140,13 @@
   },
   "oneui": {
     "name": "OneUI (A16)",
-    "aliases": ["one", "samsung", "oneui8"],
-    "oem_family": "samsung",
     "android_version": "16",
-    "default_variant": "userdebug",
+    "merge_extra_partitions": true,
+    "oem_family": "samsung",
     "work_dir": "/mnt/port_rom/oneui",
-    "disk_mount": "/mnt/port_rom",
-    "disk_name": "gcp-general-disk",
     "upload_subdir": "Port-ROM/OneUI-16",
     "archive_prefix": "OneUI-A16-Port",
     "donor_partitions": ["system", "system_ext", "product", "prism", "optics"],
-    "merge_extra_partitions": true,
     "debloat_globs": ["product/priv-app/Knox*", "system/priv-app/Knox*"],
     "donor_presets": [
       {
@@ -184,17 +169,13 @@
   },
   "nothingos": {
     "name": "Nothing OS (A16)",
-    "aliases": ["nos", "nothing", "nothingos3", "nothingos4"],
-    "oem_family": "nothing",
     "android_version": "16",
-    "default_variant": "userdebug",
+    "merge_extra_partitions": true,
+    "oem_family": "nothing",
     "work_dir": "/mnt/port_rom/nothingos",
-    "disk_mount": "/mnt/port_rom",
-    "disk_name": "gcp-general-disk",
     "upload_subdir": "Port-ROM/NothingOS-16",
     "archive_prefix": "NothingOS-A16-Port",
     "donor_partitions": ["system", "system_ext", "product"],
-    "merge_extra_partitions": true,
     "debloat_globs": ["product/app/YouTube*"],
     "donor_presets": [
       {
@@ -221,17 +202,13 @@
   },
   "originos": {
     "name": "OriginOS / FuntouchOS (A16)",
-    "aliases": ["origin", "funtouch", "vivo", "iqoo"],
-    "oem_family": "vivo",
     "android_version": "16",
-    "default_variant": "userdebug",
+    "merge_extra_partitions": true,
+    "oem_family": "vivo",
     "work_dir": "/mnt/port_rom/originos",
-    "disk_mount": "/mnt/port_rom",
-    "disk_name": "gcp-general-disk",
     "upload_subdir": "Port-ROM/OriginOS-16",
     "archive_prefix": "OriginOS-A16-Port",
     "donor_partitions": ["system", "system_ext", "product", "vgc"],
-    "merge_extra_partitions": true,
     "debloat_globs": ["product/data-app/*"],
     "donor_presets": [
       {
@@ -254,17 +231,14 @@
   },
   "pixel": {
     "name": "Pixel UI Stock (A16)",
-    "aliases": ["pixelstock", "gpixel", "stockpixel"],
-    "oem_family": "pixel",
     "android_version": "16",
-    "default_variant": "userdebug",
+    "merge_extra_partitions": true,
+    "oem_family": "pixel",
     "work_dir": "/mnt/port_rom/pixel",
-    "disk_mount": "/mnt/port_rom",
-    "disk_name": "gcp-general-disk",
     "upload_subdir": "Port-ROM/PixelUI-16",
     "archive_prefix": "PixelUI-A16-Port",
+    "ota_build_tags": ["bp2a", "bp3a", "bp4a"],
     "donor_partitions": ["system", "system_ext", "product"],
-    "merge_extra_partitions": true,
     "debloat_globs": [],
     "donor_presets": [
       {
@@ -293,17 +267,13 @@
   },
   "helloui": {
     "name": "Hello UI / Moto (A16)",
-    "aliases": ["moto", "myux", "hello"],
-    "oem_family": "motorola",
     "android_version": "16",
-    "default_variant": "userdebug",
+    "merge_extra_partitions": true,
+    "oem_family": "motorola",
     "work_dir": "/mnt/port_rom/helloui",
-    "disk_mount": "/mnt/port_rom",
-    "disk_name": "gcp-general-disk",
     "upload_subdir": "Port-ROM/HelloUI-16",
     "archive_prefix": "HelloUI-A16-Port",
     "donor_partitions": ["system", "system_ext", "product"],
-    "merge_extra_partitions": true,
     "debloat_globs": [],
     "donor_presets": [
       {
@@ -327,17 +297,13 @@
   },
   "magicos": {
     "name": "MagicOS (A16)",
-    "aliases": ["magic", "honor"],
-    "oem_family": "honor",
     "android_version": "16",
-    "default_variant": "userdebug",
+    "merge_extra_partitions": true,
+    "oem_family": "honor",
     "work_dir": "/mnt/port_rom/magicos",
-    "disk_mount": "/mnt/port_rom",
-    "disk_name": "gcp-general-disk",
     "upload_subdir": "Port-ROM/MagicOS-16",
     "archive_prefix": "MagicOS-A16-Port",
     "donor_partitions": ["system", "system_ext", "product", "cust"],
-    "merge_extra_partitions": true,
     "debloat_globs": [],
     "donor_presets": [
       {

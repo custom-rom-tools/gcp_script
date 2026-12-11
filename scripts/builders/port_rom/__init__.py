@@ -1,4 +1,4 @@
-"""Modular Android 16 OEM Port Kitchen components."""
+"""Modular OEM Port Kitchen components."""
 
 from builders.port_rom.donor import fetch_or_resolve_donor, resolve_donor_preset
 from builders.port_rom.package import (

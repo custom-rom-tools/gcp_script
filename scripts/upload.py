@@ -27,7 +27,7 @@ for _p in (
     if _p not in sys.path:
         sys.path.append(_p)
 
-from shared.config import env_truthy, find_repo_root, load_env_files  # noqa: E402
+from shared.config import env_truthy, find_repo_root, load_config_tokens, load_env_files  # noqa: E402
 from shared.notify import notify_upload_result  # noqa: E402
 from uploader.discover import (  # noqa: E402
     find_companions,
@@ -37,6 +37,7 @@ from uploader.discover import (  # noqa: E402
 )
 from uploader.metadata import (  # noqa: E402
     _update_gcp_metadata_build_status,
+    detect_recovery_version,
     detect_twrp_version,
     generate_md5sum,
     generate_sha256sum,
@@ -46,6 +47,7 @@ from uploader.providers import get_sf_key, upload_fallback, upload_sf  # noqa: E
 
 __all__ = [
     "_update_gcp_metadata_build_status",
+    "detect_recovery_version",
     "detect_twrp_version",
     "find_companions",
     "generate_md5sum",
@@ -100,13 +102,17 @@ def main() -> None:
         build_type = "port_rom" if explicit_type == "port-rom" else explicit_type
     else:
         sub_lower = remote_subdir.lower()
-        if any(k in sub_lower for k in ("recovery", "twrp", "orangefox", "ofrp")):
+        if "recovery" in sub_lower or any(
+            k in sub_lower for k in load_config_tokens("recovery") if len(k) >= 4
+        ):
             build_type = "recovery"
         elif "kernel" in sub_lower:
             build_type = "kernel"
         elif any(k in sub_lower for k in ("port_rom", "port-rom", "portrom")):
             build_type = "port_rom"
-        elif any(k in sub_lower for k in ("linux", "ubuntu", "sailfish", "halium", "hybris")):
+        elif "linux" in sub_lower or any(
+            k in sub_lower for k in load_config_tokens("linux") if len(k) >= 4
+        ):
             build_type = "linux"
         else:
             build_type = "rom"

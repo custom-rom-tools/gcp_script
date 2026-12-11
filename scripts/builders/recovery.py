@@ -1,4 +1,4 @@
-"""OrangeFox / TWRP recovery build pipeline."""
+"""Recovery build pipeline."""
 
 from __future__ import annotations
 
@@ -22,62 +22,60 @@ from builders.common import (
     sync_sources,
     upload_artifacts,
 )
-from uploader.metadata import detect_twrp_version
-
-QCOM_COMMON_REPO = "https://github.com/TeamWin/android_device_qcom_common.git"
-QCOM_TWRP_COMMON_REPO = "https://github.com/TeamWin/android_device_qcom_twrp-common.git"
-QCOM_BRANCH = "android-12.1"
+from uploader.metadata import detect_recovery_version
 
 
-def recovery_lunch_targets(rec_cfg: dict, flavor: str, device: str, variant: str) -> list[str]:
-    release = rec_cfg.get("ofrp_release") or rec_cfg.get("lunch_release") or "bp2a"
-    if flavor == "ofrp":
-        return [
-            f"twrp_{device}-{release}-{variant}",
-            f"twrp_{device}-trunk_staging-{variant}",
-            f"twrp_{device}-{variant}",
-        ]
-    pattern = rec_cfg.get("lunch_pattern", "twrp_{device}-{variant}")
-    return [pattern.format(device=device, variant=variant, ofrp_release=release)]
-
-
-def _ensure_qcom_dependencies(work_dir: Path) -> None:
-    common = work_dir / "device" / "qcom" / "common"
-    twrp_common = work_dir / "device" / "qcom" / "twrp-common"
-    if not common.is_dir():
-        common.parent.mkdir(parents=True, exist_ok=True)
-        run_command(
-            f"git clone --depth=1 {shlex.quote(QCOM_COMMON_REPO)} -b {shlex.quote(QCOM_BRANCH)} device/qcom/common",
-            cwd=work_dir,
-            label=">>> Cloning device/qcom/common",
+def recovery_lunch_targets(rec_cfg: dict, device: str, variant: str) -> list[str]:
+    return [
+        pattern.format(
+            device=device,
+            variant=variant,
+            ofrp_release=rec_cfg.get("ofrp_release", ""),
         )
-    if not twrp_common.is_dir():
-        twrp_common.parent.mkdir(parents=True, exist_ok=True)
+        for pattern in rec_cfg["lunch_patterns"]
+    ]
+
+
+def _ensure_recovery_dependencies(work_dir: Path, rec_cfg: dict) -> None:
+    for dependency in rec_cfg.get("dependencies", []):
+        destination = work_dir / dependency["directory"]
+        if destination.is_dir():
+            continue
+        destination.parent.mkdir(parents=True, exist_ok=True)
         run_command(
-            f"git clone --depth=1 {shlex.quote(QCOM_TWRP_COMMON_REPO)} -b {shlex.quote(QCOM_BRANCH)} device/qcom/twrp-common",
+            " ".join(
+                shlex.quote(part)
+                for part in (
+                    "git", "clone", "--depth=1", "--branch", dependency["branch"],
+                    dependency["url"], dependency["directory"],
+                )
+            ),
             cwd=work_dir,
-            label=">>> Cloning device/qcom/twrp-common",
+            label=f">>> Cloning {dependency['directory']}",
         )
 
 
-def _ensure_boardconfig_stub(work_dir: Path, device: str) -> None:
-    if device.lower() == "sm7125":
+def _ensure_boardconfig_stub(work_dir: Path, rec_cfg: dict, device: str) -> None:
+    shared_device = rec_cfg["shared_device"]
+    device_vendor = rec_cfg["device_vendor"]
+    if device.lower() == shared_device.lower():
         return
-    shared = work_dir / "device" / "realme" / "sm7125" / "BoardConfig.mk"
-    target = work_dir / "device" / "realme" / device / "BoardConfig.mk"
+    shared = work_dir / "device" / device_vendor / shared_device / "BoardConfig.mk"
+    target = work_dir / "device" / device_vendor / device / "BoardConfig.mk"
     if shared.is_file() and not target.is_file():
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(
-            "DEVICE_PATH := device/realme/sm7125\ninclude device/realme/sm7125/BoardConfig.mk\n",
+            f"DEVICE_PATH := device/{device_vendor}/{shared_device}\n"
+            f"include device/{device_vendor}/{shared_device}/BoardConfig.mk\n",
             encoding="utf-8",
         )
         print(f">>> Created BoardConfig stub for {device}", flush=True)
 
 
-def _recovery_outputs(out_dir: Path, flavor: str) -> list[Path]:
+def _recovery_outputs(out_dir: Path, rec_cfg: dict) -> list[Path]:
     if not out_dir.is_dir():
         return []
-    branded = "OrangeFox*" if flavor == "ofrp" else "TWRP*"
+    branded = f"{rec_cfg['archive_prefix']}*"
     found = [p for p in out_dir.glob(branded) if p.is_file() and p.stat().st_size > 0]
     plain = out_dir / "recovery.img"
     if plain.is_file() and plain.stat().st_size > 0:
@@ -85,16 +83,22 @@ def _recovery_outputs(out_dir: Path, flavor: str) -> list[Path]:
     return found
 
 
-def _rename_recovery_artifacts(work_dir: Path, out_dir: Path, flavor: str, device: str) -> None:
+def _rename_recovery_artifacts(
+    work_dir: Path, out_dir: Path, rec_cfg: dict, device: str,
+) -> None:
     stamp = time.strftime("%Y%m%d")
-    branded = "OrangeFox*" if flavor == "ofrp" else "TWRP*"
+    branded = f"{rec_cfg['archive_prefix']}*"
     existing = list(out_dir.glob(branded))
-
-    if flavor == "ofrp":
-        base_name = f"OrangeFox-R12.0-{stamp}-Unofficial-{device}"
-    else:
-        version = detect_twrp_version(work_dir, out_dir)
-        base_name = f"TWRP-{version}_{stamp}-Unofficial-{device}"
+    version = rec_cfg.get("artifact_release") or detect_recovery_version(
+        work_dir, out_dir, rec_cfg
+    )
+    base_name = rec_cfg["artifact_name_template"].format(
+        prefix=rec_cfg["archive_prefix"],
+        version=version,
+        timestamp=stamp,
+        device=device,
+        suffix="",
+    )
 
     for suffix, plain_name in ((".img", "recovery.img"), (".zip", "recovery.zip")):
         plain = out_dir / plain_name
@@ -114,17 +118,22 @@ def _rename_recovery_artifacts(work_dir: Path, out_dir: Path, flavor: str, devic
 
 def _compile_recovery(
     work_dir: Path,
-    flavor: str,
+    rec_cfg: dict,
     device: str,
     build_target: str,
     lunch_targets: list[str],
 ) -> None:
     nproc = os.cpu_count() or 16
     lunch_chain = " || ".join(f"lunch {shlex.quote(t)}" for t in lunch_targets)
+    device_vendor = rec_cfg["device_vendor"]
+    shared_device = rec_cfg["shared_device"]
     vendorsetup = next(
         (
             f"source {shlex.quote(c)}"
-            for c in (f"device/realme/{device}/vendorsetup.sh", "device/realme/sm7125/vendorsetup.sh")
+            for c in (
+                f"device/{device_vendor}/{device}/vendorsetup.sh",
+                f"device/{device_vendor}/{shared_device}/vendorsetup.sh",
+            )
             if (work_dir / c).is_file()
         ),
         "",
@@ -135,8 +144,8 @@ def _compile_recovery(
         "export ALLOW_MISSING_DEPENDENCIES=true",
         'export LC_ALL="C.UTF-8"',
     ]
-    if flavor == "ofrp":
-        commands.append("export FOX_USE_TWRP_RECOVERY_IMAGE_BUILDER=1")
+    for name, value in rec_cfg.get("build_environment", {}).items():
+        commands.append(f"export {name}={shlex.quote(str(value))}")
     commands.extend([
         "set +e; source build/envsetup.sh; set -e",
         "export USE_CCACHE=0",
@@ -167,8 +176,8 @@ def build_recovery_flavor(
     os.chdir(work_dir)
 
     rec_name = rec_cfg["name"]
-    build_target = rec_cfg.get("build_target", "recoveryimage")
-    variant = os.environ.get("BUILD_VARIANT", rec_cfg.get("default_variant", "eng"))
+    build_target = rec_cfg["build_target"]
+    variant = os.environ.get("BUILD_VARIANT", rec_cfg["default_variant"])
 
     banner(
         f"Building {rec_name} for {', '.join(devices)}\n"
@@ -194,34 +203,39 @@ def build_recovery_flavor(
                 preset_stages=preset,
             ):
                 if dev_idx == 0:
-                    for rel in (".repo/local_manifests", "device/realme/sm7125"):
+                    device_root = work_dir / "device" / rec_cfg["device_vendor"]
+                    for rel in (
+                        ".repo/local_manifests",
+                        f"device/{rec_cfg['device_vendor']}/{rec_cfg['shared_device']}",
+                    ):
                         shutil.rmtree(work_dir / rel, ignore_errors=True)
-                    for path in work_dir.glob("device/realme/RMX*"):
-                        shutil.rmtree(path, ignore_errors=True)
+                    for configured_device in rec_cfg["devices"]:
+                        if configured_device.lower() != rec_cfg["shared_device"].lower():
+                            shutil.rmtree(device_root / configured_device, ignore_errors=True)
 
                     repo_init(work_dir, rec_cfg["base_manifest_url"], rec_cfg["base_manifest_branch"])
                     clone_local_manifest(work_dir, rec_cfg["device_manifest_url"], rec_cfg["device_manifest_branch"])
                     clean_sources(work_dir)
                     sync_sources(work_dir)
-                    _ensure_qcom_dependencies(work_dir)
+                    _ensure_recovery_dependencies(work_dir, rec_cfg)
                     invoke_helper("patch.py", ["--target", "recovery", "--flavor", flavor, "--dev", "all"], work_dir)
 
-                _ensure_boardconfig_stub(work_dir, device)
+                _ensure_boardconfig_stub(work_dir, rec_cfg, device)
                 out_dir = work_dir / "out" / "target" / "product" / device
                 if out_dir.is_dir():
-                    for pattern in ("recovery.img", "recovery.zip", "OrangeFox*", "TWRP*"):
+                    for pattern in ("recovery.img", "recovery.zip", f"{rec_cfg['archive_prefix']}*"):
                         for stale in out_dir.glob(pattern):
                             if stale.is_file():
                                 stale.unlink()
 
-                lunch_targets = recovery_lunch_targets(rec_cfg, flavor, device, variant)
+                lunch_targets = recovery_lunch_targets(rec_cfg, device, variant)
                 announce_stage("compile", f"Compile Recovery ({device})")
-                _compile_recovery(work_dir, flavor, device, build_target, lunch_targets)
+                _compile_recovery(work_dir, rec_cfg, device, build_target, lunch_targets)
 
-                if not _recovery_outputs(out_dir, flavor):
+                if not _recovery_outputs(out_dir, rec_cfg):
                     raise RuntimeError("no valid recovery image/zip was produced")
 
-                _rename_recovery_artifacts(work_dir, out_dir, flavor, device)
+                _rename_recovery_artifacts(work_dir, out_dir, rec_cfg, device)
                 remote_subdir = f"{device.upper()}/{rec_cfg['upload_subdir']}"
                 if not upload_artifacts(
                     work_dir, remote_subdir, device, "recovery",
@@ -257,7 +271,7 @@ def run_cli(args, sf_upload: bool, gofile_upload: bool) -> tuple[list[str], list
     for flavor in flavors:
         cfg = rec_data[flavor]
         devices = select_devices(cfg.get("devices", {}), args.dev)
-        variant = args.variant or os.environ.get("BUILD_VARIANT") or cfg.get("default_variant", "eng")
+        variant = args.variant or os.environ.get("BUILD_VARIANT") or cfg["default_variant"]
         plan.append((flavor, cfg, devices, variant))
 
     if args.dry_run:
@@ -268,7 +282,7 @@ def run_cli(args, sf_upload: bool, gofile_upload: bool) -> tuple[list[str], list
             print(f" Work Dir: {cfg['work_dir']}")
             print(f" Base    : {cfg['base_manifest_url']} [{cfg['base_manifest_branch']}]")
             for device in devices:
-                print(f"  - {device}: {', '.join(recovery_lunch_targets(cfg, flavor, device, variant))}")
+                print(f"  - {device}: {', '.join(recovery_lunch_targets(cfg, device, variant))}")
         return successes, failures, True
 
     batch_items = [f"{cfg['name']} • {d}" for _, cfg, devs, _ in plan for d in devs]

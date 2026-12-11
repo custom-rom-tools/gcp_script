@@ -99,20 +99,20 @@ prompts before wiping existing data when a different target is detected.
 
 ### Build ROM
 ```bash
-# Defaults: evox / 16 / RMX2170 (userdebug)
+# Defaults: evolution / 16 / RMX2170 (userdebug)
 ./gcp_menu.sh build
 
 # Evolution X 16, Realme 7 Pro, SourceForge upload
-./gcp_menu.sh build --rom evox --ver 16 --dev RMX2170 --sf
+./gcp_menu.sh build --rom evolution --ver 16 --dev RMX2170 --sf
 
 # LineageOS 17, Realme 6 Pro, user build
-./gcp_menu.sh build --rom los --ver 17 --dev RMX2061 --type user
+./gcp_menu.sh build --rom lineage --ver 17 --dev RMX2061 --type user
 
 # All devices batch, clean disk first
-./gcp_menu.sh build --rom evox --ver 16 --dev all --format
+./gcp_menu.sh build --rom evolution --ver 16 --dev all --format
 
 # Keep the VM running after the build (default CLI behaviour is shutdown)
-./gcp_menu.sh build --rom evox --dev RMX2170 --keep-alive
+./gcp_menu.sh build --rom evolution --dev RMX2170 --keep-alive
 ```
 
 ### Build Recovery
@@ -278,6 +278,7 @@ scripts/
 
 ### Adding a New Build Target in the Future
 1. Add its JSON config in `configs/<target>.json` and append `<target>` to `TARGET_CONFIGS` in `shared/config.py`.
+   Build catalogs must declare `default_variant`, `disk_mount`, and `disk_name` in root `_defaults`; the Python loader validates and applies them to target/version entries.
 2. Add its VM pipeline + `run_cli` in `scripts/builders/<target>.py` and register its flag in `scripts/build.py` `_BUILD_RUNNERS`.
 3. Add `cli/targets/<target>.py` (menus, prompts, `CLI_COMMANDS`, `DOWNLOAD_SPECS`, `runner_spec`, `run_cli`) and add it to `cli/targets/__init__.py` `TARGET_MODULES`.
 

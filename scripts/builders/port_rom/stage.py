@@ -215,10 +215,10 @@ def stage_and_patch(
         repacked[part] = out_img
         total_bytes += out_img.stat().st_size
 
-    budget = int(dev_cfg.get("group_size", 8472494080))
+    budget = int(dev_cfg["group_size"])
     print(
         f">>> Repacked donor partitions total size: {total_bytes / (1024 ** 3):.2f} GiB "
-        f"(RMX2170 super limit: {budget / (1024 ** 3):.2f} GiB)",
+        f"({device} super limit: {budget / (1024 ** 3):.2f} GiB)",
         flush=True,
     )
     if total_bytes > budget:

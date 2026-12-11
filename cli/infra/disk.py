@@ -12,18 +12,17 @@ from typing import Callable
 from cli.infra.gcloud import REPO_ROOT, invalidate_vm_cache, load_local_env, run_gcloud
 from cli.infra.ssh import is_vm_running, vm_exec, vm_exec_stream
 from cli.infra.vm import ensure_vm_online, get_vm_info, start_vm_with_failover
-from shared.config import load_config
+from shared.config import get_build_defaults, load_config, load_config_tokens
 
 BOOT_DISK_MARKERS = ("gcp-boot-ccache-disk",)
 
-# Canonical mount point for each target type. These are also used by the
-# re-upload scanner, so every artifact a build can produce is reachable.
+BUILD_STORAGE = {
+    category: get_build_defaults(category)
+    for category in ("rom", "kernel", "recovery", "linux", "port_rom")
+}
 MOUNT_POINTS = {
-    "rom": "/mnt/rom",
-    "kernel": "/mnt/kernel",
-    "recovery": "/mnt/recovery",
-    "port_rom": "/mnt/port_rom",
-    "linux": "/mnt/linux",
+    category: defaults["disk_mount"]
+    for category, defaults in BUILD_STORAGE.items()
 }
 
 _DISKS_CACHE: dict[str, tuple[float, list[dict]]] = {}
@@ -31,24 +30,24 @@ _MOUNT_CACHE: dict[str, tuple[float, dict]] = {}
 
 
 def load_disk_presets() -> dict:
-    """Load disk presets strictly from configs/vm_preset.json."""
+    """Combine VM disk metadata with build-catalog names and mount defaults."""
     load_local_env()
     disks = load_config("vm_preset")["disks"]
     key_map = (
-        ("general", "general"),
-        ("rom", "rom"),
-        ("recovery", "recovery"),
-        ("kernel", "kernel"),
+        ("general", "general", "linux"),
+        ("rom", "rom", "rom"),
+        ("recovery", "recovery", "recovery"),
+        ("kernel", "kernel", "kernel"),
     )
     presets = {}
-    for preset_key, json_key in key_map:
+    for preset_key, json_key, target in key_map:
         cfg = disks[json_key]
         presets[preset_key] = {
-            "name": cfg["name"],
+            "name": BUILD_STORAGE[target]["disk_name"],
             "size_gb": int(cfg["size_gb"]),
             "type": cfg["type"],
             "device_name": cfg["device_name"],
-            "default_mount": cfg["default_mount"],
+            "default_mount": MOUNT_POINTS["rom"] if preset_key == "general" else MOUNT_POINTS[target],
             "role": cfg.get("role", ""),
             "is_general": preset_key == "general",
         }
@@ -56,20 +55,31 @@ def load_disk_presets() -> dict:
 
 
 DISK_PRESETS = load_disk_presets()
-GENERAL_DISK = DISK_PRESETS["general"]["name"]
+GENERAL_DISK = BUILD_STORAGE["linux"]["disk_name"]
 GENERAL_DEV_NAME = DISK_PRESETS["general"]["device_name"]
+KERNEL_CONFIG_TOKENS = set(load_config_tokens("kernel"))
+RECOVERY_CONFIG_TOKENS = set(load_config_tokens("recovery"))
+LINUX_CONFIG_TOKENS = set(load_config_tokens("linux"))
+ROM_DISK_ALIASES = {"rom", "aosp"}
+for _rom_cfg in load_config("rom").values():
+    for _version in (_rom_cfg.get("versions") or {}):
+        ROM_DISK_ALIASES.update((str(_version).lower(), f"a{_version}".lower(), f"aosp-{_version}".lower()))
 
 
 def normalize_disk_name(target_disk: str, vm: dict | None = None) -> str:
     target = (target_disk or "").strip()
     lower = target.lower()
-    if lower in ("rom", "a16", "16", "aosp-16", "a17", "17", "aosp-17"):
+    if lower in ROM_DISK_ALIASES:
         return DISK_PRESETS["rom"]["name"]
-    if lower in ("recovery", "rec", "ofrp", "twrp"):
+    if lower in ({"recovery", "rec"} | RECOVERY_CONFIG_TOKENS):
         return DISK_PRESETS["recovery"]["name"]
-    if lower in ("kernel", "kern", "atoll"):
+    if lower in ({"kernel", "kern"} | KERNEL_CONFIG_TOKENS):
         return DISK_PRESETS["kernel"]["name"]
-    if lower in ("general", "shared", "gcp-general", "linux", "halium", "hybris", "ubuntu", "sailfish", "ut", "sfos", "port_rom", "port-rom"):
+    if lower in ({"linux"} | LINUX_CONFIG_TOKENS):
+        return (vm or {}).get("general_disk") or BUILD_STORAGE["linux"]["disk_name"]
+    if lower in ({"port_rom", "port-rom"} | set(load_config_tokens("port_rom"))):
+        return (vm or {}).get("general_disk") or BUILD_STORAGE["port_rom"]["disk_name"]
+    if lower in {"general", "shared", "gcp-general"}:
         return (vm or {}).get("general_disk") or GENERAL_DISK
     return target
 
@@ -94,11 +104,11 @@ def get_disk_meta(target_disk: str, vm: dict | None = None) -> dict:
         }
 
     kern_preset = DISK_PRESETS["kernel"]
-    if lower == kern_preset["name"].lower() or "kernel" in lower or lower in ("kern", "atoll"):
+    if lower == kern_preset["name"].lower() or "kernel" in lower or lower in ({"kern"} | KERNEL_CONFIG_TOKENS):
         return _from_preset("kernel", "kernel")
 
     rec_preset = DISK_PRESETS["recovery"]
-    if lower == rec_preset["name"].lower() or "recovery" in lower or lower in ("rec", "ofrp", "twrp"):
+    if lower == rec_preset["name"].lower() or "recovery" in lower or lower in ({"rec"} | RECOVERY_CONFIG_TOKENS):
         return _from_preset("recovery", "recovery")
 
     rom_preset = DISK_PRESETS["rom"]
@@ -106,7 +116,14 @@ def get_disk_meta(target_disk: str, vm: dict | None = None) -> dict:
         return _from_preset("rom", "rom")
 
     gen_preset = DISK_PRESETS["general"]
-    if lower in (gen_preset["name"].lower(), general_name.lower(), "general", "shared") or "rom" in tokens:
+    configured_shared_names = {
+        BUILD_STORAGE["linux"]["disk_name"].lower(),
+        BUILD_STORAGE["port_rom"]["disk_name"].lower(),
+    }
+    if (
+        lower in ({gen_preset["name"].lower(), general_name.lower(), "general", "shared"} | configured_shared_names)
+        or "rom" in tokens
+    ):
         return _from_preset("general", "rom", is_general=True)
 
     device_name = re.sub(r"[^a-z0-9-]+", "-", disk_name.lower()).strip("-") or disk_name
@@ -220,14 +237,14 @@ def resolve_build_disk(vm: dict, target_category: str) -> dict:
     """Resolve which of the 4 configured disks a target build should use."""
     from shared.config import load_port_rom_names
     cat = (target_category or "").lower()
-    rom_disk = DISK_PRESETS["rom"]["name"]
+    rom_disk = BUILD_STORAGE["rom"]["disk_name"]
     general = vm.get("general_disk") or GENERAL_DISK
 
     category_map = (
-        (("kernel", "kern", "atoll", "standalone-kernel"), DISK_PRESETS["kernel"]["name"], MOUNT_POINTS["kernel"], "specific", "shared-kernel"),
-        (("recovery", "rec", "ofrp", "twrp"), DISK_PRESETS["recovery"]["name"], MOUNT_POINTS["recovery"], "specific", "shared-recovery"),
-        (("port_rom", "port-rom", *load_port_rom_names()), None, MOUNT_POINTS["port_rom"], "general", "shared-port-rom"),
-        (("linux", "halium", "hybris", "ubuntu", "sailfish", "ut", "sfos"), None, MOUNT_POINTS["linux"], "general", "shared-linux"),
+        (("kernel", "kern", "standalone-kernel", *KERNEL_CONFIG_TOKENS), BUILD_STORAGE["kernel"]["disk_name"], MOUNT_POINTS["kernel"], "specific", "shared-kernel"),
+        (("recovery", "rec", *RECOVERY_CONFIG_TOKENS), BUILD_STORAGE["recovery"]["disk_name"], MOUNT_POINTS["recovery"], "specific", "shared-recovery"),
+        (("port_rom", "port-rom", *load_port_rom_names()), vm.get("general_disk") or BUILD_STORAGE["port_rom"]["disk_name"], MOUNT_POINTS["port_rom"], "general", "shared-port-rom"),
+        (("linux", *LINUX_CONFIG_TOKENS), vm.get("general_disk") or BUILD_STORAGE["linux"]["disk_name"], MOUNT_POINTS["linux"], "general", "shared-linux"),
     )
     specific, mount_point, mode, shared_mode = rom_disk, MOUNT_POINTS["rom"], "rom", None
     for keys, preset_disk, mp, primary_mode, fallback_mode in category_map:
@@ -260,8 +277,8 @@ def mount_all_build_disks(vm: dict) -> list[dict]:
     must see all of them, so mount each physical disk once at a canonical path and
     return the list of ``{disk, mount_point, kind}`` entries that are usable.
 
-    Dedicated disks win their canonical mount point; the general disk falls back to
-    ``/mnt/port_rom`` (then ``/mnt/linux``) when ``/mnt/rom`` is already taken.
+    Dedicated disks win their canonical mount point; the general disk uses the
+    next configured mount point when its preferred path is already taken.
     """
     if not ensure_vm_online(vm):
         return []

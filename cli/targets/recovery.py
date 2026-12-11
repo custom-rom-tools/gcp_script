@@ -1,4 +1,4 @@
-"""OrangeFox / TWRP Recovery target menus, prompts, CLI args, and runner spec."""
+"""Recovery target menus, prompts, CLI args, and runner spec."""
 
 from __future__ import annotations
 
@@ -6,10 +6,10 @@ import argparse
 import os
 import sys
 
-from cli.infra.disk import resolve_build_disk
+from cli.infra.disk import MOUNT_POINTS, resolve_build_disk
 from cli.infra.runner import dispatch_build
 from cli.ui.prompts import (
-    BOLD, CYAN, GREEN, MAGENTA, NC, RED, YELLOW,
+    BOLD, CYAN, GREEN, NC, RED, YELLOW,
     clear_screen, device_label, ordered_device_items, pause, print_divider, print_header,
     prompt_build_options, prompt_build_variant, read_input,
 )
@@ -18,14 +18,24 @@ from shared.config import get_display_name, load_config, resolve_entry
 
 CLI_COMMANDS = ("recovery", "build-recovery")
 
+def _recovery_artifact_patterns() -> list[str]:
+    prefixes = {
+        str(cfg["archive_prefix"]).strip()
+        for cfg in load_config("recovery").values()
+        if cfg.get("archive_prefix")
+    }
+    return [
+        *(f"{prefix}*.zip" for prefix in sorted(prefixes)),
+        *(f"{prefix}*.img" for prefix in sorted(prefixes)),
+        "recovery*.img", "*.img", "*sha256*", "*md5*",
+    ]
+
+
 DOWNLOAD_SPECS = {
     "recovery": {
         "label": "Recovery Builds",
-        "patterns": [
-            "OrangeFox*.zip", "OrangeFox*.img", "TWRP*.zip", "TWRP*.img",
-            "recovery*.img", "*.img", "*sha256*", "*md5*",
-        ],
-        "roots": "/mnt/recovery /mnt/rom /tmp",
+        "patterns": _recovery_artifact_patterns(),
+        "roots": f"{MOUNT_POINTS['recovery']} {MOUNT_POINTS['rom']} /tmp",
         "path_filter": "-path '*/out/target/product/*'",
         "name_filter": "",
     }
@@ -51,7 +61,7 @@ def prompt_recovery_device(recovery_label: str, recovery_key: str) -> str:
             index[str(num)] = code
             num += 1
 
-        print(f"   {GREEN}{num}){NC} {YELLOW}All Specific Variants sequentially{NC}")
+        print(f"   {GREEN}{num}){NC} {YELLOW}All Devices sequentially{NC}")
         index[str(num)] = "all"
         print(f"\n   {CYAN}0){NC} Back")
         print(f"   {RED}q){NC} Quit")
@@ -68,7 +78,9 @@ def prompt_recovery_device(recovery_label: str, recovery_key: str) -> str:
 
 
 def _run_recovery_build(vm: dict, name: str, label: str, device: str) -> None:
-    variant = prompt_build_variant(default="eng")
+    recovery_data = load_config("recovery")
+    recovery_cfg = recovery_data.get(name) or next(iter(recovery_data.values()), {})
+    variant = prompt_build_variant(default=recovery_cfg["default_variant"])
     if not variant:
         return
     opts = prompt_build_options()
@@ -93,34 +105,36 @@ def _run_recovery_build(vm: dict, name: str, label: str, device: str) -> None:
 
 def submenu_recovery_builds(vm: dict) -> None:
     rec_cfg = load_config("recovery")
-    ofrp_name = rec_cfg.get("ofrp", {}).get("name", "OrangeFox")
-    twrp_name = rec_cfg.get("twrp", {}).get("name", "TWRP")
+    recoveries = list(rec_cfg.items())
+    if not recoveries:
+        raise ValueError("No recovery configurations found.")
 
     while True:
         clear_screen()
         print_header("RECOVERY BUILDS MENU")
         print(" Choose Recovery Project:\n")
-        print(f"   {GREEN}1){NC} {ofrp_name} Recovery")
-        print(f"   {GREEN}2){NC} {twrp_name} Recovery")
-        print(f"   {MAGENTA}3){NC} Batch Sequential ({ofrp_name} + {twrp_name})")
+        for number, (recovery_key, config) in enumerate(recoveries, start=1):
+            print(f"   {GREEN}{number}){NC} {config['name']}")
+        batch_number = len(recoveries) + 1
+        recovery_names = " + ".join(config["name"] for _, config in recoveries)
+        print(f"   {GREEN}{batch_number}){NC} Batch Sequential ({recovery_names})")
         print(f"\n   {CYAN}0){NC} Back\n   {RED}q){NC} Quit")
         print_divider()
 
-        choice = read_input(" Select option [0-3, q, default: 1]: ").strip().lower() or "1"
+        choice = read_input(f" Select option [0-{batch_number}, q, default: 1]: ").strip().lower() or "1"
         if choice == "0":
             return
-        if choice == "1":
-            dev = prompt_recovery_device(ofrp_name, "ofrp")
+        if choice.isdigit() and 1 <= int(choice) <= len(recoveries):
+            recovery_key, config = recoveries[int(choice) - 1]
+            recovery_name = config["name"]
+            dev = prompt_recovery_device(recovery_name, recovery_key)
             if dev:
-                _run_recovery_build(vm, "ofrp", f"{ofrp_name} ({dev})", dev)
-        elif choice == "2":
-            dev = prompt_recovery_device(twrp_name, "twrp")
+                _run_recovery_build(vm, recovery_key, f"{recovery_name} ({dev})", dev)
+        elif choice == str(batch_number):
+            first_key = recoveries[0][0]
+            dev = prompt_recovery_device(f"{recovery_names} Batch", first_key)
             if dev:
-                _run_recovery_build(vm, "twrp", f"{twrp_name} ({dev})", dev)
-        elif choice == "3":
-            dev = prompt_recovery_device(f"{ofrp_name} + {twrp_name} Batch", "ofrp")
-            if dev:
-                _run_recovery_build(vm, "all", f"{ofrp_name} + {twrp_name} Batch ({dev})", dev)
+                _run_recovery_build(vm, "all", f"{recovery_names} Batch ({dev})", dev)
         else:
             print(f"{RED}Invalid choice.{NC}")
             pause()
@@ -135,11 +149,16 @@ def runner_spec(
     **_extra,
 ) -> dict:
     resolved = resolve_build_disk(vm, "recovery")
-    rom_display = "All Recoveries" if name.strip().lower() == "all" else get_display_name("recovery", name.strip(), default=name.strip().upper())
+    recovery_data = load_config("recovery")
+    rom_display = (
+        " + ".join(cfg["name"] for cfg in recovery_data.values())
+        if name.strip().lower() == "all"
+        else get_display_name("recovery", name.strip(), default=name.strip().upper())
+    )
     return {
         "resolved": resolved,
         "branch": "recovery",
-        "target_label": f"{rom_display} Recovery",
+        "target_label": rom_display,
         "build_label": "RECOVERY",
         "win_label": f"{name}_{device}".lower(),
         "detail_label": f"{name.upper()} • {device.strip().upper()}",
@@ -152,7 +171,7 @@ def run_cli(vm: dict, add_upload_args, dispatch_options) -> None:
     recovery_data = load_config("recovery")
     default_flavor = next(iter(recovery_data), "")
     def_devs = list((recovery_data.get(default_flavor) or {}).get("devices", {}).keys())
-    default_dev = def_devs[0] if def_devs else (DEVICE_ORDER[0] if DEVICE_ORDER else "")
+    default_dev = def_devs[0] if def_devs else ""
 
     parser = argparse.ArgumentParser(prog="./gcp_menu.sh recovery")
     parser.add_argument("--flavor", "--recovery", default=default_flavor, help="Recovery flavor or all")
@@ -170,7 +189,7 @@ def run_cli(vm: dict, add_upload_args, dispatch_options) -> None:
     cfg = recovery_data.get(flavor, recovery_data.get(default_flavor, {}))
     if not cfg:
         sys.exit("No recovery configuration found.")
-    variant = args.type or os.environ.get("BUILD_VARIANT", "").strip().lower() or cfg.get("default_variant", "eng")
+    variant = args.type or os.environ.get("BUILD_VARIANT", "").strip().lower() or cfg["default_variant"]
 
     dispatch_build(
         vm=vm, target_type="recovery", name=flavor, device=args.dev,

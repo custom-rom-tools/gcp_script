@@ -12,8 +12,8 @@ from cli.infra.disk import MOUNT_POINTS, mount_all_build_disks, resolve_build_di
 from cli.infra.runner import check_build_slot, dispatch_build
 from cli.infra.ssh import vm_exec
 from cli.ui.prompts import (
-    BOLD, CYAN, DIM, GREEN, MAGENTA, NC, RED, YELLOW,
-    clear_screen, ordered_device_items, pause, print_divider, print_header,
+    BOLD, CYAN, DIM, GREEN, NC, RED, YELLOW,
+    clear_screen, ordered_device_items, pause, print_divider, print_header, print_menu_footer,
     prompt_build_options, prompt_build_variant, read_input, device_label,
 )
 from shared.config import build_alias_map, env_truthy, get_display_name, load_config, load_rom_options, resolve_entry
@@ -25,7 +25,9 @@ DOWNLOAD_SPECS = {
     "rom": {
         "label": "ROM ZIPs",
         "patterns": ["*.zip", "*sha256*", "*md5*", "*json"],
-        "roots": "/mnt/rom /mnt/recovery /mnt/kernel /mnt/linux /mnt/port_rom /tmp",
+        "roots": " ".join(
+            MOUNT_POINTS[target] for target in ("rom", "recovery", "kernel", "linux", "port_rom")
+        ) + " /tmp",
         "path_filter": "-path '*/out/target/product/*'",
         "name_filter": "-not -iname '*target_files*' -not -iname '*symbols*' -not -iname 'ota*'",
     }
@@ -86,14 +88,14 @@ def prompt_rom_device(
         reupload_choice = ""
         if show_kernel_option:
             print()
-            print(f"   {MAGENTA}{num}){NC} {BOLD}Build Kernel Only (bootimage + dtboimage from {rom_label} source){NC}")
+            print(f"   {GREEN}{num}){NC} {BOLD}Build Kernel Only (bootimage + dtboimage from {rom_label} source){NC}")
             kernel_choice = str(num)
             index[kernel_choice] = ("__kernel__", True)
             num += 1
 
         if show_reupload_option:
             print()
-            print(f"   {CYAN}{num}){NC} {BOLD}Re-upload existing artifact (skip build){NC}")
+            print(f"   {GREEN}{num}){NC} {BOLD}Re-upload existing artifact (skip build){NC}")
             reupload_choice = str(num)
             index[reupload_choice] = ("__reupload__", True)
             num += 1
@@ -161,7 +163,9 @@ def _run_rom_build(vm: dict, rom_key: str, label: str, version: str) -> None:
                 if result == "back":
                     continue  # Re-show the device menu
             return
-        variant = prompt_build_variant(default="userdebug")
+        variant = prompt_build_variant(
+            default=load_config("rom")[rom_key]["default_variant"]
+        )
         if not variant:
             return
         opts = prompt_build_options()
@@ -206,7 +210,7 @@ def _workspace_upload_subdir(workspace: str, version: str = "") -> tuple[str, st
     """Find the config and upload subdir for the workspace that produced an artifact.
 
     A shared disk can be mounted at a different path than the one used for its
-    original build (for example the general disk mounted at ``/mnt/port_rom`` while
+    original build (for example the general disk mounted at the configured Port ROM path while
     holding ROM workspaces). Looking up the workspace across every target config is
     therefore more reliable than trusting the mount prefix alone.
     """
@@ -228,11 +232,10 @@ def _workspace_upload_subdir(workspace: str, version: str = "") -> tuple[str, st
                 if versions else [("", cfg)]
             )
             for ver, sub in entries:
-                if Path(str(sub.get("work_dir", ""))).name != workspace:
+                work_dir = cfg.get("work_dir") or sub.get("work_dir", "")
+                if Path(str(work_dir)).name != workspace:
                     continue
-                subdir = str(
-                    sub.get("upload_subdir_suffix") or sub.get("upload_subdir") or ""
-                ).strip("/")
+                subdir = str(sub.get("upload_subdir") or "").strip("/")
                 if subdir:
                     matches.append((cfg_name, subdir, ver))
 
@@ -278,11 +281,6 @@ def _run_reupload(vm: dict, rom_key: str = "", version: str = "") -> str | None:
 
     Returns ``"back"`` to re-open the previous menu, or ``None`` when finished.
     """
-    clear_screen()
-    print_divider()
-    print(f"{BOLD}{'RE-UPLOAD EXISTING ARTIFACT'.center(65)}{NC}")
-    print_divider()
-
     # 1. Prompt for device
     dev, _ = prompt_rom_device(
         "Re-upload", rom_key, str(version or ""),
@@ -321,6 +319,15 @@ def _run_reupload(vm: dict, rom_key: str = "", version: str = "") -> str | None:
         f"fi; done"
     )
     res = vm_exec(vm, list_cmd, check=False, timeout=30)
+    if res.returncode != 0:
+        clear_screen()
+        print_header("RE-UPLOAD EXISTING ARTIFACT", vm["instance"])
+        print(f"{RED}>>> Could not scan the VM for build artifacts.{NC}")
+        details = (res.stderr or res.stdout or "").strip()
+        if details:
+            print(f"    {details}")
+        pause()
+        return "back"
     output = (res.stdout or "").strip()
 
     files: list[tuple[str, int, str, float]] = []  # (name, size_bytes, full_path, mtime)
@@ -341,6 +348,8 @@ def _run_reupload(vm: dict, rom_key: str = "", version: str = "") -> str | None:
         files.append((Path(full_path).name, size_bytes, full_path, mtime))
 
     if not files:
+        clear_screen()
+        print_header("RE-UPLOAD EXISTING ARTIFACT", vm["instance"])
         print(f"\n{RED}>>> No uploadable artifacts found for {dev} on the VM.{NC}")
         searched = ", ".join(mount_roots)
         print(f"    Searched: {{{searched}}}/*/out/target/product/{dev}/ and */out/kernel/")
@@ -353,6 +362,9 @@ def _run_reupload(vm: dict, rom_key: str = "", version: str = "") -> str | None:
 
     # 4. Display numbered file list
     mount_kinds = {entry["mount_point"].rstrip("/") + "/": entry["kind"] for entry in mounted}
+    clear_screen()
+    print_header("RE-UPLOAD EXISTING ARTIFACT", vm["instance"])
+    print(f" Select an existing artifact for {dev}:\n")
     print(f"\n{BOLD}Found artifacts for {dev}:{NC}")
     for i, (name, size, full_path, _mtime) in enumerate(files, 1):
         mount_tag = next(
@@ -360,9 +372,9 @@ def _run_reupload(vm: dict, rom_key: str = "", version: str = "") -> str | None:
             "rom",
         )
         print(f"   {GREEN}{i}){NC} {name} ({size / (1024 * 1024):.2f} MB) [{mount_tag}]")
-    print(f"   {CYAN}0){NC} Back")
+    print_menu_footer()
 
-    choice = read_input(f"\n Select file to upload [0-{len(files)}]: ").strip()
+    choice = read_input(f"\n Select file to upload [0-{len(files)}, default: 0]: ").strip() or "0"
     if choice == "0":
         return "back"
     try:
@@ -380,7 +392,12 @@ def _run_reupload(vm: dict, rom_key: str = "", version: str = "") -> str | None:
 
     # 5. Derive destination from the VM mount path (editable for custom releases)
     remote_subdir = _reupload_remote_subdir(selected_path, dev, str(version or ""))
-    dest_input = read_input(f" Destination folder [{remote_subdir}]: ").strip()
+    clear_screen()
+    print_header("RE-UPLOAD DESTINATION & PROVIDERS", vm["instance"])
+    print(f" Artifact    : {selected_name}")
+    print(f" Device      : {dev}")
+    print(f" Destination : {remote_subdir}\n")
+    dest_input = read_input(f" Destination folder [default: {remote_subdir}]: ").strip()
     if dest_input:
         remote_subdir = dest_input.strip("/")
 
@@ -388,13 +405,24 @@ def _run_reupload(vm: dict, rom_key: str = "", version: str = "") -> str | None:
     sf_default = env_truthy("DEFAULT_SF_UPLOAD", False)
     gofile_default = env_truthy("DEFAULT_GOFILE_UPLOAD", True)
     print(f"\n{BOLD}Upload options for {selected_name} ({selected_size / (1024 * 1024):.2f} MB):{NC}")
-    print(f"    Destination: {remote_subdir}")
-    sf_prompt = "Y/n" if sf_default else "y/N"
-    gf_prompt = "Y/n" if gofile_default else "y/N"
-    sf_input = read_input(f" Upload to SourceForge? ({sf_prompt}): ").strip().lower()
-    gofile_input = read_input(f" Upload to Gofile.io? ({gf_prompt}): ").strip().lower()
-    sf_upload = sf_default if not sf_input else sf_input == "y"
-    gofile_upload = gofile_default if not gofile_input else gofile_input == "y"
+
+    def ask_provider(provider: str, default: bool) -> bool:
+        default_label = "Y" if default else "N"
+        prompt = f" Upload to {provider}? [Y/n, default: Y]: " if default else (
+            f" Upload to {provider}? [y/N, default: N]: "
+        )
+        while True:
+            answer = read_input(prompt).strip().lower()
+            if not answer:
+                return default
+            if answer in ("y", "yes"):
+                return True
+            if answer in ("n", "no"):
+                return False
+            print(f"{RED}Enter y or n (default: {default_label}).{NC}")
+
+    sf_upload = ask_provider("SourceForge", sf_default)
+    gofile_upload = ask_provider("Gofile.io", gofile_default)
 
     if not sf_upload and not gofile_upload:
         print(f"\n{YELLOW}>>> No upload targets selected. Aborting.{NC}")
@@ -407,9 +435,9 @@ def _run_reupload(vm: dict, rom_key: str = "", version: str = "") -> str | None:
         vm,
         target_type="rom",
         name="",
-        version=str(version or "16"),
+        version=str(version or ""),
         device=dev,
-        variant="userdebug",
+        variant=load_config("rom")[rom_key]["default_variant"],
         sf_upload=sf_upload,
         gofile_upload=gofile_upload,
         auto_shutdown=False,
@@ -453,7 +481,9 @@ def _run_batch_rom_build(vm: dict, version: str, available_roms: list[tuple[str,
     dev, _ = prompt_rom_device(f"Batch ({len(chosen)} ROMs) A{version}", version=version)
     if not dev:
         return
-    variant = prompt_build_variant(default="userdebug")
+    variant = prompt_build_variant(
+        default=load_config("rom")[chosen[0][0]]["default_variant"]
+    )
     if not variant:
         return
     opts = prompt_build_options(default_shutdown=True)
@@ -476,8 +506,15 @@ def _run_batch_rom_build(vm: dict, version: str, available_roms: list[tuple[str,
     pause()
 
 
-def submenu_android_builds(vm: dict, version: str = "16") -> None:
+def submenu_android_builds(vm: dict, version: str = "") -> None:
     """Display ROM options for the chosen Android version."""
+    if not version:
+        version = next(
+            (str(ver) for _, _, cfg in load_rom_options() for ver in cfg.get("versions", {})),
+            "",
+        )
+    if not version:
+        raise ValueError("No Android ROM versions are configured.")
     while True:
         rom_entries = [
             (key, name, cfg)
@@ -492,7 +529,7 @@ def submenu_android_builds(vm: dict, version: str = "16") -> None:
             print(f"   {GREEN}{idx}){NC} {name}")
         batch_num = len(rom_entries) + 1
         print()
-        print(f"   {MAGENTA}{batch_num}){NC} {YELLOW}Custom / All ROMs Batch (Auto-Clean, Multi-ROM){NC}")
+        print(f"   {GREEN}{batch_num}){NC} {YELLOW}Custom / All ROMs Batch (Auto-Clean, Multi-ROM){NC}")
         print(f"\n   {CYAN}0){NC} Back\n   {RED}q){NC} Quit")
         print_divider()
 
@@ -552,7 +589,7 @@ def run_cli(vm: dict, add_upload_args, dispatch_options) -> None:
     rom_data = load_config("rom")
     default_rom = next(iter(rom_data), "")
     def_versions = list(rom_data.get(default_rom, {}).get("versions", {}).keys())
-    default_ver = def_versions[0] if def_versions else "16"
+    default_ver = def_versions[0] if def_versions else ""
 
     parser = argparse.ArgumentParser(prog="./gcp_menu.sh build")
     parser.add_argument("--rom", default=default_rom, help="ROM key, comma-separated list, or all")
@@ -575,7 +612,10 @@ def run_cli(vm: dict, add_upload_args, dispatch_options) -> None:
         versions = rom_cfg.get("versions", {})
         if str(args.ver) not in versions:
             sys.exit(f"Unknown version '{args.ver}' for {rom_key}. Choose from: {', '.join(versions)}")
-    variant = args.type or os.environ.get("BUILD_VARIANT", "").strip().lower() or rom_cfg.get("default_variant", "userdebug")
+    variant_cfg = rom_cfg or next(iter(rom_data.values()), {})
+    if not variant_cfg:
+        sys.exit("No ROM configurations found.")
+    variant = args.type or os.environ.get("BUILD_VARIANT", "").strip().lower() or variant_cfg["default_variant"]
 
     dispatch_build(
         vm=vm, target_type="rom", name=rom_key, version=str(args.ver),

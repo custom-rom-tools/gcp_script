@@ -1,4 +1,4 @@
-"""Checksum generation, TWRP version detection, and GCP metadata persistence."""
+"""Checksum generation, recovery version detection, and GCP metadata persistence."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ import time
 import urllib.request
 from pathlib import Path
 
-from shared.config import get_configured_workspaces as _shared_workspaces
+from shared.config import get_build_defaults, get_configured_workspaces as _shared_workspaces, load_config
 
 _COMPANION_SUFFIXES = {".sha256sum", ".sha256", ".md5sum", ".md5", ".json", ".txt"}
 
@@ -27,7 +27,11 @@ def get_workspace_roots() -> list[Path]:
     for ws in sorted(_shared_workspaces()):
         add(Path(ws))
 
-    for mount_root in (Path("/mnt/kernel"), Path("/mnt/rom"), Path("/mnt/recovery"), Path("/mnt/linux"), Path("/mnt/port_rom")):
+    mount_roots = (
+        Path(get_build_defaults(target)["disk_mount"])
+        for target in ("kernel", "rom", "recovery", "linux", "port_rom")
+    )
+    for mount_root in mount_roots:
         if mount_root.is_dir():
             try:
                 for sub in sorted(mount_root.iterdir()):
@@ -40,15 +44,19 @@ def get_workspace_roots() -> list[Path]:
     return paths
 
 
-def detect_twrp_version(
+def detect_recovery_version(
     work_dir: Path | None = None,
     out_dir: Path | None = None,
+    recovery_config: dict | None = None,
 ) -> str:
-    """Detect TWRP version dynamically from recovery source or ramdisk props."""
+    """Detect a configured recovery version from source headers or ramdisk properties."""
+    recovery_configs = load_config("recovery")
+    configs = [recovery_config] if recovery_config else list(recovery_configs.values())
+    detection_configs = [cfg for cfg in configs if cfg.get("version_detection")]
     search_bases: list[Path] = []
     if work_dir:
         search_bases.append(work_dir)
-    search_bases.extend([Path("."), *get_workspace_roots(), Path.home() / "twrp"])
+    search_bases.extend([Path("."), *get_workspace_roots()])
 
     seen_bases: set[Path] = set()
     for base in search_bases:
@@ -56,42 +64,53 @@ def detect_twrp_version(
             continue
         seen_bases.add(base)
 
-        for rel in ("bootable/recovery/variables.h", "bootable/recovery-twrp/variables.h"):
-            vh = base / rel
-            if not vh.is_file():
+        for cfg in detection_configs:
+            detection = cfg.get("version_detection") or {}
+            if not detection:
                 continue
-            try:
-                for line in vh.read_text(errors="ignore").splitlines():
-                    if "TW_MAIN_VERSION_STR" in line and "#define" in line:
-                        m = re.search(r'"([^"]+)"', line)
-                        if m:
-                            vm = re.search(r"([0-9]+\.[0-9]+(?:\.[0-9]+)?)", m.group(1))
-                            if vm:
-                                return vm.group(1)
-            except OSError:
-                pass
+            for rel in detection.get("header_paths", []):
+                header = base / rel
+                if not header.is_file():
+                    continue
+                try:
+                    for line in header.read_text(errors="ignore").splitlines():
+                        if detection["macro"] in line and "#define" in line:
+                            match = re.search(r'"([^"]+)"', line)
+                            if match:
+                                version = re.search(r"([0-9]+\.[0-9]+(?:\.[0-9]+)?)", match.group(1))
+                                if version:
+                                    return version.group(1)
+                except OSError:
+                    pass
 
-        prop_candidates: list[Path] = []
-        if out_dir and base == work_dir:
-            prop_candidates.extend([
-                out_dir / "recovery" / "root" / "prop.default",
-                out_dir / "recovery" / "root" / "default.prop",
-            ])
-        prop_candidates.extend(base.glob("out/target/product/*/recovery/root/*prop*"))
+            prop_candidates: list[Path] = []
+            if out_dir and base == work_dir:
+                prop_candidates.extend(out_dir / rel for rel in detection.get("property_paths", []))
+            property_glob = detection.get("property_glob")
+            if property_glob:
+                prop_candidates.extend(base.glob(property_glob))
 
-        for prop in prop_candidates:
-            if not prop.is_file():
-                continue
-            try:
-                for line in prop.read_text(errors="ignore").splitlines():
-                    if line.startswith("ro.twrp.version="):
-                        vm = re.search(r"([0-9]+\.[0-9]+(?:\.[0-9]+)?)", line.split("=", 1)[1])
-                        if vm:
-                            return vm.group(1)
-            except OSError:
-                pass
+            for prop in prop_candidates:
+                if not prop.is_file():
+                    continue
+                try:
+                    for line in prop.read_text(errors="ignore").splitlines():
+                        if line.startswith(f"{detection['property']}="):
+                            version = re.search(r"([0-9]+\.[0-9]+(?:\.[0-9]+)?)", line.split("=", 1)[1])
+                            if version:
+                                return version.group(1)
+                except OSError:
+                    pass
 
-    return "3.7.1"
+    for cfg in detection_configs:
+        if cfg.get("artifact_version_fallback"):
+            return str(cfg["artifact_version_fallback"])
+    return ""
+
+
+def detect_twrp_version(work_dir: Path | None = None, out_dir: Path | None = None) -> str:
+    """Backward-compatible alias for :func:`detect_recovery_version`."""
+    return detect_recovery_version(work_dir, out_dir)
 
 
 def _write_hash_companion(file_path: Path, algorithm: str, suffix: str) -> Path | None:
@@ -246,11 +265,8 @@ def record_links(entries: list[tuple[str, str, str]], remote_subdir: str) -> Non
         print(f">>> [WARN] Failed to write {vm_log}: {exc}")
 
     for extra_dest in (
-        Path("/mnt/rom/.upload_links.log"),
-        Path("/mnt/recovery/.upload_links.log"),
-        Path("/mnt/kernel/.upload_links.log"),
-        Path("/mnt/linux/.upload_links.log"),
-        Path("/mnt/port_rom/.upload_links.log"),
+        *(Path(get_build_defaults(target)["disk_mount"]) / ".upload_links.log"
+          for target in ("rom", "recovery", "kernel", "linux", "port_rom")),
         Path("/tmp/.upload_links.log"),
     ):
         try:

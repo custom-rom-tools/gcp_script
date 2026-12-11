@@ -3,12 +3,18 @@
 from __future__ import annotations
 
 import re
+import shlex
 import tempfile
 from pathlib import Path
 
 from cli.infra.ssh import is_vm_running, vm_exec
+from shared.config import get_build_defaults
 
 LOCAL_LINKS_FILE = Path.home() / ".gcp_upload_links.log"
+BUILD_MOUNTS = tuple(
+    get_build_defaults(target)["disk_mount"].rstrip("/")
+    for target in ("rom", "recovery", "kernel", "linux", "port_rom")
+)
 
 
 def dedupe_links(raw_lines: list[str]) -> list[str]:
@@ -78,10 +84,9 @@ def sync_links_from_vm(vm: dict) -> list[str]:
 
     vm_lines: list[str] = []
     if is_vm_running(vm):
+        link_paths = " ".join(shlex.quote(f"{mount}/.upload_links.log") for mount in BUILD_MOUNTS)
         cmd = (
-            "for f in ~/.upload_links.log /mnt/rom/.upload_links.log "
-            "/mnt/recovery/.upload_links.log /mnt/kernel/.upload_links.log "
-            "/mnt/linux/.upload_links.log /mnt/port_rom/.upload_links.log /tmp/.upload_links.log; do "
+            f"for f in ~/.upload_links.log {link_paths} /tmp/.upload_links.log; do "
             "  [ -s \"$f\" ] && cat \"$f\"; "
             "done 2>/dev/null"
         )
@@ -101,9 +106,10 @@ def sync_links_from_vm(vm: dict) -> list[str]:
         payload = "\n".join(deduped_oldest_first) + "\n"
         import base64
         b64 = base64.b64encode(payload.encode("utf-8")).decode("ascii")
+        mount_dirs = " ".join(shlex.quote(mount) for mount in BUILD_MOUNTS)
         update_cmd = (
             f"printf '%s' '{b64}' | base64 -d > ~/.upload_links.log; "
-            "for d in /mnt/rom /mnt/recovery /mnt/kernel /mnt/linux /mnt/port_rom /tmp; do "
+            f"for d in {mount_dirs} /tmp; do "
             "  [ -d \"$d\" ] && [ -w \"$d\" ] && cp -f ~/.upload_links.log \"$d/.upload_links.log\" 2>/dev/null || true; "
             "done"
         )

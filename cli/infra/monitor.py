@@ -10,9 +10,24 @@ from pathlib import Path
 
 from cli.infra.gcloud import run_gcloud
 from cli.infra.ssh import VM_SHUTDOWN_STATES, get_vm_state, is_mac_screen_locked, is_vm_running, reset_ssh_control_sockets, vm_exec, vm_exec_tty, wait_for_ssh_reconnect, wait_while_mac_locked
+from shared.config import get_build_defaults, load_config
 
-STATUS_PATHS = "/mnt/rom/build.status /mnt/recovery/build.status /mnt/kernel/build.status /mnt/linux/build.status /mnt/port_rom/build.status /tmp/build.status"
-LOG_PATHS = "/mnt/rom/build.log /mnt/recovery/build.log /mnt/kernel/build.log /mnt/linux/build.log /mnt/port_rom/build.log /tmp/build.log"
+BUILD_MOUNTS = {
+    target: get_build_defaults(target)["disk_mount"].rstrip("/")
+    for target in ("rom", "recovery", "kernel", "linux", "port_rom")
+}
+STATUS_PATHS = " ".join(f"{mount}/build.status" for mount in BUILD_MOUNTS.values()) + " /tmp/build.status"
+LOG_PATHS = " ".join(f"{mount}/build.log" for mount in BUILD_MOUNTS.values()) + " /tmp/build.log"
+_DISK_CONFIG = load_config("vm_preset")["disks"]
+_ROM_DISK_DEVICES = " ".join(
+    shlex.quote(f"/dev/disk/by-id/google-{_DISK_CONFIG[key]['device_name']}")
+    for key in ("rom", "general")
+)
+_MOUNT_CHECKS = " && ".join(
+    f"! mountpoint -q {shlex.quote(mount)}"
+    for mount in BUILD_MOUNTS.values()
+)
+_ROM_MOUNT = shlex.quote(BUILD_MOUNTS["rom"])
 
 _STATUS_SCRIPT = r"""
 _newest_file() {
@@ -162,9 +177,9 @@ def collect_build_status(vm: dict) -> dict:
 
 def get_active_log_path(vm: dict) -> str:
     script = (
-        'if ! mountpoint -q /mnt/rom && ! mountpoint -q /mnt/recovery && ! mountpoint -q /mnt/kernel && ! mountpoint -q /mnt/linux && ! mountpoint -q /mnt/port_rom; then '
-        'for d in /dev/disk/by-id/google-rom-disk /dev/disk/by-id/google-rom-general /dev/disk/by-id/google-rom-* /dev/sdb; do '
-        'if [ -b "$d" ]; then mkdir -p /mnt/rom; sudo mount -o discard,defaults,noatime,nofail "$d" /mnt/rom 2>/dev/null || true; '
+        f"if {_MOUNT_CHECKS}; then "
+        f"for d in {_ROM_DISK_DEVICES} /dev/sdb; do "
+        f'if [ -b "$d" ]; then mkdir -p {_ROM_MOUNT}; sudo mount -o discard,defaults,noatime,nofail "$d" {_ROM_MOUNT} 2>/dev/null || true; '
         'break; fi; done; fi; '
         f"S=$(ls -t {STATUS_PATHS} 2>/dev/null | head -n 1); "
         '[ -n "$S" ] && [ -f "$(dirname "$S")/build.log" ] && { echo "$(dirname "$S")/build.log"; exit 0; }; '
@@ -178,16 +193,18 @@ def get_active_log_path(vm: dict) -> str:
 def list_available_build_logs(vm: dict) -> list[dict]:
     if not is_vm_running(vm):
         return []
+    build_log_paths = " ".join(
+        shlex.quote(f"{mount}/{filename}")
+        for mount in BUILD_MOUNTS.values()
+        for filename in ("build.log", "build.log.failed")
+    )
+    previous_rom_log = shlex.quote(f"{BUILD_MOUNTS['rom']}/build.log.prev")
     script = (
-        'if ! mountpoint -q /mnt/rom && ! mountpoint -q /mnt/recovery && ! mountpoint -q /mnt/kernel && ! mountpoint -q /mnt/linux && ! mountpoint -q /mnt/port_rom; then '
-        'for d in /dev/disk/by-id/google-rom-disk /dev/disk/by-id/google-rom-general /dev/disk/by-id/google-rom-* /dev/sdb; do '
-        'if [ -b "$d" ]; then mkdir -p /mnt/rom; sudo mount -o discard,defaults,noatime,nofail "$d" /mnt/rom 2>/dev/null || true; '
+        f"if {_MOUNT_CHECKS}; then "
+        f"for d in {_ROM_DISK_DEVICES} /dev/sdb; do "
+        f'if [ -b "$d" ]; then mkdir -p {_ROM_MOUNT}; sudo mount -o discard,defaults,noatime,nofail "$d" {_ROM_MOUNT} 2>/dev/null || true; '
         'break; fi; done; fi; '
-        'for p in /mnt/rom/build.log /mnt/rom/build.log.failed /mnt/rom/build.log.prev '
-        '/mnt/recovery/build.log /mnt/recovery/build.log.failed '
-        '/mnt/kernel/build.log /mnt/kernel/build.log.failed '
-        '/mnt/linux/build.log /mnt/linux/build.log.failed '
-        '/mnt/port_rom/build.log /mnt/port_rom/build.log.failed '
+        f"for p in {build_log_paths} {previous_rom_log} "
         '/tmp/build.log /mnt/*/logs/*.log /mnt/*/*/logs/*.log /tmp/build_failed_*.log; do '
         '[ -f "$p" ] && stat -c "%Y|%s|%n" "$p" 2>/dev/null; '
         'done | sort -rn -t"|" -k1,1 | awk -F"|" \'!seen[$3]++ {printf "%s|%s|%s\\n", $1, $2, $3}\' | head -n 25'

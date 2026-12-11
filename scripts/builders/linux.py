@@ -1,4 +1,4 @@
-"""Linux Mobile OS builder (Ubuntu Touch / Halium 11.0 & Sailfish OS / Hybris 18.1)."""
+"""Linux mobile OS builder."""
 
 from __future__ import annotations
 
@@ -26,8 +26,6 @@ from builders.common import (
 )
 
 LINUX_IMAGES = (
-    "halium-boot.img",
-    "hybris-boot.img",
     "boot.img",
     "dtbo.img",
     "system.img",
@@ -40,7 +38,7 @@ LINUX_IMAGES = (
 def linux_lunch_targets(linux_cfg: dict, device: str, variant: str) -> list[str]:
     """Expand configured lunch targets for a Linux Mobile device and variant."""
     dev_cfg = linux_cfg.get("devices", {}).get(device, {})
-    templates = list(dev_cfg.get("lunch") or linux_cfg.get("lunch_targets") or ["lineage_{device}-{variant}"])
+    templates = list(dev_cfg.get("lunch") or linux_cfg["lunch_targets"])
     targets: list[str] = []
     for tpl in templates:
         expanded = str(tpl)
@@ -69,34 +67,33 @@ def dry_run_linux(linux_cfg: dict, linux_key: str, devices: list[str], variant: 
         print(f"  - {device}: lunch={lunches} | Upload -> {device.upper()}/{linux_cfg['upload_subdir']}")
 
 
-def _apply_hybris_patches(work_dir: Path, linux_cfg: dict) -> None:
-    """Run Halium/Hybris tree patches idempotently when provided by the manifest."""
-    if not linux_cfg.get("hybris_patches_apply", True):
+def _apply_linux_patches(work_dir: Path, linux_cfg: dict) -> None:
+    """Run configured Linux tree patches when provided by the manifest."""
+    patch_script_path = linux_cfg.get("patch_script")
+    if not patch_script_path:
         return
-    patch_script = work_dir / "hybris-patches" / "apply-patches.sh"
+    patch_script = work_dir / patch_script_path
     if not patch_script.is_file():
         return
     script_text = patch_script.read_text(encoding="utf-8", errors="ignore")
     cmd = f"bash {shlex.quote(str(patch_script))} --mb" if "--mb" in script_text else f"bash {shlex.quote(str(patch_script))}"
-    run_command(cmd, cwd=work_dir, label=">>> Applying hybris-patches")
+    run_command(cmd, cwd=work_dir, label=">>> Applying configured Linux patches")
 
 
 def _check_linux_kernel_config(work_dir: Path, linux_cfg: dict, device: str) -> None:
     """Run bundled kernel config verifier in non-fatal diagnostic mode if present."""
-    if not linux_cfg.get("check_kernel_config", True):
-        return
     dev_cfg = linux_cfg.get("devices", {}).get(device, {})
-    defconfig_rel = dev_cfg.get("kernel_config", "atoll_defconfig")
-    defconfig = work_dir / defconfig_rel if "/" in defconfig_rel else (
-        work_dir / "kernel" / "realme" / "sm7125" / "arch" / "arm64" / "configs" / defconfig_rel
+    defconfig_rel = dev_cfg.get("kernel_config")
+    if not defconfig_rel:
+        return
+    defconfig = work_dir / linux_cfg["kernel_config_path"].format(
+        vendor=linux_cfg["device_vendor"],
+        shared_device=linux_cfg["shared_device"],
+        config=defconfig_rel,
     )
     if not defconfig.is_file():
         return
-    for verifier_rel in (
-        "halium/halium-boot/check-kernel-config",
-        "hybris-boot/check-kernel-config",
-        "mer-kernel-check/mer_verify_kernel_config",
-    ):
+    for verifier_rel in linux_cfg.get("kernel_config_verifiers", []):
         verifier = work_dir / verifier_rel
         if verifier.is_file():
             cmd = f"{shlex.quote(str(verifier))} {shlex.quote(str(defconfig))}"
@@ -111,7 +108,7 @@ def _compile_linux(
     linux_cfg: dict,
     lunch_targets: list[str],
 ) -> None:
-    """Compile Android HAL and boot images for the selected Halium/Hybris Linux OS target."""
+    """Compile Android HAL and boot images for the selected Linux OS target."""
     nproc = os.cpu_count() or 16
     lunch_chain = " || ".join(f"lunch {shlex.quote(t)}" for t in lunch_targets)
     targets = list(linux_cfg.get("build_targets") or [])
@@ -141,9 +138,8 @@ def _compile_linux(
     for opt in linux_cfg.get("optional_targets") or []:
         if opt in targets:
             continue
-        if opt == "droidmedia" and not (work_dir / "external" / "droidmedia").is_dir():
-            continue
-        if opt == "libui_compat_layer" and not (work_dir / "external" / "libui_compat_layer").is_dir():
+        optional_path = linux_cfg.get("optional_target_paths", {}).get(opt)
+        if optional_path and not (work_dir / optional_path).is_dir():
             continue
         rc = run_command(
             shell_join([*env_cmds, f"m -j{nproc} {shlex.quote(opt)}"]),
@@ -172,13 +168,13 @@ def _package_linux_artifacts(work_dir: Path, linux_cfg: dict, device: str) -> Pa
 
     built_images = [
         out_dir / img_name
-        for img_name in LINUX_IMAGES
+        for img_name in (linux_cfg["boot_image"], *LINUX_IMAGES)
         if (out_dir / img_name).is_file() and (out_dir / img_name).stat().st_size > 0
     ]
-    if not any(p.name in ("halium-boot.img", "hybris-boot.img", "boot.img") for p in built_images):
-        raise RuntimeError("no boot image (halium-boot.img / hybris-boot.img / boot.img) was produced")
+    if not any(p.name in (linux_cfg["boot_image"], "boot.img") for p in built_images):
+        raise RuntimeError("no boot image was produced")
 
-    prefix = linux_cfg.get("archive_prefix") or linux_cfg.get("os_type", "linux").upper()
+    prefix = linux_cfg["archive_prefix"]
     stamp = time.strftime("%Y%m%d-%H%M")
     bundle_path = out_dir / f"{prefix}-{device.upper()}-{stamp}.zip"
 
@@ -189,8 +185,8 @@ def _package_linux_artifacts(work_dir: Path, linux_cfg: dict, device: str) -> Pa
             sha_lines.append(f"{_sha256_file(img)}  {img.name}")
             zf.write(img, arcname=img.name)
 
-        dev_tree = work_dir / "device" / "realme" / device
-        for meta_rel in ("halium/deviceinfo", "hybris/hadk.env"):
+        dev_tree = work_dir / "device" / linux_cfg["device_vendor"] / device
+        for meta_rel in linux_cfg.get("metadata_files", []):
             meta_path = dev_tree / meta_rel
             if meta_path.is_file():
                 zf.write(meta_path, arcname=f"{meta_path.parent.name}/{meta_path.name}")
@@ -210,7 +206,7 @@ def build_linux(
     batch_offset: int = 0,
     batch_total: int = 1,
 ) -> tuple[list[str], list[str]]:
-    """Sync, patch, compile, package, and upload a Halium or Hybris Linux Mobile OS build."""
+    """Sync, patch, compile, package, and upload a Linux mobile OS build."""
     work_dir = Path(linux_cfg["work_dir"])
     work_dir.mkdir(parents=True, exist_ok=True)
     os.chdir(work_dir)
@@ -240,16 +236,21 @@ def build_linux(
                 preset_stages=preset,
             ):
                 if dev_idx == 0:
-                    for rel in (".repo/local_manifests", "device/realme/sm7125", "device/realme/sm7125-common"):
+                    device_root = work_dir / "device" / linux_cfg["device_vendor"]
+                    for rel in (
+                        ".repo/local_manifests",
+                        f"device/{linux_cfg['device_vendor']}/{linux_cfg['shared_device']}",
+                        f"device/{linux_cfg['device_vendor']}/{linux_cfg['shared_common_device']}",
+                    ):
                         shutil.rmtree(work_dir / rel, ignore_errors=True)
-                    for path in work_dir.glob("device/realme/RMX*"):
-                        shutil.rmtree(path, ignore_errors=True)
+                    for configured_device in linux_cfg["devices"]:
+                        shutil.rmtree(device_root / configured_device, ignore_errors=True)
 
                     repo_init(work_dir, linux_cfg["base_manifest_url"], linux_cfg["base_manifest_branch"], git_lfs=True)
                     clone_local_manifest(work_dir, linux_cfg["device_manifest_url"], linux_cfg["device_manifest_branch"])
                     clean_sources(work_dir)
                     sync_sources(work_dir)
-                    _apply_hybris_patches(work_dir, linux_cfg)
+                    _apply_linux_patches(work_dir, linux_cfg)
                     invoke_helper("patch.py", ["--target", "linux", "--flavor", linux_key, "--dev", "all"], work_dir)
 
                 _check_linux_kernel_config(work_dir, linux_cfg, device)
@@ -309,7 +310,7 @@ def run_cli(args, sf_upload: bool, gofile_upload: bool) -> tuple[list[str], list
     for l_key in linux_keys:
         cfg = linux_data[l_key]
         devices = select_devices(cfg.get("devices", {}), args.dev)
-        variant = args.variant or os.environ.get("BUILD_VARIANT") or cfg.get("default_variant", "userdebug")
+        variant = args.variant or os.environ.get("BUILD_VARIANT") or cfg["default_variant"]
         plan.append((l_key, cfg, devices, variant))
 
     if args.dry_run:

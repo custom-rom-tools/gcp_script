@@ -59,20 +59,29 @@ def _http_get_text(url: str, *, headers: dict[str, str] | None = None, timeout: 
         return resp.read().decode("utf-8", errors="ignore")
 
 
-def _resolve_scheme_url(spec: str, fallback: str = "") -> tuple[str, str]:
+def _resolve_scheme_url(
+    spec: str, fallback: str = "", target_cfg: dict | None = None,
+) -> tuple[str, str]:
     """Resolve dynamic donor schemes (danielspringer://, xmfirmware://, pixelota://, lolinet://).
 
     Returns ``(download_url, cache_filename_hint)``.
     """
+    target_cfg = target_cfg or {}
+    android_version = str(target_cfg.get("android_version", "")).strip()
+    if spec.startswith(("danielspringer://", "xmfirmware://", "pixelota://", "lolinet://")) and not android_version:
+        raise ValueError(f"No Android version configured for donor source '{spec.split('://', 1)[0]}'.")
     if spec.startswith("danielspringer://"):
         model = spec.split("://", 1)[1].strip()
         try:
             payload = json.loads(_http_get_text(f"{_DANIELE_OTA_API}?model={urllib.parse.quote(model)}&latest=1"))
             rels = payload.get("releases") or []
-            a16 = [r for r in rels if "_16." in str(r.get("version", ""))] or rels
-            if not a16:
+            matching_releases = [
+                release for release in rels
+                if android_version and f"_{android_version}." in str(release.get("version", ""))
+            ] or rels
+            if not matching_releases:
                 raise RuntimeError(f"No releases returned by danielspringer API for {model}")
-            rel = a16[0]
+            rel = matching_releases[0]
             gate = rel["source_url"]
             ver_tag = re.sub(r"[^A-Za-z0-9._-]+", "_", str(rel.get("version") or model))
             opener = urllib.request.build_opener(_NoRedirectHandler)
@@ -102,34 +111,40 @@ def _resolve_scheme_url(spec: str, fallback: str = "") -> tuple[str, str]:
         codename = spec.split("://", 1)[1].strip()
         try:
             yml = _http_get_text(_XIAOMI_LATEST_YML, timeout=25)
-            matches = re.findall(rf"https://[^\s]+{re.escape(codename)}[^\s]*-16\.0-[^\s]+\.zip", yml)
+            version_pattern = rf"-{re.escape(android_version)}(?:\.0)?-"
+            matches = re.findall(rf"https://[^\s]+{re.escape(codename)}[^\s]*{version_pattern}[^\s]+\.zip", yml)
             if matches:
                 return matches[-1], ""
         except Exception as exc:
             print(f">>> [WARN] XiaomiFirmwareUpdater lookup failed ({exc}).", flush=True)
         if fallback:
             return fallback, ""
-        raise RuntimeError(f"Could not find Android 16 HyperOS build for '{codename}'.")
+        raise RuntimeError(f"Could not find a matching firmware build for '{codename}'.")
 
     if spec.startswith("pixelota://"):
         codename = spec.split("://", 1)[1].strip()
         try:
             html = _http_get_text(_PIXEL_OTA_INDEX, headers={"Cookie": "devsite_wall_acks=nexus-ota-tos"}, timeout=25)
             urls = re.findall(rf"https://dl\.google\.com/dl/android/aosp/{re.escape(codename)}-ota-[^\"<>]+\.zip", html)
-            a16 = [u for u in urls if any(k in u.lower() for k in ("-bp2a.", "-bp3a.", "-bp4a."))] or urls
-            if a16:
-                return a16[-1], ""
+            build_tags = [str(tag).lower() for tag in target_cfg.get("ota_build_tags", [])]
+            matching_urls = [
+                url for url in urls
+                if any(f"-{tag}." in url.lower() for tag in build_tags)
+            ] or urls
+            if matching_urls:
+                return matching_urls[-1], ""
         except Exception as exc:
             print(f">>> [WARN] Pixel OTA lookup failed ({exc}).", flush=True)
         if fallback:
             return fallback, ""
-        raise RuntimeError(f"Could not find Android 16 Pixel OTA URL for '{codename}'.")
+        raise RuntimeError(f"Could not find an OTA package for '{codename}'.")
 
     if spec.startswith("lolinet://"):
         rel_path = spec.split("://", 1)[1].strip("/")
         try:
             html = _http_get_text(f"{_LOLINET_BASE}/{rel_path}/", timeout=20)
-            zips = re.findall(r'href="([^"]+_16_[^"]+\.zip)"', html)
+            version_pattern = re.escape(android_version)
+            zips = re.findall(rf'href="([^"]+_{version_pattern}_[^"]+\.zip)"', html)
             if zips:
                 href = zips[-1]
                 full = href if href.startswith("http") else f"https://mirrors.lolinet.com{href}"
@@ -138,7 +153,7 @@ def _resolve_scheme_url(spec: str, fallback: str = "") -> tuple[str, str]:
             print(f">>> [WARN] lolinet index lookup failed ({exc}).", flush=True)
         if fallback:
             return fallback, ""
-        raise RuntimeError(f"Could not find Android 16 Moto package under '{rel_path}'.")
+        raise RuntimeError(f"Could not find a firmware package under '{rel_path}'.")
 
     return spec, ""
 
@@ -166,7 +181,7 @@ def _clone_git_donor(git_spec: str, donor_dir: Path) -> Path:
 
 
 def fetch_or_resolve_donor(donor_input: str, donor_dir: Path, oem_cfg: dict | None = None) -> Path:
-    """Resolve preset/URI/local path and download or clone the donor A16 package."""
+    """Resolve preset/URI/local path and download or clone the configured donor package."""
     donor_dir.mkdir(parents=True, exist_ok=True)
     spec, fallback, label = resolve_donor_preset(donor_input, oem_cfg or {})
     print(f">>> Donor target: {label}", flush=True)
@@ -174,7 +189,7 @@ def fetch_or_resolve_donor(donor_input: str, donor_dir: Path, oem_cfg: dict | No
     if spec.startswith("git+") or (spec.startswith(("http://", "https://")) and spec.rstrip("/").endswith(".git")):
         return _clone_git_donor(spec, donor_dir)
 
-    resolved_url, fname_hint = _resolve_scheme_url(spec, fallback=fallback)
+    resolved_url, fname_hint = _resolve_scheme_url(spec, fallback=fallback, target_cfg=oem_cfg)
 
     if resolved_url.startswith(("http://", "https://")):
         fname = fname_hint or resolved_url.split("?", 1)[0].rstrip("/").split("/")[-1] or f"donor_{int(time.time())}.zip"
@@ -198,7 +213,7 @@ def fetch_or_resolve_donor(donor_input: str, donor_dir: Path, oem_cfg: dict | No
         )
         return dest
 
-    for cand in (Path(resolved_url), Path("/mnt/port_rom/donors") / resolved_url, donor_dir / resolved_url):
+    for cand in (Path(resolved_url), donor_dir / resolved_url):
         if cand.exists():
             return cand
     raise FileNotFoundError(f"Donor ROM path not found on VM: {resolved_url}")

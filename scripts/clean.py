@@ -3,7 +3,7 @@
 Clean and reset script for Android ROM / Recovery source trees.
 - Kills orphaned git network processes from aborted syncs.
 - Cleans stale lock files (*.lock, index.lock, HEAD.lock) and 0-byte .git/index files.
-- Removes unmanaged/manual clones (e.g. kernel/realme/sm7125 cloned via git origin).
+- Removes unmanaged/manual clones under configured workspaces.
 - Resets dirty changes and detaches HEAD on repo-managed trees so repo sync succeeds.
 - NOTE: NEVER touches out/ (intermediate build objects are 100% preserved).
 """

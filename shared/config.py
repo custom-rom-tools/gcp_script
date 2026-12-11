@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import json
 import os
+from copy import deepcopy
 from pathlib import Path
 
 TARGET_CONFIGS = ("rom", "recovery", "kernel", "linux", "port_rom")
+BUILD_DEFAULT_KEYS = ("default_variant", "disk_mount", "disk_name")
 CONFIG_ALIASES = {
     "port-rom": "port_rom",
 }
@@ -84,7 +86,7 @@ def find_config_path(filename: str) -> Path:
 
 
 def load_config(name: str, use_cache: bool = True) -> dict:
-    """Load a JSON config file (e.g. 'rom', 'recovery', 'kernel', 'vm_preset')."""
+    """Load a catalog, expanding its root defaults into targets and versions."""
     fname = _canonical_config_filename(name)
     if use_cache and fname in _CONFIG_CACHE:
         cached_path, cached_data = _CONFIG_CACHE[fname]
@@ -93,9 +95,65 @@ def load_config(name: str, use_cache: bool = True) -> dict:
 
     path = find_config_path(fname)
     data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise TypeError(f"Configuration root must be an object: {path}")
+
+    defaults = data.pop("_defaults", {})
+    if not isinstance(defaults, dict):
+        raise TypeError(f"Configuration defaults must be an object: {path}")
+    if fname[:-5] in TARGET_CONFIGS:
+        missing = [key for key in BUILD_DEFAULT_KEYS if not defaults.get(key)]
+        if missing:
+            raise ValueError(f"Missing build defaults in {path}: {', '.join(missing)}")
+        for key, entry in data.items():
+            if not isinstance(entry, dict):
+                continue
+            overridden = [name for name in BUILD_DEFAULT_KEYS if name in entry]
+            versions = entry.get("versions")
+            if isinstance(versions, dict):
+                overridden.extend(
+                    f"{version}.{name}"
+                    for version, version_cfg in versions.items()
+                    if isinstance(version_cfg, dict)
+                    for name in BUILD_DEFAULT_KEYS
+                    if name in version_cfg
+                )
+            if overridden:
+                raise ValueError(
+                    f"Build defaults must only be declared in _defaults ({path}): "
+                    f"{key}.{', '.join(overridden)}"
+                )
+
+    for key, entry in list(data.items()):
+        if not isinstance(entry, dict):
+            continue
+        merged_entry = deepcopy(defaults)
+        merged_entry.update(entry)
+
+        versions = merged_entry.get("versions")
+        if isinstance(versions, dict):
+            for version, version_cfg in list(versions.items()):
+                if isinstance(version_cfg, dict):
+                    merged_version_cfg = deepcopy(defaults)
+                    merged_version_cfg.update(version_cfg)
+                    versions[version] = merged_version_cfg
+        data[key] = merged_entry
+
     if use_cache:
         _CONFIG_CACHE[fname] = (path, data)
     return data
+
+
+def get_build_defaults(name: str) -> dict:
+    """Return the catalog-wide build variant and storage defaults."""
+    fname = _canonical_config_filename(name)
+    if fname[:-5] not in TARGET_CONFIGS:
+        raise ValueError(f"Not a build target config: {name}")
+    data = load_config(name)
+    first = next(iter(data.values()), None)
+    if not isinstance(first, dict):
+        raise ValueError(f"No build targets found in {fname}")
+    return {key: first[key] for key in BUILD_DEFAULT_KEYS}
 
 
 def resolve_entry(data: dict, key: str, kind: str = "entry") -> str:
@@ -162,12 +220,12 @@ def get_work_folder(cfg_name: str, key: str, version: str | None = None) -> str 
     except Exception:
         return None
 
+    if entry.get("work_dir"):
+        return str(entry["work_dir"]).rstrip("/")
     if version and isinstance(entry.get("versions"), dict):
         ver_cfg = entry["versions"].get(str(version))
         if isinstance(ver_cfg, dict) and ver_cfg.get("work_dir"):
             return str(ver_cfg["work_dir"]).rstrip("/")
-    if entry.get("work_dir"):
-        return str(entry["work_dir"]).rstrip("/")
     return None
 
 

@@ -1,24 +1,33 @@
 {
+  "_defaults": {
+    "default_variant": "userdebug",
+    "disk_mount": "/mnt/linux",
+    "disk_name": "gcp-general-disk"
+  },
   "ubuntu": {
     "name": "Ubuntu Touch 24.04 (Halium 11.0)",
     "os_type": "halium",
-    "halium_version": "11.0",
-    "aliases": ["ubuntu-touch", "ut", "ubports", "halium", "halium11"],
-    "default_variant": "userdebug",
+    "boot_image": "halium-boot.img",
+    "metadata_files": ["halium/deviceinfo"],
+    "patch_script": "hybris-patches/apply-patches.sh",
+    "kernel_config_verifiers": [
+      "halium/halium-boot/check-kernel-config",
+      "mer-kernel-check/mer_verify_kernel_config"
+    ],
     "work_dir": "/mnt/linux/halium-11.0",
-    "disk_mount": "/mnt/linux",
-    "disk_name": "gcp-general-disk",
     "base_manifest_url": "https://github.com/Halium/android.git",
     "base_manifest_branch": "halium-11.0",
     "device_manifest_url": "https://github.com/realme-atoll/RMX2170-manifest.git",
     "device_manifest_branch": "halium/11.0",
+    "device_vendor": "realme",
+    "shared_device": "sm7125",
+    "shared_common_device": "sm7125-common",
+    "kernel_config_path": "kernel/{vendor}/{shared_device}/arch/arm64/configs/{config}",
     "upload_subdir": "Linux/UbuntuTouch-11.0",
     "archive_prefix": "UbuntuTouch-Halium11",
     "lunch_targets": ["halium_{device}-{variant}", "lineage_{device}-{variant}"],
     "build_targets": ["halium-boot", "dtboimage", "systemimage", "vendorimage", "odmimage"],
     "optional_targets": ["vbmetaimage"],
-    "hybris_patches_apply": true,
-    "check_kernel_config": true,
     "devices": {
       "RMX2170": {
         "name": "Realme 7 Pro",
@@ -30,23 +39,31 @@
   "sailfish": {
     "name": "Sailfish OS (Hybris 18.1)",
     "os_type": "hybris",
-    "hybris_version": "18.1",
-    "aliases": ["sfos", "sailfishos", "hybris", "hybris18", "hybris-18.1", "mer"],
-    "default_variant": "userdebug",
+    "boot_image": "hybris-boot.img",
+    "metadata_files": ["hybris/hadk.env"],
+    "patch_script": "hybris-patches/apply-patches.sh",
+    "kernel_config_verifiers": [
+      "hybris-boot/check-kernel-config",
+      "mer-kernel-check/mer_verify_kernel_config"
+    ],
     "work_dir": "/mnt/linux/hybris-18.1",
-    "disk_mount": "/mnt/linux",
-    "disk_name": "gcp-general-disk",
     "base_manifest_url": "https://github.com/mer-hybris/android.git",
     "base_manifest_branch": "hybris-18.1",
     "device_manifest_url": "https://github.com/realme-atoll/RMX2170-manifest.git",
     "device_manifest_branch": "hybris/18.1",
+    "device_vendor": "realme",
+    "shared_device": "sm7125",
+    "shared_common_device": "sm7125-common",
+    "kernel_config_path": "kernel/{vendor}/{shared_device}/arch/arm64/configs/{config}",
     "upload_subdir": "Linux/SailfishOS-18.1",
     "archive_prefix": "SailfishOS-Hybris18.1",
     "lunch_targets": ["lineage_{device}-{variant}"],
     "build_targets": ["hybris-hal", "hybris-boot", "dtboimage"],
     "optional_targets": ["systemimage", "vendorimage", "odmimage", "droidmedia", "libui_compat_layer"],
-    "hybris_patches_apply": true,
-    "check_kernel_config": true,
+    "optional_target_paths": {
+      "droidmedia": "external/droidmedia",
+      "libui_compat_layer": "external/libui_compat_layer"
+    },
     "devices": {
       "RMX2170": {
         "name": "Realme 7 Pro",

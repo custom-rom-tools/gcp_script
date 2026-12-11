@@ -13,7 +13,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterator
 
-from shared.config import env_truthy, find_repo_root, load_env_files
+from shared.config import env_truthy, find_repo_root, get_build_defaults, load_env_files
 
 REPO_ROOT = find_repo_root()
 SCRIPT_DIR = REPO_ROOT / "scripts"
@@ -356,11 +356,8 @@ def upload_artifacts(
 def get_recorded_upload_links() -> list[str]:
     candidate_paths = (
         Path.home() / ".upload_links.log",
-        Path("/mnt/rom/.upload_links.log"),
-        Path("/mnt/recovery/.upload_links.log"),
-        Path("/mnt/kernel/.upload_links.log"),
-        Path("/mnt/linux/.upload_links.log"),
-        Path("/mnt/port_rom/.upload_links.log"),
+        *(Path(get_build_defaults(target)["disk_mount"]) / ".upload_links.log"
+          for target in ("rom", "recovery", "kernel", "linux", "port_rom")),
         Path("/tmp/.upload_links.log"),
     )
     all_lines: list[str] = []

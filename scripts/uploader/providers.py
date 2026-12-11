@@ -11,6 +11,8 @@ import tempfile
 import time
 from pathlib import Path
 
+from shared.config import get_build_defaults
+
 SF_HOST = "frs.sourceforge.net"
 
 
@@ -39,7 +41,7 @@ def get_sf_key() -> Path | None:
         candidates.append(Path(env_key_path).expanduser())
     candidates.extend((
         Path.home() / ".ssh" / "sf_key",
-        Path("/mnt/rom/sf_key"),
+        Path(get_build_defaults("rom")["disk_mount"]) / "sf_key",
         Path("/tmp/sf_key"),
     ))
     for key_path in candidates:

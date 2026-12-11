@@ -1,18 +1,39 @@
 {
+  "_defaults": {
+    "default_variant": "eng",
+    "disk_mount": "/mnt/recovery",
+    "disk_name": "gcp-recovery-disk"
+  },
   "ofrp": {
     "name": "OrangeFox Recovery",
-    "aliases": ["orangefox", "fox"],
-    "default_variant": "eng",
+    "device_vendor": "realme",
+    "shared_device": "sm7125",
+    "artifact_release": "R12.0",
+    "archive_prefix": "OrangeFox",
+    "artifact_version_regex": "R\\d+\\.\\d+(?:\\.\\d+)?",
+    "artifact_name_template": "{prefix}-{version}-{timestamp}-Unofficial-{device}{suffix}",
     "base_manifest_url": "https://gitlab.com/OrangeFox/Manifest.git",
     "base_manifest_branch": "fox_16.0",
     "device_manifest_url": "https://github.com/realme-atoll/recovery-manifest",
     "device_manifest_branch": "ofrp",
     "build_target": "recoveryimage",
     "ofrp_release": "bp2a",
-    "lunch_pattern": "twrp_{device}-{ofrp_release}-{variant}",
+    "lunch_patterns": [
+      "twrp_{device}-{ofrp_release}-{variant}",
+      "twrp_{device}-trunk_staging-{variant}",
+      "twrp_{device}-{variant}"
+    ],
+    "build_environment": {
+      "FOX_USE_TWRP_RECOVERY_IMAGE_BUILDER": "1"
+    },
+    "dependencies": [
+      {
+        "directory": "device/qcom/common",
+        "url": "https://github.com/TeamWin/android_device_qcom_common.git",
+        "branch": "android-12.1"
+      }
+    ],
     "work_dir": "/mnt/recovery/ofrp",
-    "disk_mount": "/mnt/recovery",
-    "disk_name": "gcp-recovery-disk",
     "upload_subdir": "Recovery/OrangeFox",
     "devices": {
       "RMX2061": {
@@ -31,17 +52,33 @@
   },
   "twrp": {
     "name": "TWRP Recovery",
-    "aliases": ["teamwin"],
-    "default_variant": "eng",
+    "device_vendor": "realme",
+    "shared_device": "sm7125",
+    "archive_prefix": "TWRP",
+    "artifact_version_regex": "\\d+\\.\\d+(?:\\.\\d+)?",
+    "artifact_version_ignored": ["12.1"],
+    "artifact_version_fallback": "3.7.1",
+    "artifact_name_template": "{prefix}-{version}_{timestamp}-Unofficial-{device}{suffix}",
     "base_manifest_url": "https://github.com/minimal-manifest-twrp/platform_manifest_twrp_aosp.git",
     "base_manifest_branch": "twrp-12.1",
     "device_manifest_url": "https://github.com/realme-atoll/recovery-manifest",
     "device_manifest_branch": "twrp",
     "build_target": "recoveryimage",
-    "lunch_pattern": "twrp_{device}-{variant}",
+    "lunch_patterns": ["twrp_{device}-{variant}"],
+    "version_detection": {
+      "macro": "TW_MAIN_VERSION_STR",
+      "property": "ro.twrp.version",
+      "header_paths": [
+        "bootable/recovery/variables.h",
+        "bootable/recovery-twrp/variables.h"
+      ],
+      "property_paths": [
+        "recovery/root/prop.default",
+        "recovery/root/default.prop"
+      ],
+      "property_glob": "out/target/product/*/recovery/root/*prop*"
+    },
     "work_dir": "/mnt/recovery/twrp",
-    "disk_mount": "/mnt/recovery",
-    "disk_name": "gcp-recovery-disk",
     "upload_subdir": "Recovery/TWRP",
     "devices": {
       "RMX2061": {
