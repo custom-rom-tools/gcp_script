@@ -66,9 +66,21 @@ MACHINE_GROUPS = [
 ]
 
 
+def _max_quota_fit_cores(quotas: dict) -> int:
+    return max(
+        (
+            machine_type_core_count(mt) or 0
+            for mt in MACHINE_TYPES
+            if not machine_quota_issue(mt, quotas)
+        ),
+        default=0,
+    )
+
+
 def _render_machine_table(current_mt: str = "", quotas: dict | None = None) -> list[str]:
     catalog = _machine_spec_catalog()
     ordered: list[str] = []
+    available_cores = _max_quota_fit_cores(quotas or {})
     idx = 1
     for heading, tier in MACHINE_GROUPS:
         members = [m for m in MACHINE_TYPES if machine_type_tier(m) == tier]
@@ -84,9 +96,19 @@ def _render_machine_table(current_mt: str = "", quotas: dict | None = None) -> l
                 price, detail_note = MACHINE_TYPE_DETAILS.get(mt, ("", ""))
                 arch, profile, ram, cost_col, note = "", "", "", price, detail_note
             issue = machine_quota_issue(mt, quotas) if quotas else ""
-            note_col = f"{RED}[OVER QUOTA: {issue}]{NC}" if issue else (f"({note})" if note else "")
+            note_col = (
+                f"{RED}[NOT AVAILABLE: max listed {available_cores} vCPU; {issue}]{NC}"
+                if issue
+                else (f"({note})" if note else "")
+            )
             marker = f"{GREEN}*{NC} " if current_mt and mt == current_mt else ""
-            rows.append([f"{marker}{GREEN}{idx:>2}){NC}", mt, arch, profile, ram, cost_col, note_col])
+            number_color = RED if issue else GREEN
+            type_color = RED if issue else ""
+            rows.append([
+                f"{marker}{number_color}{idx:>2}){NC}",
+                f"{type_color}{mt}{NC}" if issue else mt,
+                arch, profile, ram, cost_col, note_col,
+            ])
             ordered.append(mt)
             idx += 1
         print_table(
@@ -96,6 +118,24 @@ def _render_machine_table(current_mt: str = "", quotas: dict | None = None) -> l
         )
         print()
     return ordered
+
+
+def _machine_switch_quotas(quotas: dict, current_mt: str, status: str) -> dict:
+    """Account for the current VM's quota being released before a machine-type change."""
+    adjusted = dict(quotas)
+    adjusted["family_cpus"] = dict(quotas.get("family_cpus") or {})
+    credit = machine_type_core_count(current_mt) if status == "RUNNING" else None
+    if not credit:
+        return adjusted
+
+    for metric in ("cpus_avail", "global_cpus_avail"):
+        if adjusted.get(metric) is not None:
+            adjusted[metric] += credit
+
+    family_metric = f"{current_mt.split('-', 1)[0].upper()}_CPUS"
+    if family_metric in adjusted["family_cpus"]:
+        adjusted["family_cpus"][family_metric] += credit
+    return adjusted
 
 
 def submenu_machine_type(vm: dict) -> None:
@@ -110,7 +150,23 @@ def submenu_machine_type(vm: dict) -> None:
         print_header("MACHINE TYPE & FAILOVER MANAGER")
         print(f" Current Machine: {GREEN}{BOLD}{current_mt}{NC} | Status: {st_col}{BOLD}{status}{NC}\n")
 
-        ordered = _render_machine_table(current_mt=current_mt)
+        quotas = get_zone_quotas(vm.get("zone", ""), vm.get("project", ""))
+        quotas = _machine_switch_quotas(quotas, current_mt, status)
+        cpu_quotas = [
+            f"{label} {int(quotas[key])}"
+            for key, label in (("cpus_avail", "regional"), ("global_cpus_avail", "global"))
+            if quotas.get(key) is not None
+        ]
+        if cpu_quotas:
+            max_available = _max_quota_fit_cores(quotas)
+            print(
+                f" {RED}{BOLD}Max listed CPU allowed by quota: {max_available} vCPU"
+                f" ({', '.join(cpu_quotas)} vCPU available){NC}\n"
+            )
+        else:
+            print(f" {YELLOW}CPU quota data unavailable; machine availability cannot be verified.{NC}\n")
+
+        ordered = _render_machine_table(current_mt=current_mt, quotas=quotas)
         print_menu_footer(show_reload=True, leading_newline=False)
         print_divider()
 
