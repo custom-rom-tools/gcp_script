@@ -1,19 +1,22 @@
-"""Android ROM (A16 / A17) target menus, device prompts, CLI args, and runner spec."""
+"""Android ROM target menus, device prompts, CLI args, and runner spec."""
 
 from __future__ import annotations
 
 import argparse
 import os
+import shlex
 import sys
+from pathlib import Path
 
-from cli.infra.disk import resolve_build_disk
-from cli.infra.runner import dispatch_build
+from cli.infra.disk import MOUNT_POINTS, mount_all_build_disks, resolve_build_disk
+from cli.infra.runner import check_build_slot, dispatch_build
+from cli.infra.ssh import vm_exec
 from cli.ui.prompts import (
-    BOLD, CYAN, GREEN, MAGENTA, NC, RED, YELLOW,
+    BOLD, CYAN, DIM, GREEN, MAGENTA, NC, RED, YELLOW,
     clear_screen, ordered_device_items, pause, print_divider, print_header,
     prompt_build_options, prompt_build_variant, read_input, device_label,
 )
-from shared.config import build_alias_map, get_display_name, load_config, load_rom_options, resolve_entry
+from shared.config import build_alias_map, env_truthy, get_display_name, load_config, load_rom_options, resolve_entry
 
 
 CLI_COMMANDS = ("build", "build-rom")
@@ -53,6 +56,8 @@ def prompt_rom_device(
     version: str = "",
     *,
     show_kernel_option: bool = False,
+    show_reupload_option: bool = False,
+    show_all_option: bool = True,
 ) -> tuple[str, bool]:
     """Prompt for a target device from rom.json, returning ``(device_or_all, kernel_only)``."""
     entries = ordered_device_items(load_rom_devices(rom_key, version))
@@ -69,13 +74,16 @@ def prompt_rom_device(
             index[str(num)] = (code, False)
             num += 1
 
-        all_label = ", ".join(code for code, _ in entries)
-        print(f"   {GREEN}{num}){NC} {YELLOW}All Devices sequentially ({all_label}){NC}")
-        all_choice = str(num)
-        index[all_choice] = ("all", False)
-        num += 1
+        all_choice = ""
+        if show_all_option:
+            all_label = ", ".join(code for code, _ in entries)
+            print(f"   {GREEN}{num}){NC} {YELLOW}All Devices sequentially ({all_label}){NC}")
+            all_choice = str(num)
+            index[all_choice] = ("all", False)
+            num += 1
 
         kernel_choice = ""
+        reupload_choice = ""
         if show_kernel_option:
             print()
             print(f"   {MAGENTA}{num}){NC} {BOLD}Build Kernel Only (bootimage + dtboimage from {rom_label} source){NC}")
@@ -83,11 +91,19 @@ def prompt_rom_device(
             index[kernel_choice] = ("__kernel__", True)
             num += 1
 
+        if show_reupload_option:
+            print()
+            print(f"   {CYAN}{num}){NC} {BOLD}Re-upload existing artifact (skip build){NC}")
+            reupload_choice = str(num)
+            index[reupload_choice] = ("__reupload__", True)
+            num += 1
+
         print(f"\n   {CYAN}0){NC} Back")
         print(f"   {RED}q){NC} Quit")
         print(f"{CYAN}{'-' * 65}{NC}")
 
-        choice = read_input(f" Select device [0-{num - 1}, q, default: {all_choice} (all)]: ").strip().lower() or all_choice
+        default_choice = all_choice if show_all_option else "1"
+        choice = read_input(f" Select device [0-{num - 1}, q, default: {default_choice}]: ").strip().lower() or default_choice
         if choice == "0":
             return "", False
         if choice not in index:
@@ -96,8 +112,10 @@ def prompt_rom_device(
             continue
 
         selected, is_kernel = index[choice]
+        if is_reupload := (selected == "__reupload__"):
+            return "", True  # signal re-upload mode
         if is_kernel or (kernel_choice and choice == kernel_choice):
-            dev_choice, _ = prompt_rom_device(f"{rom_label} Kernel", rom_key, version, show_kernel_option=False)
+            dev_choice, _ = prompt_rom_device(f"{rom_label} Kernel", rom_key, version, show_kernel_option=False, show_all_option=False)
             if dev_choice:
                 return dev_choice, True
             continue
@@ -134,36 +152,275 @@ def parse_rom_selection(user_input: str, available_roms: list[tuple[str, str]]) 
 
 
 def _run_rom_build(vm: dict, rom_key: str, label: str, version: str) -> None:
-    dev, rom_kernel_only = prompt_rom_device(f"{label} A{version}", rom_key, version, show_kernel_option=True)
+    while True:
+        dev, rom_kernel_only = prompt_rom_device(f"{label} A{version}", rom_key, version, show_kernel_option=True, show_reupload_option=True)
+        if not dev:
+            # Empty dev + True means re-upload was selected
+            if rom_kernel_only:
+                result = _run_reupload(vm, rom_key=rom_key, version=version)
+                if result == "back":
+                    continue  # Re-show the device menu
+            return
+        variant = prompt_build_variant(default="userdebug")
+        if not variant:
+            return
+        opts = prompt_build_options()
+        if opts is None:
+            return
+
+        build_label = f"{label} Kernel A{version}" if rom_kernel_only else f"{label} A{version}"
+        if rom_kernel_only:
+            print(f"\n>>> Starting {build_label} build on VM using {label} ROM source...", flush=True)
+        else:
+            print(f"\n>>> Starting {build_label} build on VM...", flush=True)
+
+        dispatch_build(
+            vm,
+            target_type="rom",
+            name=rom_key,
+            version=version,
+            device=dev,
+            variant=variant,
+            sf_upload=opts["sf_upload"],
+            gofile_upload=opts["gofile_upload"],
+            auto_shutdown=opts["auto_shutdown"],
+            format_disk=False,
+            rom_kernel_only=rom_kernel_only,
+        )
+        pause()
+        return
+
+
+def _mount_kind_and_workspace(artifact_path: str) -> tuple[str, str]:
+    """Split an artifact path into its mounted build kind and workspace folder name."""
+    for kind, mount in MOUNT_POINTS.items():
+        prefix = mount.rstrip("/") + "/"
+        if artifact_path.startswith(prefix):
+            rest = artifact_path[len(prefix):]
+            workspace = rest.split("/", 1)[0] if "/" in rest else ""
+            return kind, workspace
+    return "rom", ""
+
+
+def _workspace_upload_subdir(workspace: str, version: str = "") -> tuple[str, str]:
+    """Find the config and upload subdir for the workspace that produced an artifact.
+
+    A shared disk can be mounted at a different path than the one used for its
+    original build (for example the general disk mounted at ``/mnt/port_rom`` while
+    holding ROM workspaces). Looking up the workspace across every target config is
+    therefore more reliable than trusting the mount prefix alone.
+    """
+    if not workspace:
+        return "", ""
+
+    matches: list[tuple[str, str, str]] = []
+    for cfg_name in ("kernel", "recovery", "port_rom", "linux", "rom"):
+        try:
+            data = load_config(cfg_name)
+        except Exception:
+            continue
+        for cfg in data.values():
+            if not isinstance(cfg, dict):
+                continue
+            versions = cfg.get("versions") or {}
+            entries = (
+                [(str(ver), ver_cfg) for ver, ver_cfg in versions.items() if isinstance(ver_cfg, dict)]
+                if versions else [("", cfg)]
+            )
+            for ver, sub in entries:
+                if Path(str(sub.get("work_dir", ""))).name != workspace:
+                    continue
+                subdir = str(
+                    sub.get("upload_subdir_suffix") or sub.get("upload_subdir") or ""
+                ).strip("/")
+                if subdir:
+                    matches.append((cfg_name, subdir, ver))
+
+    if not matches:
+        return "", ""
+    if version:
+        exact = [m for m in matches if m[2] == str(version)]
+        if exact:
+            return exact[0][0], exact[0][1]
+    return matches[0][0], matches[0][1]
+
+
+_KIND_LABELS = {
+    "rom": "ROM",
+    "kernel": "Kernel",
+    "recovery": "Recovery",
+    "port_rom": "Port ROM",
+    "linux": "Linux",
+}
+
+
+def _reupload_remote_subdir(artifact_path: str, device: str, version: str = "") -> str:
+    """Infer the original SourceForge/Gofile subdirectory for an existing artifact."""
+    dev = device.upper()
+    kind, workspace = _mount_kind_and_workspace(artifact_path)
+    name = Path(artifact_path).name.lower()
+    cfg_name, subdir = _workspace_upload_subdir(workspace, version)
+
+    if subdir:
+        base = f"{dev}/{subdir}"
+        if cfg_name == "rom" and (name in ("boot.img", "dtbo.img") or "kernel" in name):
+            return f"{base}/Kernel"
+        return base
+
+    label = _KIND_LABELS.get(kind, "ReUpload")
+    if kind == "rom" and (name in ("boot.img", "dtbo.img") or "kernel" in name):
+        return f"{dev}/{label}/Kernel"
+    return f"{dev}/{label}"
+
+
+def _run_reupload(vm: dict, rom_key: str = "", version: str = "") -> str | None:
+    """Interactive re-upload: pick device -> list artifacts on VM -> pick file -> choose upload targets.
+
+    Returns ``"back"`` to re-open the previous menu, or ``None`` when finished.
+    """
+    clear_screen()
+    print_divider()
+    print(f"{BOLD}{'RE-UPLOAD EXISTING ARTIFACT'.center(65)}{NC}")
+    print_divider()
+
+    # 1. Prompt for device
+    dev, _ = prompt_rom_device(
+        "Re-upload", rom_key, str(version or ""),
+        show_kernel_option=False, show_reupload_option=False, show_all_option=False,
+    )
     if not dev:
-        return
-    variant = prompt_build_variant(default="userdebug")
-    if not variant:
-        return
-    opts = prompt_build_options()
-    if opts is None:
-        return
+        return "back"
 
-    build_label = f"{label} Kernel A{version}" if rom_kernel_only else f"{label} A{version}"
-    if rom_kernel_only:
-        print(f"\n>>> Starting {build_label} build on VM using {label} ROM source...", flush=True)
-    else:
-        print(f"\n>>> Starting {build_label} build on VM...", flush=True)
+    # 2. Attach and mount every build disk before scanning (a fresh VM may have no
+    # disks attached yet). This mirrors a normal build, which mounts its own disk.
+    if not check_build_slot(vm):
+        pause()
+        return "back"
+    print(f"\n>>> Preparing VM and mounting build disks for {dev}...", flush=True)
+    mounted = mount_all_build_disks(vm)
+    if not mounted:
+        print(f"{RED}>>> Could not start the VM or mount any build disk. Re-upload cancelled.{NC}")
+        pause()
+        return "back"
 
-    dispatch_build(
+    # 3. Find artifacts in a single SSH round-trip (paths + size + mtime).
+    # Artifacts live under <work_dir>/out/target/product/<device>; standalone
+    # kernel zips live under <work_dir>/out/kernel.
+    mount_roots = tuple(dict.fromkeys(entry["mount_point"] for entry in mounted))
+    patterns: list[str] = []
+    for mount in mount_roots:
+        patterns.append(f"{mount}/out/target/product/{dev}")
+        patterns.append(f"{mount}/*/out/target/product/{dev}")
+        patterns.append(f"{mount}/out/kernel")
+        patterns.append(f"{mount}/*/out/kernel")
+    list_cmd = (
+        "for d in " + " ".join(patterns) + "; do "
+        f"if [ -d \"$d\" ]; then "
+        f"find \"$d\" -maxdepth 1 -type f \\( -name '*.zip' -o -name '*.img' \\) "
+        f"-printf '%T@\\t%p\\t%s\\n' 2>/dev/null; "
+        f"fi; done"
+    )
+    res = vm_exec(vm, list_cmd, check=False, timeout=30)
+    output = (res.stdout or "").strip()
+
+    files: list[tuple[str, int, str, float]] = []  # (name, size_bytes, full_path, mtime)
+    seen_paths: set[str] = set()
+    for line in output.splitlines():
+        parts = line.split("\t", 2)
+        if len(parts) < 3:
+            continue
+        try:
+            mtime = float(parts[0])
+            size_bytes = int(parts[2])
+        except ValueError:
+            continue
+        full_path = parts[1]
+        if size_bytes <= 0 or full_path in seen_paths:
+            continue
+        seen_paths.add(full_path)
+        files.append((Path(full_path).name, size_bytes, full_path, mtime))
+
+    if not files:
+        print(f"\n{RED}>>> No uploadable artifacts found for {dev} on the VM.{NC}")
+        searched = ", ".join(mount_roots)
+        print(f"    Searched: {{{searched}}}/*/out/target/product/{dev}/ and */out/kernel/")
+        print("    Tip: run a build for this device first, or check Disk Manager if a disk failed to mount.", flush=True)
+        pause()
+        return "back"
+
+    # Newest first, so today's artifact is the easiest to pick.
+    files.sort(key=lambda item: item[3], reverse=True)
+
+    # 4. Display numbered file list
+    mount_kinds = {entry["mount_point"].rstrip("/") + "/": entry["kind"] for entry in mounted}
+    print(f"\n{BOLD}Found artifacts for {dev}:{NC}")
+    for i, (name, size, full_path, _mtime) in enumerate(files, 1):
+        mount_tag = next(
+            (tag for prefix, tag in mount_kinds.items() if full_path.startswith(prefix)),
+            "rom",
+        )
+        print(f"   {GREEN}{i}){NC} {name} ({size / (1024 * 1024):.2f} MB) [{mount_tag}]")
+    print(f"   {CYAN}0){NC} Back")
+
+    choice = read_input(f"\n Select file to upload [0-{len(files)}]: ").strip()
+    if choice == "0":
+        return "back"
+    try:
+        idx = int(choice) - 1
+        if idx < 0 or idx >= len(files):
+            print(f"{RED}Invalid choice.{NC}")
+            pause()
+            return "back"
+    except ValueError:
+        print(f"{RED}Invalid choice.{NC}")
+        pause()
+        return "back"
+
+    selected_name, selected_size, selected_path, _mtime = files[idx]
+
+    # 5. Derive destination from the VM mount path (editable for custom releases)
+    remote_subdir = _reupload_remote_subdir(selected_path, dev, str(version or ""))
+    dest_input = read_input(f" Destination folder [{remote_subdir}]: ").strip()
+    if dest_input:
+        remote_subdir = dest_input.strip("/")
+
+    # 6. Prompt for upload targets (defaults from .env)
+    sf_default = env_truthy("DEFAULT_SF_UPLOAD", False)
+    gofile_default = env_truthy("DEFAULT_GOFILE_UPLOAD", True)
+    print(f"\n{BOLD}Upload options for {selected_name} ({selected_size / (1024 * 1024):.2f} MB):{NC}")
+    print(f"    Destination: {remote_subdir}")
+    sf_prompt = "Y/n" if sf_default else "y/N"
+    gf_prompt = "Y/n" if gofile_default else "y/N"
+    sf_input = read_input(f" Upload to SourceForge? ({sf_prompt}): ").strip().lower()
+    gofile_input = read_input(f" Upload to Gofile.io? ({gf_prompt}): ").strip().lower()
+    sf_upload = sf_default if not sf_input else sf_input == "y"
+    gofile_upload = gofile_default if not gofile_input else gofile_input == "y"
+
+    if not sf_upload and not gofile_upload:
+        print(f"\n{YELLOW}>>> No upload targets selected. Aborting.{NC}")
+        pause()
+        return "back"
+
+    # 7. Dispatch re-upload to VM (no build, source disk is resolved from the path)
+    print(f"\n>>> Starting re-upload of {selected_name} on the VM...", flush=True)
+    ok = dispatch_build(
         vm,
         target_type="rom",
-        name=rom_key,
-        version=version,
+        name="",
+        version=str(version or "16"),
         device=dev,
-        variant=variant,
-        sf_upload=opts["sf_upload"],
-        gofile_upload=opts["gofile_upload"],
-        auto_shutdown=opts["auto_shutdown"],
+        variant="userdebug",
+        sf_upload=sf_upload,
+        gofile_upload=gofile_upload,
+        auto_shutdown=False,
         format_disk=False,
-        rom_kernel_only=rom_kernel_only,
+        rom_kernel_only=False,
+        reupload_path=selected_path,
+        reupload_remote_subdir=remote_subdir,
     )
     pause()
+    return None if ok else "back"
+
 
 
 def _run_batch_rom_build(vm: dict, version: str, available_roms: list[tuple[str, str]]) -> None:

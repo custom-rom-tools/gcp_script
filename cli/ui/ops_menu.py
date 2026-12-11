@@ -7,6 +7,7 @@ import re
 import subprocess
 from pathlib import Path
 
+from cli.infra.disk import MOUNT_POINTS
 from cli.infra.download import (
     ARTIFACT_NAMES,
     download_log_smart,
@@ -235,7 +236,7 @@ def show_farm_specs(vm: dict) -> None:
     print(f" Allocated CPU     : {GREEN}{f'{vcpus} vCPU' if vcpus else 'Unavailable'}{NC}")
     print(f" Allocated Memory  : {GREEN}{f'{memory_gb} GB RAM' if memory_gb else 'Unavailable'}{NC}")
     print(f" Boot Disk         : {boot_size} GB (OS + ccache)")
-    print(f" General Disk      : {vm.get('general_disk') or 'not configured'} -> /mnt/rom, /mnt/recovery, /mnt/kernel, /mnt/linux, /mnt/port_rom")
+    print(f" General Disk      : {vm.get('general_disk') or 'not configured'} -> {', '.join(MOUNT_POINTS.values())}")
     print_divider()
 
 

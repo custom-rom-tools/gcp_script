@@ -1847,6 +1847,7 @@ def notify_vm_status(
     *,
     reason: str = "",
     duration_secs: float | None = None,
+    host: str | None = None,
 ) -> dict[str, bool]:
     """Send explicit VM power / billing state notification (`POWERING_OFF`, `ONLINE`, etc.)."""
     _load_runtime_env()
@@ -1854,7 +1855,7 @@ def notify_vm_status(
     if not has_tg and not has_dc:
         return {"telegram": False, "discord": False}
 
-    host = socket.gethostname()
+    host = (host or "").strip() or socket.gethostname()
     norm = (state or "STATUS").upper()
     if norm in ("POWERING_OFF", "SHUTDOWN", "OFF", "STOPPED"):
         emoji, title, billing_note, color = "🔌", "VM POWERING OFF (BILLING PAUSED)", "Compute charges paused until VM is restarted.", 0x95A5A6

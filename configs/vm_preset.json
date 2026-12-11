@@ -2,48 +2,211 @@
   "default_zone": "us-central1-a",
   "default_machine_type": "t2d-standard-16",
   "default_timezone": "Asia/Kolkata",
-  "device_order": ["RMX2170", "RMX2061", "RMX3081"],
+  "default_instance_name": "rom-build-farm",
+  "device_order": [
+    "RMX2170",
+    "RMX2061",
+    "RMX3081"
+  ],
   "timezones": [
-    { "tz": "Asia/Kolkata",        "label": "IST - India Standard Time" },
-    { "tz": "UTC",                 "label": "Coordinated Universal Time" },
-    { "tz": "America/New_York",    "label": "US Eastern" },
-    { "tz": "America/Los_Angeles", "label": "US Pacific" },
-    { "tz": "Europe/London",       "label": "UK / GMT-BST" }
+    {
+      "tz": "Asia/Kolkata",
+      "label": "IST - India Standard Time"
+    },
+    {
+      "tz": "UTC",
+      "label": "Coordinated Universal Time"
+    },
+    {
+      "tz": "America/New_York",
+      "label": "US Eastern"
+    },
+    {
+      "tz": "America/Los_Angeles",
+      "label": "US Pacific"
+    },
+    {
+      "tz": "Europe/London",
+      "label": "UK / GMT-BST"
+    }
   ],
   "tz_aliases": {
-    "ist": "Asia/Kolkata", "india": "Asia/Kolkata", "kolkata": "Asia/Kolkata", "calcutta": "Asia/Kolkata",
-    "utc": "UTC", "gmt": "UTC", "est": "America/New_York", "edt": "America/New_York",
-    "pst": "America/Los_Angeles", "pdt": "America/Los_Angeles", "cet": "Europe/Berlin",
-    "cest": "Europe/Berlin", "bst": "Europe/London", "london": "Europe/London",
-    "uk": "Europe/London", "jst": "Asia/Tokyo", "tokyo": "Asia/Tokyo", "japan": "Asia/Tokyo",
-    "sgt": "Asia/Singapore", "singapore": "Asia/Singapore"
+    "ist": "Asia/Kolkata",
+    "india": "Asia/Kolkata",
+    "kolkata": "Asia/Kolkata",
+    "calcutta": "Asia/Kolkata",
+    "utc": "UTC",
+    "gmt": "UTC",
+    "est": "America/New_York",
+    "edt": "America/New_York",
+    "pst": "America/Los_Angeles",
+    "pdt": "America/Los_Angeles",
+    "cet": "Europe/Berlin",
+    "cest": "Europe/Berlin",
+    "bst": "Europe/London",
+    "london": "Europe/London",
+    "uk": "Europe/London",
+    "jst": "Asia/Tokyo",
+    "tokyo": "Asia/Tokyo",
+    "japan": "Asia/Tokyo",
+    "sgt": "Asia/Singapore",
+    "singapore": "Asia/Singapore"
   },
   "zones": [
-    { "zone": "us-east1-b",    "name": "South Carolina" },
-    { "zone": "us-central1-a", "name": "Iowa" },
-    { "zone": "us-west1-b",    "name": "Oregon" }
+    {
+      "zone": "us-east1-b",
+      "name": "South Carolina"
+    },
+    {
+      "zone": "us-central1-a",
+      "name": "Iowa"
+    },
+    {
+      "zone": "us-west1-b",
+      "name": "Oregon"
+    }
   ],
   "os_images": [
-    { "family": "ubuntu-2204-lts",       "project": "ubuntu-os-cloud", "name": "Ubuntu 22.04 LTS (Jammy) - Recommended for AOSP/Halium" },
-    { "family": "ubuntu-2404-lts-amd64", "project": "ubuntu-os-cloud", "name": "Ubuntu 24.04 LTS (Noble)" },
-    { "family": "ubuntu-2604-lts-amd64", "project": "ubuntu-os-cloud", "name": "Ubuntu 26.04 LTS (Resolute)" },
-    { "family": "ubuntu-2610-amd64",     "project": "ubuntu-os-cloud", "name": "Ubuntu 26.10" },
-    { "family": "debian-12",             "project": "debian-cloud",    "name": "Debian 12 (Bookworm)" },
-    { "family": "debian-13",             "project": "debian-cloud",    "name": "Debian 13 (Trixie)" }
+    {
+      "family": "ubuntu-2204-lts",
+      "project": "ubuntu-os-cloud",
+      "name": "Ubuntu 22.04 LTS (Jammy) - Recommended for AOSP/Halium"
+    },
+    {
+      "family": "ubuntu-2404-lts-amd64",
+      "project": "ubuntu-os-cloud",
+      "name": "Ubuntu 24.04 LTS (Noble)"
+    },
+    {
+      "family": "ubuntu-2604-lts-amd64",
+      "project": "ubuntu-os-cloud",
+      "name": "Ubuntu 26.04 LTS (Resolute)"
+    },
+    {
+      "family": "ubuntu-2610-amd64",
+      "project": "ubuntu-os-cloud",
+      "name": "Ubuntu 26.10"
+    },
+    {
+      "family": "debian-12",
+      "project": "debian-cloud",
+      "name": "Debian 12 (Bookworm)"
+    },
+    {
+      "family": "debian-13",
+      "project": "debian-cloud",
+      "name": "Debian 13 (Trixie)"
+    }
   ],
   "machine_types": [
-    { "type": "t2d-standard-8",     "arch": "AMD Milan",          "profile": "1:1 cores", "ram": "32GB",  "cost": "$0.338/hr", "note": "",               "desc": " 8 AMD Milan vCPU,  32GB RAM (Budget Dev,    ~$0.338/hr)" },
-    { "type": "n2d-standard-8",     "arch": "AMD Rome",           "profile": "balanced",  "ram": "32GB",  "cost": "$0.349/hr", "note": "",               "desc": " 8 AMD Rome vCPU,   32GB RAM (Budget,         ~$0.349/hr)" },
-    { "type": "c2d-standard-8",     "arch": "AMD Milan",          "profile": "compute",   "ram": "32GB",  "cost": "$0.363/hr", "note": "",               "desc": " 8 AMD Milan vCPU,  32GB RAM (Compute Budget, ~$0.363/hr)" },
-    { "type": "e2-custom-12-49152", "arch": "E2 vCPU",            "profile": "custom",    "ram": "48GB",  "cost": "$0.402/hr", "note": "12c Budget",     "desc": "12 E2 vCPU,         48GB RAM (Free Trial 12c, ~$0.402/hr)" },
-    { "type": "n2-custom-12-65536", "arch": "Intel IceLake",      "profile": "custom",    "ram": "64GB",  "cost": "$0.650/hr", "note": "Free Trial Max", "desc": "12 Intel IceLake,   64GB RAM (Free Trial Max, ~$0.650/hr)" },
-    { "type": "t2d-standard-16",    "arch": "AMD Milan",          "profile": "1:1 cores", "ram": "64GB",  "cost": "$0.675/hr", "note": "Cheapest",       "desc": "16 AMD Milan vCPU,  64GB RAM (Cheapest 16c,   ~$0.675/hr)" },
-    { "type": "n2d-standard-16",    "arch": "AMD Rome",           "profile": "balanced",  "ram": "64GB",  "cost": "$0.698/hr", "note": "",               "desc": "16 AMD Rome vCPU,   64GB RAM (Balanced 16c,   ~$0.698/hr)" },
-    { "type": "c2d-standard-16",    "arch": "AMD Milan",          "profile": "compute",   "ram": "64GB",  "cost": "$0.726/hr", "note": "Fastest 16c",    "desc": "16 AMD Milan vCPU,  64GB RAM (Fastest 16c,    ~$0.726/hr)" },
-    { "type": "n2-standard-16",     "arch": "Intel IceLake",      "profile": "balanced",  "ram": "64GB",  "cost": "$0.778/hr", "note": "",               "desc": "16 Intel Ice Lake,  64GB RAM (High Quota,     ~$0.778/hr)" },
-    { "type": "c2-standard-16",     "arch": "Intel Cascade Lake", "profile": "compute",   "ram": "64GB",  "cost": "$0.835/hr", "note": "",               "desc": "16 Intel Cascade,   64GB RAM (Intel Balanced, ~$0.835/hr)" },
-    { "type": "c2d-standard-32",    "arch": "AMD Milan",          "profile": "compute",   "ram": "128GB", "cost": "$1.452/hr", "note": "Fastest 32c",    "desc": "32 AMD Milan vCPU, 128GB RAM (Fastest 32c,    ~$1.452/hr)" },
-    { "type": "n2-standard-32",     "arch": "Intel IceLake",      "profile": "balanced",  "ram": "128GB", "cost": "$1.556/hr", "note": "",               "desc": "32 Intel Ice Lake, 128GB RAM (Intel 32c,      ~$1.556/hr)" }
+    {
+      "type": "t2d-standard-8",
+      "arch": "AMD Milan",
+      "profile": "1:1 cores",
+      "ram": "32GB",
+      "cost": "$0.338/hr",
+      "note": "",
+      "desc": " 8 AMD Milan vCPU,  32GB RAM (Budget Dev,    ~$0.338/hr)"
+    },
+    {
+      "type": "n2d-standard-8",
+      "arch": "AMD Rome",
+      "profile": "balanced",
+      "ram": "32GB",
+      "cost": "$0.349/hr",
+      "note": "",
+      "desc": " 8 AMD Rome vCPU,   32GB RAM (Budget,         ~$0.349/hr)"
+    },
+    {
+      "type": "c2d-standard-8",
+      "arch": "AMD Milan",
+      "profile": "compute",
+      "ram": "32GB",
+      "cost": "$0.363/hr",
+      "note": "",
+      "desc": " 8 AMD Milan vCPU,  32GB RAM (Compute Budget, ~$0.363/hr)"
+    },
+    {
+      "type": "e2-custom-12-49152",
+      "arch": "E2 vCPU",
+      "profile": "custom",
+      "ram": "48GB",
+      "cost": "$0.402/hr",
+      "note": "12c Budget",
+      "desc": "12 E2 vCPU,         48GB RAM (Free Trial 12c, ~$0.402/hr)"
+    },
+    {
+      "type": "n2-custom-12-65536",
+      "arch": "Intel IceLake",
+      "profile": "custom",
+      "ram": "64GB",
+      "cost": "$0.650/hr",
+      "note": "Free Trial Max",
+      "desc": "12 Intel IceLake,   64GB RAM (Free Trial Max, ~$0.650/hr)"
+    },
+    {
+      "type": "t2d-standard-16",
+      "arch": "AMD Milan",
+      "profile": "1:1 cores",
+      "ram": "64GB",
+      "cost": "$0.675/hr",
+      "note": "Cheapest",
+      "desc": "16 AMD Milan vCPU,  64GB RAM (Cheapest 16c,   ~$0.675/hr)"
+    },
+    {
+      "type": "n2d-standard-16",
+      "arch": "AMD Rome",
+      "profile": "balanced",
+      "ram": "64GB",
+      "cost": "$0.698/hr",
+      "note": "",
+      "desc": "16 AMD Rome vCPU,   64GB RAM (Balanced 16c,   ~$0.698/hr)"
+    },
+    {
+      "type": "c2d-standard-16",
+      "arch": "AMD Milan",
+      "profile": "compute",
+      "ram": "64GB",
+      "cost": "$0.726/hr",
+      "note": "Fastest 16c",
+      "desc": "16 AMD Milan vCPU,  64GB RAM (Fastest 16c,    ~$0.726/hr)"
+    },
+    {
+      "type": "n2-standard-16",
+      "arch": "Intel IceLake",
+      "profile": "balanced",
+      "ram": "64GB",
+      "cost": "$0.778/hr",
+      "note": "",
+      "desc": "16 Intel Ice Lake,  64GB RAM (High Quota,     ~$0.778/hr)"
+    },
+    {
+      "type": "c2-standard-16",
+      "arch": "Intel Cascade Lake",
+      "profile": "compute",
+      "ram": "64GB",
+      "cost": "$0.835/hr",
+      "note": "",
+      "desc": "16 Intel Cascade,   64GB RAM (Intel Balanced, ~$0.835/hr)"
+    },
+    {
+      "type": "c2d-standard-32",
+      "arch": "AMD Milan",
+      "profile": "compute",
+      "ram": "128GB",
+      "cost": "$1.452/hr",
+      "note": "Fastest 32c",
+      "desc": "32 AMD Milan vCPU, 128GB RAM (Fastest 32c,    ~$1.452/hr)"
+    },
+    {
+      "type": "n2-standard-32",
+      "arch": "Intel IceLake",
+      "profile": "balanced",
+      "ram": "128GB",
+      "cost": "$1.556/hr",
+      "note": "",
+      "desc": "32 Intel Ice Lake, 128GB RAM (Intel 32c,      ~$1.556/hr)"
+    }
   ],
   "disks": {
     "general": {

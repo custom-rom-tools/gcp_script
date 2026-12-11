@@ -8,6 +8,7 @@ from cli.infra.disk import (
     BOOT_DISK_MARKERS,
     DISK_PRESETS,
     GENERAL_DISK,
+    MOUNT_POINTS,
     attach_disk,
     create_and_attach_disk,
     delete_disk_gcp,
@@ -39,6 +40,15 @@ from cli.infra.swap import (
 from cli.ui.prompts import (
     BOLD, CYAN, GREEN, NC, RED, YELLOW,
     clear_screen, pause, print_divider, print_header, print_menu_footer, print_table, read_input,
+)
+
+# Disk mount point -> default swapfile size (GB), in menu order.
+SWAP_TARGETS = (
+    (MOUNT_POINTS["rom"], 32),
+    (MOUNT_POINTS["recovery"], 16),
+    (MOUNT_POINTS["kernel"], 16),
+    (MOUNT_POINTS["linux"], 24),
+    (MOUNT_POINTS["port_rom"], 24),
 )
 
 
@@ -393,11 +403,9 @@ def submenu_swap_manager(vm: dict) -> None:
         else:
             print(f"   {YELLOW}No active swapfile enabled.{NC}")
 
-        print(f"\n {GREEN}1){NC} Create/Enable Swap on /mnt/rom        (32GB default)")
-        print(f" {GREEN}2){NC} Create/Enable Swap on /mnt/recovery   (16GB default)")
-        print(f" {GREEN}3){NC} Create/Enable Swap on /mnt/kernel     (16GB default)")
-        print(f" {GREEN}4){NC} Create/Enable Swap on /mnt/linux      (24GB default)")
-        print(f" {GREEN}5){NC} Create/Enable Swap on /mnt/port_rom   (24GB default)")
+        print()
+        for idx, (mp, default_sz) in enumerate(SWAP_TARGETS, 1):
+            print(f" {GREEN}{idx}){NC} Create/Enable Swap on {mp:<12} ({default_sz}GB default)")
         print(f" {GREEN}6){NC} Create/Enable Swap on Boot Disk (/)   (8GB persistent)")
         print(f" {YELLOW}7){NC} Turn OFF all swap (keep files)")
         print(f" {RED}8){NC} Delete Specific Swapfile               {RED}9){NC} Turn OFF & Delete ALL Swapfiles")
@@ -409,9 +417,8 @@ def submenu_swap_manager(vm: dict) -> None:
             return
         if choice in ("r", "reload", "refresh"):
             continue
-        if choice in ("1", "2", "3", "4", "5"):
-            mounts = {"1": ("/mnt/rom", 32), "2": ("/mnt/recovery", 16), "3": ("/mnt/kernel", 16), "4": ("/mnt/linux", 24), "5": ("/mnt/port_rom", 24)}
-            mp, default_sz = mounts[choice]
+        if choice.isdigit() and 1 <= int(choice) <= len(SWAP_TARGETS):
+            mp, default_sz = SWAP_TARGETS[int(choice) - 1]
             sz = _prompt_size(default_sz)
             if sz > 0:
                 print(f">>> Creating {sz}GB swapfile at {mp}/swapfile...")

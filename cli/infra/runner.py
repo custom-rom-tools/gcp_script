@@ -13,7 +13,7 @@ import time
 from pathlib import Path
 from typing import Callable
 
-from cli.infra.disk import ensure_disk_attached, resolve_build_disk
+from cli.infra.disk import MOUNT_POINTS, ensure_disk_attached, resolve_build_disk
 from cli.infra.gcloud import REPO_ROOT
 from cli.infra.ssh import VM_SHUTDOWN_STATES, get_vm_state, is_mac_screen_locked, reset_ssh_control_sockets, vm_exec, vm_exec_tty, vm_push, wait_for_ssh_reconnect, wait_while_mac_locked
 from cli.infra.vm import ensure_running, ensure_vm_online
@@ -71,7 +71,7 @@ def attach_tmux_session(vm: dict) -> int:
         if rc == 0:
             return 0
         if rc == 43:
-            print(f"\n>>> Build finished cleanly! Live session closed and VM '{vm.get('instance', '')}' is powering off.")
+            print(f"\n>>> Build session ended. Live session closed and VM '{vm.get('instance', '')}' is powering off.")
             return 0
         if rc == 42:
             print(">>> Live 'rom-build' tmux session has ended (build finished or stopped).")
@@ -109,7 +109,7 @@ def attach_tmux_session(vm: dict) -> int:
             print(">>> Reconnected! Re-attaching to live 'rom-build' session...\n", flush=True)
             continue
         if "TMUX_POWEROFF" in payload:
-            print(f"\n>>> Build finished cleanly! Live session closed and VM '{vm.get('instance', '')}' is powering off.")
+            print(f"\n>>> Build session ended. Live session closed and VM '{vm.get('instance', '')}' is powering off.")
             return 0
         print(">>> Live 'rom-build' tmux session already finished while disconnected.")
         return 0
@@ -134,7 +134,7 @@ if [ -z "$active" ] && ! tmux has-session -t rom-build 2>/dev/null; then
 fi
 if [ -n "$active" ] || [ -e /run/gcp-build-active ] || tmux has-session -t rom-build 2>/dev/null; then
     echo BUILD_ALREADY_RUNNING
-    for tf in /mnt/rom/.gcp_build_target /mnt/recovery/.gcp_build_target /mnt/kernel/.gcp_build_target /mnt/linux/.gcp_build_target /mnt/port_rom/.gcp_build_target; do
+    for tf in __TARGET_FILES__; do
         [ -f "$tf" ] && echo "TARGET:$(cat "$tf" 2>/dev/null)" && break
     done
     [ -e /run/gcp-build-active ] && echo "MARKER:/run/gcp-build-active"
@@ -142,13 +142,20 @@ if [ -n "$active" ] || [ -e /run/gcp-build-active ] || tmux has-session -t rom-b
     printf '%s\n' "$active" | while IFS= read -r line; do
         [ -n "${line// }" ] && echo "PROC:$line"
     done
-    for f in /mnt/rom/build.status /mnt/recovery/build.status /mnt/kernel/build.status /mnt/linux/build.status /mnt/port_rom/build.status; do
+    for f in __STATUS_FILES__; do
         [ -f "$f" ] && echo "STATUS:$f: $(cat "$f" 2>/dev/null)"
     done
 else
     echo BUILD_SLOT_FREE
 fi
 """
+    cmd = cmd.replace(
+        "__TARGET_FILES__",
+        " ".join(f"{mp}/.gcp_build_target" for mp in MOUNT_POINTS.values()),
+    ).replace(
+        "__STATUS_FILES__",
+        " ".join(f"{mp}/build.status" for mp in MOUNT_POINTS.values()),
+    )
     res = vm_exec(vm, cmd, check=False, timeout=45)
     output = (res.stdout or "") + (res.stderr or "")
     if res.returncode != 0 or "BUILD_SLOT_FREE" not in output:
@@ -463,18 +470,25 @@ notify_vm_status(sys.argv[1], reason=sys.argv[2])
 EOF_VM_NOTIFY
 }}
 
-if [ "$WRAPPER_SHUTDOWN" = 'true' ] && [ "$BUILD_EXIT" -eq 0 ]; then
+if [ "$WRAPPER_SHUTDOWN" = 'true' ]; then
     sudo rm -f /run/gcp-build-shutdown-pending 2>/dev/null || true
-    echo -e '\\n\\033[1;33m>>> Build succeeded! Auto-shutdown requested: Powering off VM in 30 seconds...\\033[0m'
-    echo -e '\\033[1;33m>>> Press any key to cancel shutdown and keep session open...\\033[0m'
+    if [ "$BUILD_EXIT" -eq 0 ]; then
+        _SHUT_SUMMARY="Build succeeded"
+        _SHUT_REASON="Build and upload finished cleanly; powering off VM."
+    else
+        _SHUT_SUMMARY="Build failed (exit code $BUILD_EXIT)"
+        _SHUT_REASON="Build failed (exit code $BUILD_EXIT); powering off VM as requested."
+    fi
+    echo -e "\\n\\033[1;33m>>> $_SHUT_SUMMARY. Auto-shutdown requested: Powering off VM in 30 seconds...\\033[0m"
+    echo -e '\\033[1;33m>>> Press any key to cancel shutdown and keep the VM online for inspection...\\033[0m'
     if read -t 30 -n 1 -s -r; then
         echo -e '\\n\\033[1;32m>>> Auto-shutdown cancelled by user. Session will remain open.\\033[0m'
         sudo rm -f /run/gcp-build-poweroff 2>/dev/null || true
         date +%s | sudo tee /run/gcp-build-shutdown-pending >/dev/null 2>&1 || true
-        _vm_notify ONLINE "Auto-shutdown cancelled by user."
+        _vm_notify ONLINE "Auto-shutdown cancelled by user after: $_SHUT_SUMMARY."
     else
-        echo -e '\\n\\033[1;32m>>> Powering off VM cleanly and closing live session...\\033[0m'
-        _vm_notify POWERING_OFF "Build and upload finished cleanly; powering off VM."
+        echo -e '\\n\\033[1;32m>>> Powering off VM and closing live session...\\033[0m'
+        _vm_notify POWERING_OFF "$_SHUT_REASON"
         date +%s | sudo tee /run/gcp-build-poweroff >/dev/null 2>&1 || true
         if command -v systemd-run >/dev/null 2>&1; then
             sudo systemd-run --no-block --on-active=2s /bin/sh -c 'systemctl poweroff --force || poweroff -f || shutdown -h now' >/dev/null 2>&1 || (nohup setsid sh -c 'sleep 2; sudo poweroff || sudo systemctl poweroff --force || true' >/dev/null 2>&1 </dev/null &)
@@ -487,12 +501,7 @@ if [ "$WRAPPER_SHUTDOWN" = 'true' ] && [ "$BUILD_EXIT" -eq 0 ]; then
 else
     date +%s | sudo tee /run/gcp-build-shutdown-pending >/dev/null 2>&1 || true
     echo ""
-    if [ "$WRAPPER_SHUTDOWN" = 'true' ] && [ "$BUILD_EXIT" -ne 0 ]; then
-        echo -e '\\033[1;33m>>> [NOTICE] Immediate power-off skipped because the build failed.\\033[0m'
-        _vm_notify ONLINE "Build failed; keeping VM online for log inspection (30-min idle watchdog active)."
-    elif [ "$WRAPPER_SHUTDOWN" != 'true' ]; then
-        _vm_notify ONLINE "Auto-shutdown disabled for this build."
-    fi
+    _vm_notify ONLINE "Auto-shutdown disabled for this build."
     echo -e '\\033[1;36m>>> VM will remain alive and automatically power off after 30 minutes of idle.\\033[0m'
 fi
 
@@ -566,19 +575,19 @@ def _is_same_build_source(
 
     if p_type and p_name and _target_work_folder(p_type, p_name, p_ver) == target_work_folder and target_work_folder:
         return True
-    if (t_type == "kernel" or mount_point == "/mnt/kernel") and (
+    if (t_type == "kernel" or mount_point == MOUNT_POINTS["kernel"]) and (
         p_type == "kernel" or target_work_folder in dir_list or any(k in p_clean for k in ("kernel", "atoll"))
     ):
         return True
-    if (t_type == "recovery" or mount_point == "/mnt/recovery") and (
+    if (t_type == "recovery" or mount_point == MOUNT_POINTS["recovery"]) and (
         p_type == "recovery" or any(r in p_clean for r in ("recovery", "ofrp", "fox", "twrp"))
     ):
         return True
-    if (t_type == "linux" or mount_point == "/mnt/linux") and (
+    if (t_type == "linux" or mount_point == MOUNT_POINTS["linux"]) and (
         p_type == "linux" or any(p in p_clean for p in ("linux", "ubuntu", "sailfish", "halium", "hybris"))
     ):
         return True
-    if (t_type in ("port_rom", "port-rom") or mount_point == "/mnt/port_rom") and (
+    if (t_type in ("port_rom", "port-rom") or mount_point == MOUNT_POINTS["port_rom"]) and (
         p_type in ("port_rom", "port-rom") or any(o in p_clean for o in ("port_rom", "port-rom", *load_port_rom_keys()))
     ):
         return True
@@ -674,6 +683,24 @@ def _check_existing_disk_data(
     return True
 
 
+def _resolve_reupload_disk(vm: dict, artifact_path: str) -> tuple[str, dict]:
+    """Map an artifact path to the build disk that actually stores it."""
+    normalized = str(artifact_path).replace("\\", "/")
+    path_types = (
+        (MOUNT_POINTS["kernel"] + "/", "kernel"),
+        (MOUNT_POINTS["recovery"] + "/", "recovery"),
+        (MOUNT_POINTS["port_rom"] + "/", "port_rom"),
+        (MOUNT_POINTS["linux"] + "/", "linux"),
+        (MOUNT_POINTS["rom"] + "/", "rom"),
+    )
+    target_type = "rom"
+    for prefix, kind in path_types:
+        if normalized.startswith(prefix):
+            target_type = kind
+            break
+    return target_type, resolve_build_disk(vm, target_type)
+
+
 def dispatch_build(
     vm: dict,
     target_type: str,
@@ -691,28 +718,51 @@ def dispatch_build(
     donor_input: str = "",
     base_source: str = "auto",
     permissive: bool = True,
+    reupload_path: str | None = None,
+    reupload_remote_subdir: str | None = None,
 ) -> bool:
     """Deploy and launch a build pipeline inside the remote tmux session."""
     target_type = (target_type or "rom").lower()
     if not check_build_slot(vm):
         return False
 
-    from cli.targets import resolve_runner_spec
+    is_reupload = bool(reupload_path)
 
-    spec = resolve_runner_spec(
-        target_type, vm,
-        name=name, version=version, device=device, variant=variant,
-        rom_kernel_only=rom_kernel_only, kernel_flavor=kernel_flavor,
-        donor_input=donor_input, base_source=base_source, permissive=permissive,
-    )
-    resolved = spec["resolved"]
-    branch = spec["branch"]
-    target_label = spec["target_label"]
-    build_label = spec["build_label"]
-    win_label = spec["win_label"]
-    detail_label = spec["detail_label"]
-    target_id = spec["target_id"]
-    args = list(spec["args"])
+    # Re-upload mode: skip builder spec resolution, use inline spec
+    if is_reupload:
+        artifact_name = Path(reupload_path).name
+        target_type, resolved = _resolve_reupload_disk(vm, reupload_path)
+        branch = target_type
+        target_label = f"Re-upload: {artifact_name}"
+        build_label = "REUPLOAD"
+        win_label = "reupload"
+        detail_label = f"{device} • {artifact_name}"
+        target_id = f"reupload:{device}:{artifact_name}"
+        name = artifact_name
+        args = [
+            "--reupload", reupload_path,
+        ]
+        if device and device != "all":
+            args.extend(["--dev", device])
+        if reupload_remote_subdir:
+            args.extend(["--remote-subdir", reupload_remote_subdir])
+    else:
+        from cli.targets import resolve_runner_spec
+
+        spec = resolve_runner_spec(
+            target_type, vm,
+            name=name, version=version, device=device, variant=variant,
+            rom_kernel_only=rom_kernel_only, kernel_flavor=kernel_flavor,
+            donor_input=donor_input, base_source=base_source, permissive=permissive,
+        )
+        resolved = spec["resolved"]
+        branch = spec["branch"]
+        target_label = spec["target_label"]
+        build_label = spec["build_label"]
+        win_label = spec["win_label"]
+        detail_label = spec["detail_label"]
+        target_id = spec["target_id"]
+        args = list(spec["args"])
 
     target_disk, mount_point, disk_mode = resolved["disk"], resolved["mount_point"], resolved["mode"]
 
@@ -722,12 +772,16 @@ def dispatch_build(
         return False
 
     if format_disk:
-        clean_mount_workspace_keep_swap(vm, mount_point)
+        if is_reupload:
+            print(">>> [REUPLOAD] Ignoring format request; the source artifact must be preserved.")
+        else:
+            clean_mount_workspace_keep_swap(vm, mount_point)
 
     deploy_watchdog(vm)
     ensure_and_report_swap(vm, mount_point)
 
-    if not _check_existing_disk_data(
+    # Never offer to clean the workspace during a re-upload: the artifact lives there.
+    if not is_reupload and not _check_existing_disk_data(
         vm, target_disk=target_disk, mount_point=mount_point, branch=branch,
         target_label=target_label, target_type=target_type, target_name=name,
         version=str(version), disk_mode=disk_mode,

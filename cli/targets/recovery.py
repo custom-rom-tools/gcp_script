@@ -47,8 +47,7 @@ def prompt_recovery_device(recovery_label: str, recovery_key: str) -> str:
         index: dict[str, str] = {}
         num = 1
         for code, info in entries:
-            suffix = f"   {YELLOW}[Recommended - Unified sm7125 tree]{NC}" if code == "sm7125" else ""
-            print(f"   {GREEN}{num}){NC} {device_label(code, info)}{suffix}")
+            print(f"   {GREEN}{num}){NC} {device_label(code, info)}")
             index[str(num)] = code
             num += 1
 
@@ -58,7 +57,7 @@ def prompt_recovery_device(recovery_label: str, recovery_key: str) -> str:
         print(f"   {RED}q){NC} Quit")
         print(f"{CYAN}{'-' * 65}{NC}")
 
-        def_dev = entries[0][0] if entries else "sm7125"
+        def_dev = entries[0][0] if entries else ""
         choice = read_input(f" Select device [0-{num}, q, default: 1 ({def_dev})]: ").strip().lower() or "1"
         if choice == "0":
             return ""
@@ -99,7 +98,7 @@ def submenu_recovery_builds(vm: dict) -> None:
 
     while True:
         clear_screen()
-        print_header("RECOVERY BUILDS MENU (sm7125)")
+        print_header("RECOVERY BUILDS MENU")
         print(" Choose Recovery Project:\n")
         print(f"   {GREEN}1){NC} {ofrp_name} Recovery")
         print(f"   {GREEN}2){NC} {twrp_name} Recovery")
@@ -119,9 +118,9 @@ def submenu_recovery_builds(vm: dict) -> None:
             if dev:
                 _run_recovery_build(vm, "twrp", f"{twrp_name} ({dev})", dev)
         elif choice == "3":
-            dev = prompt_recovery_device("OrangeFox + TWRP Batch", "ofrp")
+            dev = prompt_recovery_device(f"{ofrp_name} + {twrp_name} Batch", "ofrp")
             if dev:
-                _run_recovery_build(vm, "all", f"OrangeFox + TWRP Batch ({dev})", dev)
+                _run_recovery_build(vm, "all", f"{ofrp_name} + {twrp_name} Batch ({dev})", dev)
         else:
             print(f"{RED}Invalid choice.{NC}")
             pause()

@@ -13,8 +13,9 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 import xml.etree.ElementTree as ET
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 
@@ -127,48 +128,98 @@ def find_target_repos(repo_root: Path) -> list[Path]:
     return sorted(found)
 
 
+def _git(repo_dir: Path, args: list[str], timeout: int = 300) -> bool:
+    """Run one git command in a repository without ever blocking the cleanup forever."""
+    try:
+        res = subprocess.run(
+            ["git", "-C", str(repo_dir), *args],
+            capture_output=True,
+            timeout=timeout,
+        )
+        return res.returncode == 0
+    except (subprocess.TimeoutExpired, OSError):
+        return False
+
+
+def _reset_single_repo(repo_dir: Path, repo_root: Path) -> str | None:
+    """Reset one repo-managed target repository. Returns a short status line or None."""
+    rel = str(repo_dir.relative_to(repo_root))
+
+    # Clean locks inside repo
+    for lock in ["index.lock", "HEAD.lock", "config.lock"]:
+        lp = repo_dir / ".git" / lock
+        if lp.is_file():
+            try:
+                lp.unlink()
+            except OSError:
+                pass
+
+    # Detach from any branch and discard tracked modifications in one pass.
+    # Fall back to reset --hard for unusual repositories where --detach fails.
+    if not _git(repo_dir, ["checkout", "-f", "--detach"]):
+        _git(repo_dir, ["reset", "--hard", "HEAD"])
+    # Remove untracked patch leftovers, but keep ignored build outputs so
+    # incremental builds remain fast. This is much quicker than `clean -fdx`
+    # because git does not have to walk every ignored directory.
+    _git(repo_dir, ["clean", "-fd"])
+    return rel
+
+
 def reset_manual_repos(repo_root: Path) -> None:
     """Delink unmanaged clones and reset dirty/branch conflicts on repos before repo sync."""
     target_repos = find_target_repos(repo_root)
     if not target_repos:
         return
 
-    print(f">>> Inspecting {len(target_repos)} target repositories...")
+    print(f">>> Inspecting {len(target_repos)} target repositories...", flush=True)
+
+    # 1. Delink manual symlinks and remove unmanaged clones (filesystem ops, sequential)
+    repo_managed: list[Path] = []
     for repo_dir in target_repos:
         rel = repo_dir.relative_to(repo_root)
 
-        # 1. Delink manual symlinks
         if repo_dir.is_symlink():
             print(f">>> Removing manual symlink: {rel}")
             repo_dir.unlink()
             continue
 
-        # 2. If it's a standalone manual git clone (not managed by repo), remove it
         if not is_repo_managed(repo_dir, repo_root):
             print(f">>> Removing manual/unmanaged clone: {rel}")
             shutil.rmtree(repo_dir, ignore_errors=True)
             continue
 
-        # 3. Clean locks inside repo
-        for lock in ["index.lock", "HEAD.lock", "config.lock"]:
-            lp = repo_dir / ".git" / lock
-            if lp.is_file():
-                try:
-                    lp.unlink()
-                except OSError:
-                    pass
+        repo_managed.append(repo_dir)
 
-        # 4. Reset uncommitted changes, old patches, and detach HEAD
-        subprocess.run(["git", "-C", str(repo_dir), "reset", "--hard", "HEAD"], capture_output=True)
-        subprocess.run(["git", "-C", str(repo_dir), "clean", "-fdx"], capture_output=True)
-        subprocess.run(["git", "-C", str(repo_dir), "checkout", "-f", "--detach"], capture_output=True)
+    # 2. Parallelize per-repo git restores (the slow part with 78+ repos)
+    if repo_managed:
+        workers = min(16, os.cpu_count() or 4)
+        started = time.monotonic()
+        print(
+            f">>> [CLEAN] Restoring {len(repo_managed)} repositories in parallel "
+            f"({workers} workers)...",
+            flush=True,
+        )
+        done = 0
+        with ThreadPoolExecutor(max_workers=workers) as executor:
+            futures = {executor.submit(_reset_single_repo, r, repo_root): r for r in repo_managed}
+            for fut in as_completed(futures):
+                done += 1
+                try:
+                    fut.result()
+                except Exception:
+                    pass
+                if done % 10 == 0 or done == len(repo_managed):
+                    print(f"\r>>> [CLEAN] Restored {done}/{len(repo_managed)} repositories...", end="", flush=True)
+        elapsed = time.monotonic() - started
+        print(f"\r>>> [CLEAN] Restored {len(repo_managed)} repositories in {elapsed:.1f}s.          ", flush=True)
 
     # Reset common patched core repositories if present
     for core in ["build/soong", "bootable/recovery"]:
         core_dir = repo_root / core
         if (core_dir / ".git").exists():
-            subprocess.run(["git", "-C", str(core_dir), "reset", "--hard", "HEAD"], capture_output=True)
-            subprocess.run(["git", "-C", str(core_dir), "clean", "-fdx"], capture_output=True)
+            _git(core_dir, ["reset", "--hard", "HEAD"])
+            _git(core_dir, ["clean", "-fd"])
+
 
 
 def reset_all_dirty_repos(repo_root: Path) -> None:
@@ -200,10 +251,11 @@ def reset_all_dirty_repos(repo_root: Path) -> None:
     def _check_and_reset(p: Path) -> str | None:
         try:
             r = subprocess.run(
-                ["git", "-C", str(p), "status", "--porcelain"],
+                # --no-optional-locks avoids index.lock contention when scanning in parallel
+                ["git", "--no-optional-locks", "-C", str(p), "status", "--porcelain"],
                 capture_output=True,
                 text=True,
-                timeout=15,
+                timeout=30,
             )
             if r.returncode == 0 and r.stdout.strip():
                 rel = str(p.relative_to(repo_root))
@@ -214,14 +266,23 @@ def reset_all_dirty_repos(repo_root: Path) -> None:
             pass
         return None
 
-    workers = min(32, os.cpu_count() or 4)
+    workers = min(16, os.cpu_count() or 4)
+    started = time.monotonic()
+    print(f">>> [CLEAN] Scanning {len(repos)} repositories for local changes ({workers} workers)...", flush=True)
+    reset_list: list[str] = []
     with ThreadPoolExecutor(max_workers=workers) as executor:
-        reset_list = [r for r in executor.map(_check_and_reset, repos) if r]
+        futures = [executor.submit(_check_and_reset, r) for r in repos]
+        for fut in as_completed(futures):
+            rel = fut.result()
+            if rel:
+                reset_list.append(rel)
 
     if reset_list:
         print(f">>> [CLEAN] Reset {len(reset_list)} repository/repositories with local changes:")
-        for r in reset_list:
+        for r in sorted(reset_list):
             print(f"    - {r}")
+    print(f">>> [CLEAN] Dirty-repo scan completed in {time.monotonic() - started:.1f}s.", flush=True)
+
 
 
 def main() -> int:

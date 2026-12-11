@@ -171,7 +171,7 @@ def discover_candidates(search_dir: Path, build_type: str, remote_subdir: str = 
             z for z in kernel_zips
             if any(k in z.name.lower() for k in ("kernel", "atoll", "ksu", "sukisu", "anykernel"))
         ]
-        chosen_kernel_zips = kernel_branded or kernel_zips
+        chosen_kernel_zips = kernel_branded
         if chosen_kernel_zips:
             chosen_kernel_zips.sort(key=get_build_sort_key, reverse=True)
             candidates.append(chosen_kernel_zips[0])
