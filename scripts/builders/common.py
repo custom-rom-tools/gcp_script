@@ -259,6 +259,7 @@ def invoke_helper(script_name: str, args: list[str], cwd: Path) -> int:
 
 
 def clean_sources(work_dir: Path) -> None:
+    announce_stage("clean", "Clean Sources")
     if invoke_helper("clean.py", [], work_dir) != 0:
         raise RuntimeError("Source cleanup failed; refusing to run repo sync.")
 

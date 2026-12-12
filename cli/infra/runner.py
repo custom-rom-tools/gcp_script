@@ -514,18 +514,10 @@ notify_vm_status(sys.argv[1], reason=sys.argv[2])
 EOF_VM_NOTIFY
 }}
 
-if [ "$WRAPPER_SHUTDOWN" = 'true' ]; then
+if [ "$WRAPPER_SHUTDOWN" = 'true' ] && [ "$BUILD_EXIT" -eq 0 ] && [[ "$GCP_META_STATUS" != CANCELLED* ]]; then
     sudo rm -f /run/gcp-build-shutdown-pending 2>/dev/null || true
-    if [[ "$GCP_META_STATUS" == CANCELLED* ]]; then
-        _SHUT_SUMMARY="Build cancelled"
-        _SHUT_REASON="Build was cancelled; powering off VM as requested."
-    elif [ "$BUILD_EXIT" -eq 0 ]; then
-        _SHUT_SUMMARY="Build succeeded"
-        _SHUT_REASON="Build and upload finished cleanly; powering off VM."
-    else
-        _SHUT_SUMMARY="Build failed (exit code $BUILD_EXIT)"
-        _SHUT_REASON="Build failed (exit code $BUILD_EXIT); powering off VM as requested."
-    fi
+    _SHUT_SUMMARY="Build succeeded"
+    _SHUT_REASON="Build and upload finished cleanly; powering off VM."
     echo -e "\\n\\033[1;33m>>> $_SHUT_SUMMARY. Auto-shutdown requested: Powering off VM in 30 seconds...\\033[0m"
     echo -e '\\033[1;33m>>> Press any key to cancel shutdown and keep the VM online for inspection...\\033[0m'
     if read -t 30 -n 1 -s -r; then
@@ -547,9 +539,16 @@ if [ "$WRAPPER_SHUTDOWN" = 'true' ]; then
     fi
 else
     date +%s | sudo tee /run/gcp-build-shutdown-pending >/dev/null 2>&1 || true
-    echo ""
-    _vm_notify ONLINE "Auto-shutdown disabled for this build."
-    echo -e '\\033[1;36m>>> VM will remain alive and automatically power off after 30 minutes of idle.\\033[0m'
+    if [ "$BUILD_EXIT" -eq 0 ]; then
+        _vm_notify ONLINE "Auto-shutdown disabled for this build."
+        echo -e '\\033[1;36m>>> VM will remain alive and automatically power off after 30 minutes of idle.\\033[0m'
+    elif [ "$BUILD_EXIT" -eq 130 ] || [ "$BUILD_EXIT" -eq 143 ] || [ -e /run/gcp-build-cancel-requested ]; then
+        _vm_notify ONLINE "Build cancelled; VM will remain available and power off after 30 minutes of idle."
+        echo -e '\\033[1;36m>>> Build cancelled. VM will remain available and power off after 30 minutes of idle.\\033[0m'
+    else
+        _vm_notify ONLINE "Build failed; VM will remain available for inspection and power off after 30 minutes of idle."
+        echo -e '\\033[1;36m>>> Build failed. VM will remain available for inspection and power off after 30 minutes of idle.\\033[0m'
+    fi
 fi
 
 echo -e '\\n\\033[1;36m============================================================\\033[0m'
@@ -825,7 +824,16 @@ def dispatch_build(
     target_disk, mount_point, disk_mode = resolved["disk"], resolved["mount_point"], resolved["mode"]
 
     print(f"\n>>> Initializing VM and storage ({target_disk} -> {mount_point})...")
-    if not ensure_vm_online(vm) or not ensure_running(vm, target_disk, mount_point):
+    if not ensure_vm_online(vm):
+        print(">>> Error: Could not prepare the VM.")
+        return False
+
+    from cli.infra.tool import sync_env_to_vm
+
+    if not sync_env_to_vm(vm):
+        print(">>> Error: Could not sync the local environment to the VM; refusing to start.")
+        return False
+    if not ensure_running(vm, target_disk, mount_point):
         print(">>> Error: Could not prepare the VM or build disk.")
         return False
 

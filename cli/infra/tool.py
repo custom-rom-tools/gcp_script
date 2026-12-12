@@ -44,6 +44,17 @@ def upload_env_file(vm: dict, local_path: str = ".env") -> bool:
     return True
 
 
+def sync_env_to_vm(vm: dict) -> bool:
+    """Sync the current local env file before starting a VM build or artifact operation."""
+    candidates = (REPO_ROOT / ".env", Path.cwd() / ".env", Path.home() / ".build_env")
+    env_file = next((path for path in candidates if path.is_file()), None)
+    if env_file is None:
+        print(">>> No local .env or ~/.build_env found; leaving the VM's existing ~/.build_env unchanged.")
+        return True
+    print(f">>> Syncing environment to VM before operation ({env_file.name})...", flush=True)
+    return upload_env_file(vm, str(env_file))
+
+
 def upload_sf_key(vm: dict, key_path: str = "") -> bool:
     resolved_path = key_path or os.environ.get("SF_KEY_PATH", "").strip() or "~/.ssh/sf_key"
     key = Path(resolved_path).expanduser()
