@@ -49,10 +49,16 @@ def _sync_git_repo(
         f"git -C {shlex.quote(str(repo_dir))} fetch --depth={depth} origin {shlex.quote(branch)}",
         f"git -C {shlex.quote(str(repo_dir))} checkout -B {shlex.quote(branch)} FETCH_HEAD",
     ]
-    if clean_tree:
-        cmds.append(f"git -C {shlex.quote(str(repo_dir))} reset --hard FETCH_HEAD")
-        cmds.append(f"git -C {shlex.quote(str(repo_dir))} clean -fdx")
     run_command(shell_join(cmds), label=label)
+    if clean_tree:
+        announce_stage("clean", f"Clean {repo_dir.name}")
+        run_command(
+            shell_join([
+                f"git -C {shlex.quote(str(repo_dir))} reset --hard FETCH_HEAD",
+                f"git -C {shlex.quote(str(repo_dir))} clean -fdx",
+            ]),
+            label=f">>> Cleaning {repo_dir.name}",
+        )
 
 
 def _ensure_kernel_host_tools() -> None:
@@ -195,6 +201,7 @@ def build_standalone_kernel(
         f" Workspace : {work_dir}"
     )
 
+    announce_stage("init", "Prepare Kernel Workspace")
     _ensure_kernel_host_tools()
 
     announce_stage("sync", f"Sync Kernel & Toolchains ({kernel_branch})")

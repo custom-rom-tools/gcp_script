@@ -264,6 +264,19 @@ def get_instance_machine_type(vm: dict) -> str:
     return ((info.get("machineType", "") or "").rstrip("/").split("/")[-1]) if info else "UNKNOWN"
 
 
+def _notify_vm_started(vm: dict, machine_type: str) -> None:
+    try:
+        from shared.notify import notify_vm_status
+
+        notify_vm_status(
+            "STARTED",
+            reason=f"VM '{vm['instance']}' started successfully with machine type {machine_type}.",
+            host=vm.get("instance", ""),
+        )
+    except Exception as exc:
+        print(f"⚠ VM started, but its notification could not be sent: {exc}", flush=True)
+
+
 def start_vm_with_failover(vm: dict, preferred_machine_type: str | None = None) -> bool:
     """Start in the configured size tier, with cheapest-first capacity failover."""
     if is_vm_running(vm):
@@ -315,6 +328,7 @@ def start_vm_with_failover(vm: dict, preferred_machine_type: str | None = None) 
         if start_res.returncode == 0:
             print(f"\n ✔ Resources acquired! VM {vm['instance']} is RUNNING with {candidate}!")
             invalidate_vm_cache(vm)
+            _notify_vm_started(vm, candidate)
             return wait_for_ssh(vm)
 
         err = f"{start_res.stdout}\n{start_res.stderr}".strip()
@@ -335,6 +349,7 @@ def start_vm_with_failover(vm: dict, preferred_machine_type: str | None = None) 
             if retry.returncode == 0:
                 print(f"\n ✔ Resources acquired! VM {vm['instance']} is RUNNING with {candidate}!")
                 invalidate_vm_cache(vm)
+                _notify_vm_started(vm, candidate)
                 return wait_for_ssh(vm)
             err_text = f"{retry.stdout}\n{retry.stderr}"
             print(f"    ✖ Retry failed: {parse_gcloud_error(err_text, vm.get('zone', ''))}")

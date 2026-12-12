@@ -28,6 +28,20 @@ HTTP_TIMEOUT_SECS = 15
 LOG_FILE_MAX_BYTES = 48 * 1024 * 1024  # Telegram Bot API document limit is 50 MB
 DISCORD_FILE_MAX_BYTES = 8 * 1024 * 1024  # Discord webhook attachment limit
 
+# Conservative send-pacing limits matching Telegram (~1/s private, 20/min group/channel)
+# and Discord webhook (5 req / 2s, ~30/min) ceilings to prevent HTTP 429 bans.
+TELEGRAM_PRIVATE_MIN_GAP_SECS = 1.1
+TELEGRAM_GROUP_MIN_GAP_SECS = 3.2
+TELEGRAM_PROGRESS_MIN_GAP_PRIVATE_SECS = 4.5
+TELEGRAM_PROGRESS_MIN_GAP_GROUP_SECS = 6.0
+TELEGRAM_SUBPHASE_MIN_GAP_SECS = 3.5
+DISCORD_WEBHOOK_MIN_GAP_SECS = 2.2
+RATE_LIMIT_MAX_SLEEP_SECS = 35.0
+RATE_LIMIT_MAX_RETRIES = 2
+
+_RATE_LOCK = threading.Lock()
+_NEXT_ALLOWED_AT: dict[str, float] = {}
+
 _LINK_PREFIX_RE = re.compile(r"^\[\d{4}-\d{2}-\d{2}[^\]]+\]\s*")
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 _NINJA_PROGRESS_RE = re.compile(r"^\[\s*(\d+)%\s+(\d+)/(\d+)[^\]]*\]\s*(.*)$")
@@ -46,6 +60,7 @@ _IGNORED_FS_TYPES = frozenset({"proc", "sysfs", "devtmpfs", "devpts", "tmpfs", "
 _BUILD_STAGE_PIPELINES = {
     "rom": (
         ("init", "Init Manifest"),
+        ("clean", "Clean Sources"),
         ("sync", "Sync Sources"),
         ("patch", "Apply Patches"),
         ("config", "Configure Soong"),
@@ -62,6 +77,7 @@ _BUILD_STAGE_PIPELINES = {
     ),
     "recovery": (
         ("init", "Init Manifest"),
+        ("clean", "Clean Sources"),
         ("sync", "Sync Sources"),
         ("patch", "Apply Patches"),
         ("config", "Configure Soong"),
@@ -69,7 +85,9 @@ _BUILD_STAGE_PIPELINES = {
         ("upload", "Upload Release"),
     ),
     "kernel": (
-        ("sync", "Sync Kernel & Toolchains"),
+        ("init", "Init Manifest"),
+        ("clean", "Clean Sources"),
+        ("sync", "Sync Sources"),
         ("patch", "Apply Patches"),
         ("compile", "Compile Kernel"),
         ("package", "Package AnyKernel3"),
@@ -77,6 +95,7 @@ _BUILD_STAGE_PIPELINES = {
     ),
     "linux": (
         ("init", "Init Manifest"),
+        ("clean", "Clean Sources"),
         ("sync", "Sync Sources"),
         ("patch", "Apply Patches"),
         ("config", "Configure Soong"),
@@ -523,6 +542,70 @@ def _chunk_text(text: str, limit: int) -> list[str]:
     return chunks
 
 
+def _telegram_rate_spec(chat_id: str) -> tuple[str, float]:
+    cid = str(chat_id).strip()
+    gap = TELEGRAM_GROUP_MIN_GAP_SECS if cid.startswith("-") else TELEGRAM_PRIVATE_MIN_GAP_SECS
+    return f"tg:{cid}", gap
+
+
+def _discord_rate_spec(webhook_url: str) -> tuple[str, float]:
+    return f"dc:{webhook_url.strip()}", DISCORD_WEBHOOK_MIN_GAP_SECS
+
+
+def _reserve_rate_slot(rate_key: str, min_gap: float) -> None:
+    """Serialize outgoing requests per target so send/edit frequency stays under API caps."""
+    if not rate_key or min_gap <= 0:
+        return
+    with _RATE_LOCK:
+        now = time.monotonic()
+        next_at = _NEXT_ALLOWED_AT.get(rate_key, 0.0)
+        slot_at = now if now >= next_at else next_at
+        _NEXT_ALLOWED_AT[rate_key] = slot_at + min_gap
+        wait = slot_at - now
+    if wait > 0:
+        time.sleep(wait)
+
+
+def _record_rate_cooldown(rate_key: str, delay_secs: float) -> None:
+    if not rate_key or delay_secs <= 0:
+        return
+    with _RATE_LOCK:
+        until = time.monotonic() + min(delay_secs, RATE_LIMIT_MAX_SLEEP_SECS)
+        if until > _NEXT_ALLOWED_AT.get(rate_key, 0.0):
+            _NEXT_ALLOWED_AT[rate_key] = until
+
+
+def _extract_retry_after(headers, parsed_body: dict) -> float:
+    for container in (parsed_body.get("parameters") or {}, parsed_body):
+        val = container.get("retry_after")
+        if val is not None:
+            try:
+                return max(0.0, float(val))
+            except (TypeError, ValueError):
+                pass
+    if headers:
+        for hdr in ("Retry-After", "X-RateLimit-Reset-After"):
+            raw = headers.get(hdr)
+            if raw is not None:
+                try:
+                    return max(0.0, float(raw))
+                except (TypeError, ValueError):
+                    pass
+    return 0.0
+
+
+def _apply_response_rate_headers(rate_key: str, headers) -> None:
+    if not rate_key or not headers:
+        return
+    remaining = headers.get("X-RateLimit-Remaining")
+    reset_after = headers.get("X-RateLimit-Reset-After")
+    if remaining is not None and str(remaining).strip() == "0" and reset_after is not None:
+        try:
+            _record_rate_cooldown(rate_key, max(0.0, float(reset_after)) + 0.15)
+        except (TypeError, ValueError):
+            pass
+
+
 def _request_json(
     url: str,
     payload: dict | None,
@@ -530,59 +613,122 @@ def _request_json(
     *,
     method: str = "POST",
     timeout: int = HTTP_TIMEOUT_SECS,
+    rate_key: str = "",
+    min_gap: float = 0.0,
+    retry_on_429: bool = True,
 ) -> tuple[bool, dict]:
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
-    req = urllib.request.Request(
-        url,
-        data=data,
-        headers={"Content-Type": "application/json", "User-Agent": "gcp-rom-farm/1.0"},
-        method=method,
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            raw = resp.read().decode("utf-8", errors="replace").strip()
-            parsed = json.loads(raw) if raw.startswith("{") else {}
-            return 200 <= resp.status < 300, parsed
-    except urllib.error.HTTPError as exc:
-        body = ""
+    attempts = (1 + RATE_LIMIT_MAX_RETRIES) if retry_on_429 else 1
+    for attempt in range(1, attempts + 1):
+        _reserve_rate_slot(rate_key, min_gap)
+        req = urllib.request.Request(
+            url,
+            data=data,
+            headers={"Content-Type": "application/json", "User-Agent": "gcp-rom-farm/1.0"},
+            method=method,
+        )
         try:
-            body = exc.read().decode("utf-8", errors="replace").strip()[:240]
-        except Exception:
-            pass
-        if "message is not modified" in body.lower():
-            return True, {}
-        parsed_err = {}
-        try:
-            if body.startswith("{"):
-                parsed_err = json.loads(body)
-        except Exception:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                _apply_response_rate_headers(rate_key, getattr(resp, "headers", None))
+                raw = resp.read().decode("utf-8", errors="replace").strip()
+                parsed = json.loads(raw) if raw.startswith("{") else {}
+                return 200 <= resp.status < 300, parsed
+        except urllib.error.HTTPError as exc:
+            body = ""
+            try:
+                body = exc.read().decode("utf-8", errors="replace").strip()[:240]
+            except Exception:
+                pass
+            if "message is not modified" in body.lower():
+                return True, {}
             parsed_err = {}
-        print(f">>> [WARN] {service} HTTP {exc.code}: {body or exc.reason}", flush=True)
-        return False, {"http_code": exc.code, "body": body, **parsed_err}
-    except Exception as exc:
-        print(f">>> [WARN] {service} request failed: {type(exc).__name__}", flush=True)
-        return False, {}
+            try:
+                if body.startswith("{"):
+                    parsed_err = json.loads(body)
+            except Exception:
+                parsed_err = {}
+            exc_headers = getattr(exc, "headers", None)
+            _apply_response_rate_headers(rate_key, exc_headers)
+            retry_after = _extract_retry_after(exc_headers, parsed_err)
+            if exc.code == 429:
+                cooldown = (retry_after + 0.5) if retry_after > 0 else (5.0 * attempt)
+                _record_rate_cooldown(rate_key, cooldown)
+                if retry_on_429 and attempt < attempts:
+                    print(f">>> [WARN] {service} HTTP 429: waiting {cooldown:.1f}s before retry ({attempt}/{attempts - 1})", flush=True)
+                    time.sleep(min(cooldown, RATE_LIMIT_MAX_SLEEP_SECS))
+                    continue
+            print(f">>> [WARN] {service} HTTP {exc.code}: {body or exc.reason}", flush=True)
+            return False, {"http_code": exc.code, "body": body, **parsed_err}
+        except Exception as exc:
+            print(f">>> [WARN] {service} request failed: {type(exc).__name__}", flush=True)
+            return False, {}
+    return False, {}
 
 
-def _post_request(req: urllib.request.Request, service: str, *, timeout: int) -> bool:
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return 200 <= resp.status < 300
-    except urllib.error.HTTPError as exc:
-        body = ""
+def _post_request(
+    req: urllib.request.Request,
+    service: str,
+    *,
+    timeout: int,
+    rate_key: str = "",
+    min_gap: float = 0.0,
+    retry_on_429: bool = True,
+) -> bool:
+    attempts = (1 + RATE_LIMIT_MAX_RETRIES) if retry_on_429 else 1
+    for attempt in range(1, attempts + 1):
+        _reserve_rate_slot(rate_key, min_gap)
         try:
-            body = exc.read().decode("utf-8", errors="replace").strip()[:200]
-        except Exception:
-            pass
-        print(f">>> [WARN] {service} HTTP {exc.code}: {body or exc.reason}", flush=True)
-        return False
-    except Exception as exc:
-        print(f">>> [WARN] {service} request failed: {type(exc).__name__}", flush=True)
-        return False
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                _apply_response_rate_headers(rate_key, getattr(resp, "headers", None))
+                return 200 <= resp.status < 300
+        except urllib.error.HTTPError as exc:
+            body = ""
+            try:
+                body = exc.read().decode("utf-8", errors="replace").strip()[:200]
+            except Exception:
+                pass
+            parsed_err = {}
+            try:
+                if body.startswith("{"):
+                    parsed_err = json.loads(body)
+            except Exception:
+                parsed_err = {}
+            exc_headers = getattr(exc, "headers", None)
+            _apply_response_rate_headers(rate_key, exc_headers)
+            retry_after = _extract_retry_after(exc_headers, parsed_err)
+            if exc.code == 429:
+                cooldown = (retry_after + 0.5) if retry_after > 0 else (5.0 * attempt)
+                _record_rate_cooldown(rate_key, cooldown)
+                if retry_on_429 and attempt < attempts:
+                    print(f">>> [WARN] {service} HTTP 429: waiting {cooldown:.1f}s before retry ({attempt}/{attempts - 1})", flush=True)
+                    time.sleep(min(cooldown, RATE_LIMIT_MAX_SLEEP_SECS))
+                    continue
+            print(f">>> [WARN] {service} HTTP {exc.code}: {body or exc.reason}", flush=True)
+            return False
+        except Exception as exc:
+            print(f">>> [WARN] {service} request failed: {type(exc).__name__}", flush=True)
+            return False
+    return False
 
 
-def _post_json(url: str, payload: dict, service: str) -> bool:
-    ok, _ = _request_json(url, payload, service, method="POST")
+def _post_json(
+    url: str,
+    payload: dict,
+    service: str,
+    *,
+    rate_key: str = "",
+    min_gap: float = 0.0,
+    retry_on_429: bool = True,
+) -> bool:
+    ok, _ = _request_json(
+        url,
+        payload,
+        service,
+        method="POST",
+        rate_key=rate_key,
+        min_gap=min_gap,
+        retry_on_429=retry_on_429,
+    )
     return ok
 
 
@@ -614,6 +760,7 @@ def _send_telegram_to_chat(chat_id: str, message: str, *, parse_mode: str = "HTM
     token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
     if not token or not chat_id:
         return False
+    rate_key, min_gap = _telegram_rate_spec(chat_id)
     url = f"https://api.telegram.org/bot{token}/sendMessage"
     all_ok = True
     for chunk in _chunk_text(message, TELEGRAM_MAX_LEN):
@@ -623,7 +770,7 @@ def _send_telegram_to_chat(chat_id: str, message: str, *, parse_mode: str = "HTM
             "parse_mode": parse_mode,
             "disable_web_page_preview": True,
         }
-        if not _post_json(url, payload, "Telegram"):
+        if not _post_json(url, payload, "Telegram", rate_key=rate_key, min_gap=min_gap):
             all_ok = False
     return all_ok
 
@@ -653,6 +800,7 @@ def send_telegram_tracked(message: str, *, parse_mode: str = "HTML") -> dict[str
     url = f"https://api.telegram.org/bot{token}/sendMessage"
     trimmed = _chunk_text(message, TELEGRAM_MAX_LEN)[0]
     for chat_id in chat_ids:
+        rate_key, min_gap = _telegram_rate_spec(chat_id)
         ok, resp = _request_json(
             url,
             {
@@ -662,6 +810,8 @@ def send_telegram_tracked(message: str, *, parse_mode: str = "HTML") -> dict[str
                 "disable_web_page_preview": True,
             },
             "Telegram",
+            rate_key=rate_key,
+            min_gap=min_gap,
         )
         msg_id = (resp.get("result") or {}).get("message_id")
         if ok and isinstance(msg_id, int):
@@ -669,11 +819,19 @@ def send_telegram_tracked(message: str, *, parse_mode: str = "HTML") -> dict[str
     return msg_ids
 
 
-def edit_telegram_message(chat_id: str, message_id: int, message: str, *, parse_mode: str = "HTML") -> tuple[bool, bool, float]:
+def edit_telegram_message(
+    chat_id: str,
+    message_id: int,
+    message: str,
+    *,
+    parse_mode: str = "HTML",
+    retry_on_429: bool = False,
+) -> tuple[bool, bool, float]:
     """Update an existing Telegram message in-place; returns `(ok, missing_msg, retry_after_secs)`."""
     token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
     if not token or not chat_id or not message_id:
         return False, True, 0.0
+    rate_key, min_gap = _telegram_rate_spec(chat_id)
     url = f"https://api.telegram.org/bot{token}/editMessageText"
     ok, err = _request_json(
         url,
@@ -685,6 +843,9 @@ def edit_telegram_message(chat_id: str, message_id: int, message: str, *, parse_
             "disable_web_page_preview": True,
         },
         "Telegram Edit",
+        rate_key=rate_key,
+        min_gap=min_gap,
+        retry_on_429=retry_on_429,
     )
     if ok:
         return True, False, 0.0
@@ -714,6 +875,7 @@ def send_telegram_document(
     url = f"https://api.telegram.org/bot{token}/sendDocument"
     all_ok = True
     for chat_id in chat_ids:
+        rate_key, min_gap = _telegram_rate_spec(chat_id)
         fields = {"chat_id": chat_id, "parse_mode": parse_mode}
         if caption:
             fields["caption"] = caption[:1024]
@@ -724,7 +886,7 @@ def send_telegram_document(
             headers={"Content-Type": content_type, "User-Agent": "gcp-rom-farm/1.0"},
             method="POST",
         )
-        if not _post_request(req, "Telegram Document", timeout=timeout):
+        if not _post_request(req, "Telegram Document", timeout=timeout, rate_key=rate_key, min_gap=min_gap):
             all_ok = False
     return all_ok
 
@@ -741,6 +903,7 @@ def send_discord(
     webhook_url = os.environ.get("DISCORD_WEBHOOK_URL", "").strip()
     if not webhook_url:
         return False
+    rate_key, min_gap = _discord_rate_spec(webhook_url)
 
     desc = description
     if len(desc) > DISCORD_DESC_MAX_LEN:
@@ -759,7 +922,7 @@ def send_discord(
     if footer:
         embed["footer"] = {"text": footer[:2048]}
 
-    return _post_json(webhook_url, {"embeds": [embed]}, "Discord")
+    return _post_json(webhook_url, {"embeds": [embed]}, "Discord", rate_key=rate_key, min_gap=min_gap)
 
 
 def send_discord_file(
@@ -773,6 +936,7 @@ def send_discord_file(
     webhook_url = os.environ.get("DISCORD_WEBHOOK_URL", "").strip()
     if not webhook_url or not file_path.is_file():
         return False
+    rate_key, min_gap = _discord_rate_spec(webhook_url)
 
     size = file_path.stat().st_size
     if size == 0 or size > DISCORD_FILE_MAX_BYTES:
@@ -791,7 +955,7 @@ def send_discord_file(
         headers={"Content-Type": content_type, "User-Agent": "gcp-rom-farm/1.0"},
         method="POST",
     )
-    return _post_request(req, "Discord File", timeout=HTTP_TIMEOUT_SECS)
+    return _post_request(req, "Discord File", timeout=HTTP_TIMEOUT_SECS, rate_key=rate_key, min_gap=min_gap)
 
 
 def _clean_links(raw_links: list[str] | None) -> list[str]:
@@ -1050,10 +1214,7 @@ def _deliver_final_telegram_card(msg_html: str, tracked_tg: dict[str, int] | Non
             if not _send_telegram_to_chat(chat_id, msg_html):
                 all_ok = False
             continue
-        ok, missing, retry_after = edit_telegram_message(chat_id, msg_id, msg_html)
-        if not ok and not missing and retry_after > 0:
-            time.sleep(min(retry_after + 0.5, 20.0))
-            ok, missing, _ = edit_telegram_message(chat_id, msg_id, msg_html)
+        ok, missing, _ = edit_telegram_message(chat_id, msg_id, msg_html, retry_on_429=True)
         if not ok:
             if not _send_telegram_to_chat(chat_id, msg_html):
                 all_ok = False
@@ -1139,7 +1300,18 @@ def notify_build_start(
     _load_runtime_env()
     has_tg, has_dc = _has_telegram(), _has_discord()
     if not has_tg and not has_dc:
+        print(
+            ">>> [NOTIFY] No Telegram or Discord credentials loaded in this VM; "
+            "check ~/.build_env and sync the env file if needed.",
+            flush=True,
+        )
         return {"telegram": False, "discord": False}
+    if not has_dc:
+        print(
+            ">>> [NOTIFY] Discord is disabled: DISCORD_WEBHOOK_URL is not set in this VM's environment "
+            "(sync the env file to ~/.build_env).",
+            flush=True,
+        )
 
     host = socket.gethostname()
     parsed = _parse_target_details(target_desc)
@@ -1293,7 +1465,7 @@ class BuildProgressReporter:
         batch_info: str = "",
         preset_stages: dict[str, str] | None = None,
         poll_secs: float = 0.5,
-        heartbeat_secs: float = 10.0,
+        heartbeat_secs: float = 12.0,
         pct_step: int = 1,
     ) -> None:
         self.target_desc = target_desc
@@ -1353,7 +1525,15 @@ class BuildProgressReporter:
         for ev_ts, ev_key, ev_label in events:
             mapped_key = ev_key
             new_subphase = ""
-            if ev_key == "compile" and "config" in self._pipeline_keys:
+            nested_port_rom_base = self._build_type == "port_rom" and (
+                ev_key in ("init", "clean", "sync", "config", "compile")
+                or (ev_key == "patch" and not ev_label.startswith("Patch & Repack OEM"))
+            )
+            if nested_port_rom_base:
+                mapped_key = "base"
+                new_subphase = ev_label or ev_key.replace("_", " ").title()
+                ev_label = "Prepare Base ROM"
+            elif ev_key == "compile" and "config" in self._pipeline_keys:
                 mapped_key = "config"
                 ev_label = "Configure Soong"
                 new_subphase = "Lunch"
@@ -1541,7 +1721,14 @@ class BuildProgressReporter:
         last_stage_key = ""
         last_subphase = ""
         last_pct_bucket = -1
+        last_dc_quarter = 0
         last_sent_at = 0.0
+        has_group_chat = any(cid.startswith("-") for cid in _telegram_chat_ids())
+        min_pct_gap = (
+            TELEGRAM_PROGRESS_MIN_GAP_GROUP_SECS
+            if has_group_chat
+            else TELEGRAM_PROGRESS_MIN_GAP_PRIVATE_SECS
+        )
 
         # Wake immediately on first stage announcement (max 1.5s wait)
         _STAGE_WAKE_EVENT.wait(timeout=1.5)
@@ -1566,20 +1753,26 @@ class BuildProgressReporter:
             subphase_changed = subphase != last_subphase
             if stage_changed or subphase_changed:
                 last_pct_bucket = -1
+            if stage_changed:
+                last_dc_quarter = 0
             pct_jumped = pct is not None and (pct_bucket > last_pct_bucket or (pct > 0 and last_pct_bucket < 0))
             heartbeat_due = (now - last_sent_at) >= self.heartbeat_secs
+            since_last = now - last_sent_at
             retry_until = float(self._tracked_tg.get("_retry_until", 0.0) or 0.0) if isinstance(self._tracked_tg, dict) else 0.0
 
             if now < retry_until:
                 need_update = False
-            elif stage_changed or subphase_changed or heartbeat_due:
+            elif stage_changed or heartbeat_due:
                 need_update = True
-            elif pct_jumped and (now - last_sent_at) >= 4.0:
+            elif subphase_changed and since_last >= TELEGRAM_SUBPHASE_MIN_GAP_SECS:
+                need_update = True
+            elif pct_jumped and since_last >= min_pct_gap:
                 need_update = True
             else:
                 need_update = False
             if need_update:
-                dc_milestone = stage_changed or (pct is not None and pct // 25 > (last_pct_bucket * self.pct_step) // 25)
+                cur_dc_quarter = (pct // 25) if pct is not None else -1
+                dc_milestone = stage_changed or (pct is not None and pct > 0 and cur_dc_quarter > last_dc_quarter)
                 tg_ids = {k: v for k, v in self._tracked_tg.items() if not str(k).startswith("_")} if isinstance(self._tracked_tg, dict) else {}
                 self._tracked_tg = notify_build_progress(
                     self.target_desc,
@@ -1601,7 +1794,9 @@ class BuildProgressReporter:
                 last_subphase = subphase
                 if pct_bucket > last_pct_bucket:
                     last_pct_bucket = pct_bucket
-                last_sent_at = now
+                if cur_dc_quarter > last_dc_quarter:
+                    last_dc_quarter = cur_dc_quarter
+                last_sent_at = time.monotonic()
 
             _STAGE_WAKE_EVENT.wait(timeout=self.poll_secs)
 
@@ -1858,7 +2053,9 @@ def notify_vm_status(
     host = (host or "").strip() or socket.gethostname()
     norm = (state or "STATUS").upper()
     if norm in ("POWERING_OFF", "SHUTDOWN", "OFF", "STOPPED"):
-        emoji, title, billing_note, color = "🔌", "VM POWERING OFF (BILLING PAUSED)", "Compute charges paused until VM is restarted.", 0x95A5A6
+        emoji, title, billing_note, color = "🔌", "VM POWERING OFF", "Compute charges paused until VM is restarted.", 0x95A5A6
+    elif norm in ("STARTED", "POWERING_ON", "BOOTED"):
+        emoji, title, billing_note, color = "🟢", "VM STARTED", "Compute charges are active while the VM is running.", 0x57F287
     elif norm in ("ONLINE", "RUNNING", "KEPT_ONLINE"):
         emoji, title, billing_note, color = "🟢", "VM REMAINS ONLINE", "VM is still running (30-min idle watchdog active).", 0xFEE75C
     else:

@@ -8,8 +8,11 @@ Clean and align Android source projects before repo sync.
 - NOTE: NEVER touches out/ (intermediate build objects are 100% preserved).
 """
 
+from __future__ import annotations
+
 import argparse
 import os
+import signal
 import shutil
 import subprocess
 import sys
@@ -31,27 +34,85 @@ def kill_stale_processes() -> None:
 
 
 def clean_locks(repo_root: Path) -> None:
-    """Find and remove stale git/repo lock files and zero-byte corrupted index files."""
+    """Remove stale lock files from Git metadata without traversing source/object trees."""
     print(">>> Cleaning stale git & repo lock files...")
-
-    # 1. Clean locks inside .repo
     repo_meta = repo_root / ".repo"
-    if repo_meta.is_dir():
-        subprocess.run(["find", str(repo_meta), "-name", "*.lock", "-delete"], capture_output=True)
-        subprocess.run(["find", str(repo_meta), "-path", "*/.git/index", "-size", "0c", "-delete"], capture_output=True)
+    git_dirs: set[Path] = set()
 
-    # 2. Clean locks across source trees (excludes out/)
-    for folder in ["device", "vendor", "kernel", "hardware", "build", "bootable"]:
-        target_dir = repo_root / folder
-        if target_dir.is_dir():
-            subprocess.run(
-                ["find", str(target_dir), "(", "-name", "index.lock", "-o", "-name", "HEAD.lock", "-o", "-name", "config.lock", ")", "-delete"],
-                capture_output=True,
-            )
-            subprocess.run(
-                ["find", str(target_dir), "-path", "*/.git/index", "-size", "0c", "-delete"],
-                capture_output=True,
-            )
+    def add_git_dir(repo_dir: Path) -> None:
+        git_entry = repo_dir / ".git"
+        try:
+            if git_entry.is_symlink():
+                git_dir = git_entry.resolve()
+            elif git_entry.is_file():
+                pointer = git_entry.read_text(encoding="utf-8", errors="ignore").strip()
+                if not pointer.startswith("gitdir:"):
+                    return
+                git_dir = Path(pointer.partition(":")[2].strip())
+                if not git_dir.is_absolute():
+                    git_dir = repo_dir / git_dir
+                git_dir = git_dir.resolve()
+            elif git_entry.is_dir():
+                git_dir = git_entry.resolve()
+            else:
+                return
+            if git_dir.is_dir():
+                git_dirs.add(git_dir)
+        except OSError as exc:
+            print(f">>> [WARN] Could not inspect Git metadata at {git_entry}: {exc}", flush=True)
+
+    project_list = repo_meta / "project.list"
+    if project_list.is_file():
+        try:
+            for line in project_list.read_text(encoding="utf-8", errors="ignore").splitlines():
+                project = line.strip()
+                if project:
+                    add_git_dir(repo_root / project)
+        except OSError as exc:
+            print(f">>> [WARN] Could not read {project_list}: {exc}", flush=True)
+    else:
+        for repo_dir in find_target_repos(repo_root):
+            add_git_dir(repo_dir)
+        for project in ("frameworks/base", "build/make", "build/soong", "system/core", "bootable/recovery"):
+            add_git_dir(repo_root / project)
+
+    for repo_dir in (repo_meta / "manifests", repo_meta / "local_manifests", repo_meta / "repo"):
+        add_git_dir(repo_dir)
+    for git_dir in (repo_meta / "manifests.git",):
+        if git_dir.is_dir():
+            git_dirs.add(git_dir.resolve())
+
+    removed = 0
+    for git_dir in git_dirs:
+        try:
+            with os.scandir(git_dir) as entries:
+                for entry in entries:
+                    if entry.name.endswith(".lock"):
+                        Path(entry.path).unlink(missing_ok=True)
+                        removed += 1
+                    elif entry.name == "index" and entry.is_file(follow_symlinks=False) and entry.stat(follow_symlinks=False).st_size == 0:
+                        Path(entry.path).unlink(missing_ok=True)
+                        removed += 1
+            refs_dir = git_dir / "refs"
+            if refs_dir.is_dir():
+                for root, _, files in os.walk(refs_dir):
+                    for name in files:
+                        if name.endswith(".lock"):
+                            Path(root, name).unlink(missing_ok=True)
+                            removed += 1
+        except OSError as exc:
+            print(f">>> [WARN] Could not clean Git metadata at {git_dir}: {exc}", flush=True)
+
+    if repo_meta.is_dir():
+        try:
+            with os.scandir(repo_meta) as entries:
+                for entry in entries:
+                    if entry.name.endswith(".lock"):
+                        Path(entry.path).unlink(missing_ok=True)
+                        removed += 1
+        except OSError as exc:
+            print(f">>> [WARN] Could not inspect {repo_meta}: {exc}", flush=True)
+    print(f">>> Removed {removed} stale Git lock/index file(s).", flush=True)
 
 
 def is_repo_managed(repo_dir: Path, repo_root: Path) -> bool:
@@ -162,48 +223,121 @@ def prepare_target_repos(repo_root: Path) -> None:
             continue
 
 
-def _inspect_manifest_projects(repo_root: Path, workers: int) -> dict[str, dict[str, str]]:
-    """Read each project's manifest target and Git state in one parallel repo-tool pass."""
+def _inspect_manifest_projects(
+    repo_root: Path,
+    workers: int,
+    project_paths: list[str] | None = None,
+) -> dict[str, dict[str, str]]:
+    """Inspect manifest projects in bounded batches so one slow project cannot time out all results."""
     shell_script = (
-        'status=$(git status --porcelain=v2 --branch 2>/dev/null); status_rc=$?; '
-        'head=$(printf "%s\\n" "$status" | sed -n "s/^# branch.oid //p" | head -n 1); '
-        'branch=$(printf "%s\\n" "$status" | sed -n "s/^# branch.head //p" | head -n 1); '
+        'status=$(git status --porcelain=v2 --branch --no-renames 2>/dev/null); status_rc=$?; '
+        'head=; branch=; dirty=0; '
+        'while IFS= read -r line; do '
+        'case "$line" in '
+        '"# branch.oid "*) head=${line#\\# branch.oid } ;; '
+        '"# branch.head "*) branch=${line#\\# branch.head } ;; '
+        "'#'*) ;; *) dirty=1 ;; "
+        'esac; done <<EOF_STATUS\n$status\nEOF_STATUS\n'
         'expected=$(git rev-parse --verify "${REPO_LREV}^{commit}" 2>/dev/null || true); '
-        'if [ -n "$status" ]; then '
-        'dirty=$(printf "%s\\n" "$status" | awk \'substr($0,1,1)!="#" {found=1} END {print found+0}\'); '
-        'else dirty=0; fi; '
         'printf "%s\\t%s\\t%s\\t%s\\t%s\\t%s\\n" '
         '"$REPO_PATH" "$expected" "$head" "$branch" "$dirty" "$status_rc"'
     )
-    command = [
-        "repo", "forall", "-j", str(workers), "-c", shell_script,
-    ]
-    try:
-        result = subprocess.run(
-            command, cwd=repo_root, capture_output=True, text=True, timeout=120,
-        )
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        print(f">>> [ERROR] Could not read project revisions from repo manifest: {exc}", flush=True)
-        return {}
-
-    if result.returncode != 0:
-        detail = (result.stderr or result.stdout).strip()
-        print(">>> [ERROR] Could not inspect projects through the active repo manifest.", flush=True)
-        if detail:
-            print(detail[-2000:], flush=True)
-        return {}
-
     states: dict[str, dict[str, str]] = {}
-    for line in result.stdout.splitlines():
-        parts = line.split("\t")
-        if len(parts) == 6 and parts[0]:
-            states[parts[0]] = {
-                "expected": parts[1],
-                "head": parts[2],
-                "branch": parts[3],
-                "dirty": parts[4],
-                "status_rc": parts[5],
-            }
+
+    def parse_output(output: str) -> None:
+        for line in output.splitlines():
+            parts = line.split("\t")
+            if len(parts) == 6 and parts[0]:
+                states[parts[0]] = {
+                    "expected": parts[1],
+                    "head": parts[2],
+                    "branch": parts[3],
+                    "dirty": parts[4],
+                    "status_rc": parts[5],
+                }
+
+    def inspect_batch(paths: list[str]) -> None:
+        command = ["repo", "forall", *paths, "-j", str(workers), "-c", shell_script]
+        try:
+            process = subprocess.Popen(
+                command,
+                cwd=repo_root,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                start_new_session=True,
+            )
+        except OSError as exc:
+            print(f">>> [ERROR] Could not run repo forall: {exc}", flush=True)
+            return
+
+        def terminate_group() -> None:
+            try:
+                os.killpg(process.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            try:
+                process.communicate(timeout=5)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                process.communicate()
+
+        try:
+            stdout, stderr = process.communicate(timeout=120)
+        except subprocess.TimeoutExpired:
+            terminate_group()
+            if len(paths) == 1:
+                print(
+                    f">>> [ERROR] Timed out inspecting repository {paths[0]} after 120 seconds.",
+                    flush=True,
+                )
+                return
+            midpoint = len(paths) // 2
+            print(
+                f">>> [WARN] Repository batch timed out ({len(paths)} projects); retrying in smaller batches.",
+                flush=True,
+            )
+            inspect_batch(paths[:midpoint])
+            inspect_batch(paths[midpoint:])
+            return
+        except BaseException:
+            terminate_group()
+            raise
+
+        parse_output(stdout or "")
+        if process.returncode != 0:
+            detail = (stderr or stdout).strip()
+            print(f">>> [ERROR] Could not inspect a batch of {len(paths)} manifest projects.", flush=True)
+            if detail:
+                print(detail[-1000:], flush=True)
+
+    paths = project_paths or []
+    if not paths:
+        command = ["repo", "forall", "-j", str(workers), "-c", shell_script]
+        try:
+            result = subprocess.run(
+                command, cwd=repo_root, capture_output=True, text=True, timeout=60,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            print(f">>> [ERROR] Could not read project revisions from repo manifest: {exc}", flush=True)
+            return {}
+        if result.returncode != 0:
+            detail = (result.stderr or result.stdout).strip()
+            print(">>> [ERROR] Could not inspect projects through the active repo manifest.", flush=True)
+            if detail:
+                print(detail[-2000:], flush=True)
+            return {}
+        parse_output(result.stdout or "")
+        return states
+
+    batch_size = 100
+    batches = [paths[i:i + batch_size] for i in range(0, len(paths), batch_size)]
+    for index, batch in enumerate(batches, start=1):
+        print(f">>> [CLEAN] Inspecting repository batch {index}/{len(batches)}...", flush=True)
+        inspect_batch(batch)
     return states
 
 
@@ -265,13 +399,14 @@ def reset_all_dirty_repos(repo_root: Path) -> bool:
     if not repos:
         return True
 
-    workers = min(32, max(12, (os.cpu_count() or 4) * 2))
+    workers = min(16, max(4, (os.cpu_count() or 4) * 2))
     print(
-        f">>> [CLEAN] Checking {len(repos)} repositories in one pass "
+        f">>> [CLEAN] Checking {len(repos)} repositories in batches "
         f"({workers} workers; comparing against manifest revisions)...",
         flush=True,
     )
-    states = _inspect_manifest_projects(repo_root, workers)
+    project_paths = [str(repo.relative_to(repo_root)) for repo in repos]
+    states = _inspect_manifest_projects(repo_root, workers, project_paths)
     if not states:
         return False
 

@@ -29,7 +29,7 @@ def load_env_files(paths: tuple[Path, ...]) -> None:
                 key, value = line.split("=", 1)
                 key = key.strip()
                 value = value.strip().strip("'\"")
-                if key and value and key not in os.environ:
+                if key and value and not os.environ.get(key, "").strip():
                     os.environ[key] = value
         except OSError:
             pass

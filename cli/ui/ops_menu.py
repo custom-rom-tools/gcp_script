@@ -64,6 +64,12 @@ def download_artifacts(vm: dict, artifact_type: str, target_path: str = "", sele
     if not require_vm_running(vm, f"download {ARTIFACT_NAMES.get(artifact_type, artifact_type)}"):
         return False
 
+    from cli.infra.tool import sync_env_to_vm
+
+    if not sync_env_to_vm(vm):
+        print(">>> Error: Could not sync the local environment to the VM; download cancelled.")
+        return False
+
     local_dir = REPO_ROOT / "downloads" / artifact_type
     if artifact_type == "log":
         return download_log_smart(vm, target_path, local_dir)
@@ -119,6 +125,13 @@ def run_existing_artifact_action(
     if not check_build_slot(vm):
         pause()
         return
+    if action == "download":
+        from cli.infra.tool import sync_env_to_vm
+
+        if not sync_env_to_vm(vm):
+            print(">>> Error: Could not sync the local environment to the VM; download cancelled.")
+            pause()
+            return
 
     resolved = resolve_build_disk(vm, target_type)
     mount_point = resolved["mount_point"]
