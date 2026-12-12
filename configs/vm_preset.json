@@ -127,15 +127,6 @@
       "desc": " 8 AMD Milan vCPU,  32GB RAM (Compute Budget, ~$0.363/hr)"
     },
     {
-      "type": "e2-custom-12-49152",
-      "arch": "E2 vCPU",
-      "profile": "custom",
-      "ram": "48GB",
-      "cost": "$0.402/hr",
-      "note": "12c Budget",
-      "desc": "12 E2 vCPU,         48GB RAM (Free Trial 12c, ~$0.402/hr)"
-    },
-    {
       "type": "n2-custom-12-65536",
       "arch": "Intel IceLake",
       "profile": "custom",
@@ -143,6 +134,15 @@
       "cost": "$0.650/hr",
       "note": "Free Trial Max",
       "desc": "12 Intel IceLake,   64GB RAM (Free Trial Max, ~$0.650/hr)"
+    },
+    {
+      "type": "e2-custom-12-49152",
+      "arch": "E2 vCPU",
+      "profile": "custom",
+      "ram": "48GB",
+      "cost": "$0.402/hr",
+      "note": "12c Budget",
+      "desc": "12 E2 vCPU,         48GB RAM (Free Trial 12c, ~$0.402/hr)"
     },
     {
       "type": "t2d-standard-16",
