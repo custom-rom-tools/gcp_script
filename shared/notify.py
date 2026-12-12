@@ -1611,6 +1611,7 @@ def notify_build_result(
     failures: list[str],
     upload_links: list[str] | None = None,
     *,
+    cancelled: bool = False,
     duration_secs: float | None = None,
     stage_durations: dict[str, float] | None = None,
     preset_stages: dict[str, str] | None = None,
@@ -1634,7 +1635,9 @@ def notify_build_result(
     links = _clean_links(upload_links)
     batch_suffix = f" {batch_info}" if batch_info else ""
 
-    if failures and successes:
+    if cancelled:
+        status_title, emoji, color, time_word = f"BUILD CANCELLED{batch_suffix}", "🛑", 0xFAA61A, "Cancelled"
+    elif failures and successes:
         status_title, emoji, color, time_word = f"BUILD FINISHED WITH ERRORS{batch_suffix}", "⚠️", 0xFEE75C, "Finished"
     elif failures:
         status_title, emoji, color, time_word = f"BUILD FAILED{batch_suffix}", "❌", 0xED4245, "Failed"
@@ -1676,6 +1679,8 @@ def notify_build_result(
     if failures:
         tg_lines.append("\n<b>❌ Failed:</b>")
         tg_lines.extend(f"  • {html.escape(item)}" for item in failures)
+    elif cancelled:
+        tg_lines.append("\nThe build was stopped before completion.")
 
     res_lines = _vm_telemetry_lines(active_work_dir=work_dir, show_net=False)
     if res_lines:
@@ -1705,7 +1710,7 @@ def notify_build_result(
     ) if has_dc else False
 
     # Message 3: Separate Download Links (on success) or Error Log / File / Gofile Link (on failure)
-    if links and (not failures or successes):
+    if links and (not failures or successes) and not cancelled:
         if has_tg:
             link_lines = [
                 f"🔗 <b>DOWNLOAD LINKS{html.escape(batch_suffix)}</b>",

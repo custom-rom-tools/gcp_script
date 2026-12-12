@@ -353,16 +353,72 @@ def stop_active_build(vm: dict) -> bool:
     if not is_vm_running(vm):
         print(">>> VM is offline.")
         return False
-    cmd = (
+    cmd = f"""
+status_file=""
+for st in {STATUS_PATHS}; do
+    if [ -f "$st" ] && grep -q '^BUILD_STATUS: RUNNING' "$st" 2>/dev/null; then
+        status_file="$st"
+        break
+    fi
+done
+if [ -z "$status_file" ]; then
+    echo BUILD_NOT_RUNNING
+    exit 0
+fi
+sudo touch /run/gcp-build-cancel-requested
+tmux send-keys -t rom-build C-c 2>/dev/null || true
+for _ in $(seq 1 60); do
+    status=$(cat "$status_file" 2>/dev/null || true)
+    case "$status" in
+        *CANCELLED*) echo BUILD_CANCELLED; exit 0 ;;
+        *SUCCESS*|*FAILED*) echo "BUILD_FINISHED:$status"; exit 0 ;;
+    esac
+    sleep 1
+done
+echo "BUILD_CANCEL_TIMEOUT:$status_file"
+"""
+    res = vm_exec(vm, cmd, check=False, timeout=75)
+    output = (res.stdout or "").strip()
+    if "BUILD_CANCELLED" in output:
+        print(">>> Build cancelled; runner completed its cancellation notification.")
+        return True
+    if "BUILD_NOT_RUNNING" in output:
+        print(">>> No active build was found.")
+        return False
+    if output.startswith("BUILD_FINISHED:"):
+        print(f">>> Build finished before cancellation: {output.split(':', 1)[1]}")
+        return False
+
+    status_path = next(
+        (line.split(":", 1)[1] for line in output.splitlines() if line.startswith("BUILD_CANCEL_TIMEOUT:")),
+        "",
+    )
+    if not status_path:
+        print(f">>> Error: Could not confirm build cancellation: {(res.stderr or output).strip()}")
+        return False
+
+    print(">>> Cancellation did not finish in time; stopping remaining build processes...")
+    fallback = (
+        f"echo \"BUILD_STATUS: CANCELLED (forced stop, $(date))\" | sudo tee {shlex.quote(status_path)} >/dev/null; "
         "tmux kill-session -t rom-build 2>/dev/null || true; "
         "sudo rm -f /run/gcp-build-active 2>/dev/null || true; "
-        "pkill -9 -f 'gcp_build_script\\.py|gcp_build_runner\\.sh|soong_ui|soong_build|ninja|ckati|repo/main\\.py|repo/repo|payload-dumper-go|aria2c' 2>/dev/null || true; "
-        f"for st in {STATUS_PATHS}; do "
-        "[ -f \"$st\" ] && echo \"BUILD_STATUS: CANCELLED ($(date))\" | sudo tee \"$st\" >/dev/null 2>&1 || true; "
-        "done"
+        "pkill -9 -f '^python3 /tmp/gcp_build_script\\.py' 2>/dev/null || true; "
+        "pkill -9 -f '^bash /tmp/gcp_build_runner\\.sh$' 2>/dev/null || true; "
+        "pkill -9 -x soong_ui 2>/dev/null || true; "
+        "pkill -9 -x soong_build 2>/dev/null || true; "
+        "pkill -9 -x ninja 2>/dev/null || true; "
+        "pkill -9 -x ckati 2>/dev/null || true; "
+        "pkill -9 -x repo 2>/dev/null || true; "
+        "pkill -9 -x aria2c 2>/dev/null || true; "
+        "PYTHONPATH=\"$HOME/.gcp_farm:$HOME/.gcp_farm/scripts:/tmp:/tmp/scripts\" "
+        "python3 -c 'from shared.notify import notify_build_result; "
+        "notify_build_result([], [], cancelled=True, target_desc=\"Manually stopped build\")'"
     )
-    vm_exec(vm, cmd, check=False, timeout=30)
-    print(">>> Active build processes and tmux session stopped.")
+    fallback_res = vm_exec(vm, fallback, check=False, timeout=45)
+    if fallback_res.returncode != 0:
+        print(f">>> Warning: build was stopped, but cancellation notification failed: {(fallback_res.stderr or fallback_res.stdout).strip()}")
+    else:
+        print(">>> Build forcibly stopped; cancellation status and notification sent.")
     return True
 
 

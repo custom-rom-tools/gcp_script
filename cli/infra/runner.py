@@ -381,7 +381,7 @@ tmux set-window-option -t rom-build window-status-format "" 2>/dev/null || true
 tmux set-option -t rom-build status-left "#[bg=colour39,fg=colour232,bold] ⚙ {build_label} #[bg=colour238,fg=colour255,bold] {detail_label} #[bg=colour235] " 2>/dev/null || true
 tmux rename-window {shlex.quote(win_label)} 2>/dev/null || true
 sudo touch /run/gcp-build-active 2>/dev/null || true
-sudo rm -f /run/gcp-build-shutdown-pending /run/gcp-build-poweroff 2>/dev/null || true
+sudo rm -f /run/gcp-build-shutdown-pending /run/gcp-build-poweroff /run/gcp-build-cancel-requested 2>/dev/null || true
 sudo mkdir -p {q_mp}
 sudo chown $(id -u):$(id -g) {q_mp} 2>/dev/null || true
 echo {q_mp} | sudo tee {q_mp}/.last_mount >/dev/null 2>&1 || true
@@ -436,7 +436,16 @@ if [ "$BUILD_EXIT" -eq 0 ]; then
     fi
 fi
 
-if [ "$BUILD_EXIT" -eq 0 ]; then
+if [ "$BUILD_EXIT" -eq 130 ] || [ "$BUILD_EXIT" -eq 143 ] || [ -e /run/gcp-build-cancel-requested ]; then
+    tmux set-option -t rom-build @build_icon "⏹" 2>/dev/null || true
+    tmux set-option -t rom-build status-left "#[bg=colour214,fg=colour232,bold] ⏹ {build_label} #[bg=colour238,fg=colour255,bold] {detail_label} #[bg=colour235] " 2>/dev/null || true
+    GCP_META_STATUS="CANCELLED ($BUILD_VARIANT) - $(date '+%Y-%m-%d %I:%M:%S %p %Z')"
+    echo "BUILD_STATUS: $GCP_META_STATUS" | sudo tee {q_status} >/dev/null 2>&1 || true
+    [ -f "$HOME/.upload_links.log" ] && sudo cp -f "$HOME/.upload_links.log" "{mount_point}/.upload_links.log" 2>/dev/null || true
+    echo -e '\\n\\033[1;33m============================================================\\033[0m'
+    echo -e '\\033[1;33m [CANCELLED] Build was stopped before completion.\\033[0m'
+    echo -e '\\033[1;33m============================================================\\033[0m'
+elif [ "$BUILD_EXIT" -eq 0 ]; then
     tmux set-option -t rom-build @build_icon "✓" 2>/dev/null || true
     tmux set-option -t rom-build status-left "#[bg=colour82,fg=colour232,bold] ✓ {build_label} #[bg=colour238,fg=colour255,bold] {detail_label} #[bg=colour235] " 2>/dev/null || true
     GCP_META_STATUS="SUCCESS ($BUILD_VARIANT) - $(date '+%Y-%m-%d %I:%M:%S %p %Z')"
@@ -507,7 +516,10 @@ EOF_VM_NOTIFY
 
 if [ "$WRAPPER_SHUTDOWN" = 'true' ]; then
     sudo rm -f /run/gcp-build-shutdown-pending 2>/dev/null || true
-    if [ "$BUILD_EXIT" -eq 0 ]; then
+    if [[ "$GCP_META_STATUS" == CANCELLED* ]]; then
+        _SHUT_SUMMARY="Build cancelled"
+        _SHUT_REASON="Build was cancelled; powering off VM as requested."
+    elif [ "$BUILD_EXIT" -eq 0 ]; then
         _SHUT_SUMMARY="Build succeeded"
         _SHUT_REASON="Build and upload finished cleanly; powering off VM."
     else

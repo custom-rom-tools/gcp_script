@@ -141,8 +141,18 @@ def build_target_session(
     reporter.start()
     session_state: dict = {"label": label}
     err: Exception | None = None
+    cancelled = False
     try:
         yield session_state
+    except KeyboardInterrupt:
+        cancelled = True
+        raise
+    except subprocess.CalledProcessError as exc:
+        if exc.returncode in (130, 143):
+            cancelled = True
+        else:
+            err = exc
+        raise
     except Exception as exc:
         err = exc
         raise
@@ -152,7 +162,21 @@ def build_target_session(
         new_links = get_new_upload_links(initial_links)
         final_label = str(session_state.get("label") or label)
         tracked_tg = reporter.tracked_tg_ids
-        if err is None:
+        if cancelled:
+            notify_build_result(
+                [],
+                [],
+                cancelled=True,
+                duration_secs=elapsed,
+                stage_durations=reporter.stage_durations,
+                preset_stages=preset_stages,
+                target_desc=target_desc,
+                variant=variant,
+                work_dir=str(work_dir),
+                batch_info=batch_info,
+                tracked_tg=tracked_tg,
+            )
+        elif err is None:
             notify_build_result(
                 [final_label],
                 [],
