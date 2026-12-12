@@ -9,7 +9,7 @@ import sys
 from cli.infra.disk import DISK_PRESETS, MOUNT_POINTS, resolve_build_disk
 from cli.infra.runner import dispatch_build
 from cli.ui.prompts import (
-    BOLD, CYAN, GREEN, NC, RED, YELLOW,
+    BOLD, CYAN, DEVICE_ACTION_DOWNLOAD, DEVICE_ACTION_REUPLOAD, GREEN, NC, RED, YELLOW,
     clear_screen, device_label, ordered_device_items, pause, print_divider, print_header,
     prompt_build_options, read_input,
 )
@@ -98,7 +98,12 @@ def prompt_kernel_flavor(version: str, kernel_key: str = "") -> str:
         pause()
 
 
-def prompt_kernel_device(version: str, kernel_key: str = "") -> str:
+def prompt_kernel_device(
+    version: str,
+    kernel_key: str = "",
+    *,
+    show_artifact_actions: bool = False,
+) -> str:
     kernel_key = kernel_key or _default_kernel_key()
     entries = ordered_device_items(load_kernel_devices(kernel_key, version))
     while True:
@@ -113,12 +118,22 @@ def prompt_kernel_device(version: str, kernel_key: str = "") -> str:
             print(f"   {GREEN}{idx}){NC} {label}")
             index[str(idx)] = code
 
+        if show_artifact_actions:
+            print()
+            next_number = len(entries) + 1
+            print(f"   {GREEN}{next_number}){NC} {BOLD}Re-upload existing artifact (skip build){NC}")
+            index[str(next_number)] = DEVICE_ACTION_REUPLOAD
+            next_number += 1
+            print(f"   {GREEN}{next_number}){NC} {BOLD}Download existing artifact to Mac{NC}")
+            index[str(next_number)] = DEVICE_ACTION_DOWNLOAD
+
         print(f"\n   {CYAN}0){NC} Back")
         print(f"   {RED}q){NC} Quit")
         print(f"{CYAN}{'-' * 65}{NC}")
 
         def_kern = entries[0][0] if entries else ""
-        choice = read_input(f" Select target [0-{len(entries)}, q, default: 1 ({def_kern})]: ").strip().lower() or "1"
+        max_choice = len(entries) + (2 if show_artifact_actions else 0)
+        choice = read_input(f" Select target [0-{max_choice}, q, default: 1 ({def_kern})]: ").strip().lower() or "1"
         if choice == "0":
             return ""
         if choice in index:
@@ -136,9 +151,23 @@ def submenu_kernel_target_build(vm: dict, version: str = "") -> None:
     flavor = prompt_kernel_flavor(version, kernel_key=kernel_key)
     if not flavor:
         return
-    dev = prompt_kernel_device(version, kernel_key=kernel_key)
-    if not dev:
-        return
+    while True:
+        device = prompt_kernel_device(version, kernel_key=kernel_key, show_artifact_actions=True)
+        if device in (DEVICE_ACTION_REUPLOAD, DEVICE_ACTION_DOWNLOAD):
+            from cli.ui.ops_menu import run_existing_artifact_action
+
+            action = "reupload" if device == DEVICE_ACTION_REUPLOAD else "download"
+            run_existing_artifact_action(
+                vm,
+                "kernel",
+                action,
+                "Kernel",
+                lambda: prompt_kernel_device(version, kernel_key=kernel_key),
+            )
+            continue
+        if not device:
+            return
+        break
     opts = prompt_build_options()
     if opts is None:
         return
@@ -150,7 +179,7 @@ def submenu_kernel_target_build(vm: dict, version: str = "") -> None:
         target_type="kernel",
         name=kernel_key,
         version=version,
-        device=dev,
+        device=device,
         variant=kernel_cfg["default_variant"],
         sf_upload=opts["sf_upload"],
         gofile_upload=opts["gofile_upload"],

@@ -8,11 +8,13 @@ import shlex
 import sys
 from pathlib import Path
 
-from cli.infra.disk import MOUNT_POINTS, mount_all_build_disks, resolve_build_disk
+from cli.infra.disk import MOUNT_POINTS, resolve_build_disk
+from cli.infra.gcloud import REPO_ROOT
 from cli.infra.runner import check_build_slot, dispatch_build
 from cli.infra.ssh import vm_exec
+from cli.infra.vm import ensure_running
 from cli.ui.prompts import (
-    BOLD, CYAN, DIM, GREEN, NC, RED, YELLOW,
+    BOLD, CYAN, DEVICE_ACTION_DOWNLOAD, DEVICE_ACTION_REUPLOAD, DIM, GREEN, NC, RED, YELLOW,
     clear_screen, ordered_device_items, pause, print_divider, print_header, print_menu_footer,
     prompt_build_options, prompt_build_variant, read_input, device_label,
 )
@@ -59,6 +61,7 @@ def prompt_rom_device(
     *,
     show_kernel_option: bool = False,
     show_reupload_option: bool = False,
+    show_download_option: bool = False,
     show_all_option: bool = True,
 ) -> tuple[str, bool]:
     """Prompt for a target device from rom.json, returning ``(device_or_all, kernel_only)``."""
@@ -97,7 +100,14 @@ def prompt_rom_device(
             print()
             print(f"   {GREEN}{num}){NC} {BOLD}Re-upload existing artifact (skip build){NC}")
             reupload_choice = str(num)
-            index[reupload_choice] = ("__reupload__", True)
+            index[reupload_choice] = (DEVICE_ACTION_REUPLOAD, True)
+            num += 1
+
+        if show_download_option:
+            if not show_reupload_option:
+                print()
+            print(f"   {GREEN}{num}){NC} {BOLD}Download existing artifact to Mac{NC}")
+            index[str(num)] = (DEVICE_ACTION_DOWNLOAD, False)
             num += 1
 
         print(f"\n   {CYAN}0){NC} Back")
@@ -114,8 +124,10 @@ def prompt_rom_device(
             continue
 
         selected, is_kernel = index[choice]
-        if is_reupload := (selected == "__reupload__"):
+        if selected == DEVICE_ACTION_REUPLOAD:
             return "", True  # signal re-upload mode
+        if selected == DEVICE_ACTION_DOWNLOAD:
+            return selected, False
         if is_kernel or (kernel_choice and choice == kernel_choice):
             dev_choice, _ = prompt_rom_device(f"{rom_label} Kernel", rom_key, version, show_kernel_option=False, show_all_option=False)
             if dev_choice:
@@ -155,13 +167,18 @@ def parse_rom_selection(user_input: str, available_roms: list[tuple[str, str]]) 
 
 def _run_rom_build(vm: dict, rom_key: str, label: str, version: str) -> None:
     while True:
-        dev, rom_kernel_only = prompt_rom_device(f"{label} A{version}", rom_key, version, show_kernel_option=True, show_reupload_option=True)
-        if not dev:
-            # Empty dev + True means re-upload was selected
+        device, rom_kernel_only = prompt_rom_device(
+            f"{label} A{version}", rom_key, version,
+            show_kernel_option=True, show_reupload_option=True, show_download_option=True,
+        )
+        if device == DEVICE_ACTION_DOWNLOAD:
+            _download_existing_artifact(vm, rom_key=rom_key, version=version)
+            continue
+        if not device:
+            # An empty device with kernel-only set signals re-upload mode.
             if rom_kernel_only:
-                result = _run_reupload(vm, rom_key=rom_key, version=version)
-                if result == "back":
-                    continue  # Re-show the device menu
+                _reupload_existing_artifact(vm, rom_key=rom_key, version=version)
+                continue
             return
         variant = prompt_build_variant(
             default=load_config("rom")[rom_key]["default_variant"]
@@ -183,7 +200,7 @@ def _run_rom_build(vm: dict, rom_key: str, label: str, version: str) -> None:
             target_type="rom",
             name=rom_key,
             version=version,
-            device=dev,
+            device=device,
             variant=variant,
             sf_upload=opts["sf_upload"],
             gofile_upload=opts["gofile_upload"],
@@ -259,58 +276,57 @@ _KIND_LABELS = {
 
 def _reupload_remote_subdir(artifact_path: str, device: str, version: str = "") -> str:
     """Infer the original SourceForge/Gofile subdirectory for an existing artifact."""
-    dev = device.upper()
+    device_tag = device.upper()
     kind, workspace = _mount_kind_and_workspace(artifact_path)
     name = Path(artifact_path).name.lower()
     cfg_name, subdir = _workspace_upload_subdir(workspace, version)
 
     if subdir:
-        base = f"{dev}/{subdir}"
+        base = f"{device_tag}/{subdir}"
         if cfg_name == "rom" and (name in ("boot.img", "dtbo.img") or "kernel" in name):
             return f"{base}/Kernel"
         return base
 
     label = _KIND_LABELS.get(kind, "ReUpload")
     if kind == "rom" and (name in ("boot.img", "dtbo.img") or "kernel" in name):
-        return f"{dev}/{label}/Kernel"
-    return f"{dev}/{label}"
+        return f"{device_tag}/{label}/Kernel"
+    return f"{device_tag}/{label}"
 
 
-def _run_reupload(vm: dict, rom_key: str = "", version: str = "") -> str | None:
-    """Interactive re-upload: pick device -> list artifacts on VM -> pick file -> choose upload targets.
-
-    Returns ``"back"`` to re-open the previous menu, or ``None`` when finished.
-    """
-    # 1. Prompt for device
-    dev, _ = prompt_rom_device(
-        "Re-upload", rom_key, str(version or ""),
+def _select_existing_artifact(
+    vm: dict,
+    *,
+    rom_key: str,
+    version: str,
+    action: str,
+) -> tuple[str, tuple[str, int, str, float]] | None:
+    """Mount build disks and select an existing device artifact for download or re-upload."""
+    action_label = "Re-upload" if action == "reupload" else "Download"
+    device, _ = prompt_rom_device(
+        action_label, rom_key, str(version or ""),
         show_kernel_option=False, show_reupload_option=False, show_all_option=False,
     )
-    if not dev:
-        return "back"
+    if not device:
+        return None
 
-    # 2. Attach and mount every build disk before scanning (a fresh VM may have no
-    # disks attached yet). This mirrors a normal build, which mounts its own disk.
     if not check_build_slot(vm):
         pause()
-        return "back"
-    print(f"\n>>> Preparing VM and mounting build disks for {dev}...", flush=True)
-    mounted = mount_all_build_disks(vm)
-    if not mounted:
-        print(f"{RED}>>> Could not start the VM or mount any build disk. Re-upload cancelled.{NC}")
+        return None
+    resolved = resolve_build_disk(vm, "rom")
+    mount_point = resolved["mount_point"]
+    print(f"\n>>> Preparing ROM storage at {mount_point} for {device}...", flush=True)
+    if not ensure_running(vm, resolved["disk"], mount_point):
+        print(f"{RED}>>> Could not start the VM or mount ROM storage. {action_label} cancelled.{NC}")
         pause()
-        return "back"
+        return None
 
-    # 3. Find artifacts in a single SSH round-trip (paths + size + mtime).
-    # Artifacts live under <work_dir>/out/target/product/<device>; standalone
-    # kernel zips live under <work_dir>/out/kernel.
-    mount_roots = tuple(dict.fromkeys(entry["mount_point"] for entry in mounted))
-    patterns: list[str] = []
-    for mount in mount_roots:
-        patterns.append(f"{mount}/out/target/product/{dev}")
-        patterns.append(f"{mount}/*/out/target/product/{dev}")
-        patterns.append(f"{mount}/out/kernel")
-        patterns.append(f"{mount}/*/out/kernel")
+    mount_root = shlex.quote(mount_point.rstrip("/"))
+    patterns = (
+        f"{mount_root}/out/target/product/{shlex.quote(device)}",
+        f"{mount_root}/*/out/target/product/{shlex.quote(device)}",
+        f"{mount_root}/out/kernel",
+        f"{mount_root}/*/out/kernel",
+    )
     list_cmd = (
         "for d in " + " ".join(patterns) + "; do "
         f"if [ -d \"$d\" ]; then "
@@ -321,13 +337,14 @@ def _run_reupload(vm: dict, rom_key: str = "", version: str = "") -> str | None:
     res = vm_exec(vm, list_cmd, check=False, timeout=30)
     if res.returncode != 0:
         clear_screen()
-        print_header("RE-UPLOAD EXISTING ARTIFACT", vm["instance"])
+        print_header(f"{action_label.upper()} EXISTING ARTIFACT", vm["instance"])
         print(f"{RED}>>> Could not scan the VM for build artifacts.{NC}")
         details = (res.stderr or res.stdout or "").strip()
         if details:
             print(f"    {details}")
         pause()
-        return "back"
+        return None
+
     output = (res.stdout or "").strip()
 
     files: list[tuple[str, int, str, float]] = []  # (name, size_bytes, full_path, mtime)
@@ -349,53 +366,71 @@ def _run_reupload(vm: dict, rom_key: str = "", version: str = "") -> str | None:
 
     if not files:
         clear_screen()
-        print_header("RE-UPLOAD EXISTING ARTIFACT", vm["instance"])
-        print(f"\n{RED}>>> No uploadable artifacts found for {dev} on the VM.{NC}")
-        searched = ", ".join(mount_roots)
-        print(f"    Searched: {{{searched}}}/*/out/target/product/{dev}/ and */out/kernel/")
+        print_header(f"{action_label.upper()} EXISTING ARTIFACT", vm["instance"])
+        available_word = "uploadable" if action == "reupload" else "downloadable"
+        print(f"\n{RED}>>> No {available_word} artifacts found for {device} on the VM.{NC}")
+        print(f"    Searched: {mount_point}/out/target/product/{device}/ and {mount_point}/*/out/target/product/{device}/")
+        print(f"              {mount_point}/out/kernel/ and {mount_point}/*/out/kernel/")
         print("    Tip: run a build for this device first, or check Disk Manager if a disk failed to mount.", flush=True)
         pause()
-        return "back"
+        return None
 
-    # Newest first, so today's artifact is the easiest to pick.
     files.sort(key=lambda item: item[3], reverse=True)
-
-    # 4. Display numbered file list
-    mount_kinds = {entry["mount_point"].rstrip("/") + "/": entry["kind"] for entry in mounted}
     clear_screen()
-    print_header("RE-UPLOAD EXISTING ARTIFACT", vm["instance"])
-    print(f" Select an existing artifact for {dev}:\n")
-    print(f"\n{BOLD}Found artifacts for {dev}:{NC}")
+    print_header(f"{action_label.upper()} EXISTING ARTIFACT", vm["instance"])
+    print(f" Select an existing artifact for {device}:\n")
+
+    print(f"\n{BOLD}Found artifacts for {device}:{NC}")
     for i, (name, size, full_path, _mtime) in enumerate(files, 1):
-        mount_tag = next(
-            (tag for prefix, tag in mount_kinds.items() if full_path.startswith(prefix)),
-            "rom",
-        )
-        print(f"   {GREEN}{i}){NC} {name} ({size / (1024 * 1024):.2f} MB) [{mount_tag}]")
+        print(f"   {GREEN}{i}){NC} {name} ({size / (1024 * 1024):.2f} MB) [rom]")
     print_menu_footer()
 
-    choice = read_input(f"\n Select file to upload [0-{len(files)}, default: 0]: ").strip() or "0"
+    choice = read_input(f"\n Select file to {action_label.lower()} [0-{len(files)}, default: 0]: ").strip() or "0"
     if choice == "0":
-        return "back"
+        return None
     try:
         idx = int(choice) - 1
         if idx < 0 or idx >= len(files):
             print(f"{RED}Invalid choice.{NC}")
             pause()
-            return "back"
+            return None
     except ValueError:
         print(f"{RED}Invalid choice.{NC}")
         pause()
+        return None
+
+    return device, files[idx]
+
+
+def _download_existing_artifact(vm: dict, rom_key: str = "", version: str = "") -> str | None:
+    from cli.infra.download import pull_one_artifact
+
+    selected = _select_existing_artifact(
+        vm, rom_key=rom_key, version=str(version or ""), action="download",
+    )
+    if not selected:
         return "back"
+    _, (_, _, selected_path, _) = selected
+    downloaded = pull_one_artifact(
+        vm, selected_path, REPO_ROOT / "downloads" / "artifacts", label="Artifact",
+    )
+    pause()
+    return None if downloaded else "back"
 
-    selected_name, selected_size, selected_path, _mtime = files[idx]
 
-    # 5. Derive destination from the VM mount path (editable for custom releases)
-    remote_subdir = _reupload_remote_subdir(selected_path, dev, str(version or ""))
+def _reupload_existing_artifact(vm: dict, rom_key: str = "", version: str = "") -> str | None:
+    """Select an existing artifact and re-upload it without building."""
+    selected = _select_existing_artifact(
+        vm, rom_key=rom_key, version=str(version or ""), action="reupload",
+    )
+    if not selected:
+        return "back"
+    device, (artifact_name, artifact_size, selected_path, _) = selected
+    remote_subdir = _reupload_remote_subdir(selected_path, device, str(version or ""))
     clear_screen()
     print_header("RE-UPLOAD DESTINATION & PROVIDERS", vm["instance"])
-    print(f" Artifact    : {selected_name}")
-    print(f" Device      : {dev}")
+    print(f" Artifact    : {artifact_name}")
+    print(f" Device      : {device}")
     print(f" Destination : {remote_subdir}\n")
     dest_input = read_input(f" Destination folder [default: {remote_subdir}]: ").strip()
     if dest_input:
@@ -404,7 +439,7 @@ def _run_reupload(vm: dict, rom_key: str = "", version: str = "") -> str | None:
     # 6. Prompt for upload targets (defaults from .env)
     sf_default = env_truthy("DEFAULT_SF_UPLOAD", False)
     gofile_default = env_truthy("DEFAULT_GOFILE_UPLOAD", True)
-    print(f"\n{BOLD}Upload options for {selected_name} ({selected_size / (1024 * 1024):.2f} MB):{NC}")
+    print(f"\n{BOLD}Upload options for {artifact_name} ({artifact_size / (1024 * 1024):.2f} MB):{NC}")
 
     def ask_provider(provider: str, default: bool) -> bool:
         default_label = "Y" if default else "N"
@@ -430,13 +465,13 @@ def _run_reupload(vm: dict, rom_key: str = "", version: str = "") -> str | None:
         return "back"
 
     # 7. Dispatch re-upload to VM (no build, source disk is resolved from the path)
-    print(f"\n>>> Starting re-upload of {selected_name} on the VM...", flush=True)
+    print(f"\n>>> Starting re-upload of {artifact_name} on the VM...", flush=True)
     ok = dispatch_build(
         vm,
         target_type="rom",
         name="",
         version=str(version or ""),
-        device=dev,
+        device=device,
         variant=load_config("rom")[rom_key]["default_variant"],
         sf_upload=sf_upload,
         gofile_upload=gofile_upload,
@@ -478,9 +513,22 @@ def _run_batch_rom_build(vm: dict, version: str, available_roms: list[tuple[str,
     print(f"\n {GREEN}Batch Queue:{NC} {BOLD}{display_names}{NC} (Android {version})")
     print(f" {CYAN}Note:{NC} Each successful ROM cleans its workspace before the next starts.\n       Failure stops immediately and archives logs.\n")
 
-    dev, _ = prompt_rom_device(f"Batch ({len(chosen)} ROMs) A{version}", version=version)
-    if not dev:
-        return
+    while True:
+        device, reupload_selected = prompt_rom_device(
+            f"Batch ({len(chosen)} ROMs) A{version}",
+            version=version,
+            show_reupload_option=True,
+            show_download_option=True,
+        )
+        if device == DEVICE_ACTION_DOWNLOAD:
+            _download_existing_artifact(vm, version=version)
+            continue
+        if not device and reupload_selected:
+            _reupload_existing_artifact(vm, rom_key=chosen[0][0], version=version)
+            continue
+        if not device:
+            return
+        break
     variant = prompt_build_variant(
         default=load_config("rom")[chosen[0][0]]["default_variant"]
     )
@@ -496,7 +544,7 @@ def _run_batch_rom_build(vm: dict, version: str, available_roms: list[tuple[str,
         target_type="rom",
         name=rom_names_csv,
         version=version,
-        device=dev,
+        device=device,
         variant=variant,
         sf_upload=opts["sf_upload"],
         gofile_upload=opts["gofile_upload"],

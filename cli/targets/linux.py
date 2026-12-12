@@ -9,7 +9,7 @@ import sys
 from cli.infra.disk import MOUNT_POINTS, resolve_build_disk
 from cli.infra.runner import dispatch_build
 from cli.ui.prompts import (
-    CYAN, GREEN, NC, RED, YELLOW,
+    CYAN, DEVICE_ACTION_DOWNLOAD, DEVICE_ACTION_REUPLOAD, GREEN, NC, RED, YELLOW,
     clear_screen, pause, print_divider, print_header,
     prompt_build_options, prompt_build_variant, prompt_simple_device, read_input,
 )
@@ -73,8 +73,17 @@ def load_linux_devices(linux_key: str) -> dict:
     return LINUX_CONFIG.get(linux_key, {}).get("devices", {})
 
 
-def prompt_linux_device(linux_label: str, linux_key: str) -> str:
-    return prompt_simple_device(linux_label, load_linux_devices(linux_key))
+def prompt_linux_device(
+    linux_label: str,
+    linux_key: str,
+    *,
+    show_artifact_actions: bool = False,
+) -> str:
+    return prompt_simple_device(
+        linux_label,
+        load_linux_devices(linux_key),
+        show_artifact_actions=show_artifact_actions,
+    )
 
 
 def _run_linux_build(vm: dict, linux_key: str, label: str, device: str) -> None:
@@ -132,14 +141,44 @@ def submenu_linux_builds(vm: dict) -> None:
             return
         if len(entries) > 1 and choice == str(all_num):
             first_key = entries[0][0]
-            dev = prompt_linux_device(names, first_key)
-            if dev:
-                _run_linux_build(vm, "all", f"All Linux OS ({dev})", dev)
+            while True:
+                device = prompt_linux_device(names, first_key, show_artifact_actions=True)
+                if device in (DEVICE_ACTION_REUPLOAD, DEVICE_ACTION_DOWNLOAD):
+                    from cli.ui.ops_menu import run_existing_artifact_action
+
+                    action = "reupload" if device == DEVICE_ACTION_REUPLOAD else "download"
+                    run_existing_artifact_action(
+                        vm,
+                        "linux",
+                        action,
+                        "Linux OS",
+                        lambda: prompt_linux_device(names, first_key),
+                    )
+                    continue
+                if not device:
+                    break
+                _run_linux_build(vm, "all", f"All Linux OS ({device})", device)
+                break
         elif choice.isdigit() and 1 <= int(choice) <= len(entries):
             l_key, l_cfg = entries[int(choice) - 1]
-            dev = prompt_linux_device(l_cfg["name"], l_key)
-            if dev:
-                _run_linux_build(vm, l_key, f"{l_cfg['name']} ({dev})", dev)
+            while True:
+                device = prompt_linux_device(l_cfg["name"], l_key, show_artifact_actions=True)
+                if device in (DEVICE_ACTION_REUPLOAD, DEVICE_ACTION_DOWNLOAD):
+                    from cli.ui.ops_menu import run_existing_artifact_action
+
+                    action = "reupload" if device == DEVICE_ACTION_REUPLOAD else "download"
+                    run_existing_artifact_action(
+                        vm,
+                        f"linux-{l_key}",
+                        action,
+                        "Linux OS",
+                        lambda: prompt_linux_device(l_cfg["name"], l_key),
+                    )
+                    continue
+                if not device:
+                    break
+                _run_linux_build(vm, l_key, f"{l_cfg['name']} ({device})", device)
+                break
         else:
             print(f"{RED}Invalid choice.{NC}")
             pause()

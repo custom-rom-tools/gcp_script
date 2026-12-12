@@ -6,8 +6,9 @@ import os
 import re
 import subprocess
 from pathlib import Path
+from typing import Callable
 
-from cli.infra.disk import MOUNT_POINTS
+from cli.infra.disk import MOUNT_POINTS, resolve_build_disk
 from cli.infra.download import (
     ARTIFACT_NAMES,
     download_log_smart,
@@ -28,14 +29,14 @@ from cli.infra.monitor import (
     stop_active_build,
     view_log_snapshot,
 )
-from cli.infra.runner import attach_tmux_session, net_speed_setup_cmd
+from cli.infra.runner import attach_tmux_session, check_build_slot, dispatch_build, net_speed_setup_cmd
 from cli.infra.ssh import is_vm_running, vm_exec_tty
-from cli.infra.vm import get_vm_info, get_vm_ip, machine_type_core_count, start_vm
+from cli.infra.vm import ensure_running, get_vm_info, get_vm_ip, machine_type_core_count, start_vm
 from cli.ui.prompts import (
-    BOLD, CYAN, GREEN, NC, RED, YELLOW,
+    BOLD, CYAN, DIM, GREEN, NC, RED, YELLOW,
     clear_screen, pause, print_divider, print_header, print_kv, print_menu_footer, print_thin_divider, read_input,
 )
-from shared.config import load_config
+from shared.config import env_truthy, load_config
 
 
 def require_vm_running(vm: dict, action: str = "continue") -> bool:
@@ -97,6 +98,135 @@ def download_artifacts(vm: dict, artifact_type: str, target_path: str = "", sele
 def _download_with_pause(vm: dict, artifact_type: str, label: str) -> None:
     if _ensure_vm_online(vm, f"download {label}"):
         download_artifacts(vm, artifact_type)
+    pause()
+
+
+def run_existing_artifact_action(
+    vm: dict,
+    artifact_type: str,
+    action: str,
+    artifact_label: str,
+    device_selector: Callable[[], str],
+) -> None:
+    """Mount build disks, select an existing artifact, then download or re-upload it."""
+    if action not in ("download", "reupload"):
+        raise ValueError(f"Unsupported existing-artifact action: {action}")
+    action_label = "Download" if action == "download" else "Re-upload"
+    target_type = "linux" if artifact_type.startswith("linux-") else artifact_type
+    device = device_selector()
+    if not device:
+        return
+    if not check_build_slot(vm):
+        pause()
+        return
+
+    resolved = resolve_build_disk(vm, target_type)
+    mount_point = resolved["mount_point"]
+    print(f"\n>>> Preparing {artifact_label} storage at {mount_point} for {action_label.lower()}...", flush=True)
+    if not ensure_running(vm, resolved["disk"], mount_point):
+        print(f"{RED}>>> Could not start the VM or mount {artifact_label} storage. {action_label} cancelled.{NC}")
+        pause()
+        return
+
+    artifacts = find_remote_artifacts(vm, artifact_type, search_roots=(mount_point,))
+    if device != "all":
+        device_path = f"/out/target/product/{device}/"
+        artifacts = [
+            artifact
+            for artifact in artifacts
+            if device_path in artifact[1]
+            or (artifact_type == "kernel" and "/out/kernel/" in artifact[1])
+        ]
+    clear_screen()
+    print_header(f"{action_label.upper()} EXISTING {artifact_label.upper()} ({device})", vm["instance"])
+    if not artifacts:
+        print(f"{RED}>>> No existing {artifact_label} artifacts found on the VM.{NC}")
+        pause()
+        return
+
+    print(f" Select an existing {artifact_label} artifact:\n")
+    for idx, (size, path) in enumerate(artifacts, 1):
+        print(f"   {GREEN}{idx}){NC} [{size}] {Path(path).name}")
+        print(f"      {DIM}{path}{NC}")
+    print_menu_footer()
+    choice = read_input(f"\n Select file to {action_label.lower()} [0-{len(artifacts)}, default: 0]: ").strip() or "0"
+    if choice == "0":
+        return
+    try:
+        selected_idx = int(choice) - 1
+        if not 0 <= selected_idx < len(artifacts):
+            raise ValueError
+    except ValueError:
+        print(f"{RED}Invalid choice.{NC}")
+        pause()
+        return
+
+    _size, remote_path = artifacts[selected_idx]
+    if action == "download":
+        pull_one_artifact(
+            vm,
+            remote_path,
+            REPO_ROOT / "downloads" / "artifacts",
+            label=artifact_label,
+        )
+        pause()
+        return
+
+    from cli.targets.android import _reupload_remote_subdir
+
+    remote_subdir = _reupload_remote_subdir(remote_path, device)
+    print(f"\n Artifact    : {Path(remote_path).name}")
+    print(f" Device      : {device}")
+    print(f" Destination : {remote_subdir}")
+    destination = read_input(f" Destination folder [default: {remote_subdir}]: ").strip()
+    if destination:
+        remote_subdir = destination.strip("/")
+
+    def ask_provider(provider: str, default: bool) -> bool:
+        default_choice = "Y/n" if default else "y/N"
+        while True:
+            answer = read_input(
+                f" Upload to {provider}? [{default_choice}, default: {'Y' if default else 'N'}]: "
+            ).strip().lower()
+            if not answer:
+                return default
+            if answer in ("y", "yes"):
+                return True
+            if answer in ("n", "no"):
+                return False
+            print(f"{RED}Enter y or n.{NC}")
+
+    sf_upload = ask_provider("SourceForge", env_truthy("DEFAULT_SF_UPLOAD", False))
+    gofile_upload = ask_provider("Gofile.io", env_truthy("DEFAULT_GOFILE_UPLOAD", True))
+    if not sf_upload and not gofile_upload:
+        print(f"\n{YELLOW}>>> No upload targets selected. Aborting.{NC}")
+        pause()
+        return
+
+    target_configs = load_config(target_type)
+    variant = next(
+        (str(config["default_variant"]) for config in target_configs.values() if config.get("default_variant")),
+        "",
+    )
+    if not variant:
+        raise ValueError(f"No default build variant configured for {target_type}.")
+
+    ok = dispatch_build(
+        vm,
+        target_type=target_type,
+        name="",
+        version="",
+        device=device,
+        variant=variant,
+        sf_upload=sf_upload,
+        gofile_upload=gofile_upload,
+        auto_shutdown=False,
+        format_disk=False,
+        reupload_path=remote_path,
+        reupload_remote_subdir=remote_subdir,
+    )
+    if not ok:
+        print(f"{RED}>>> Re-upload did not complete successfully.{NC}")
     pause()
 
 
