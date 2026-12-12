@@ -4,14 +4,17 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 
 from shared.config import get_build_defaults, get_configured_workspaces as _shared_workspaces, load_config
 
 _COMPANION_SUFFIXES = {".sha256sum", ".sha256", ".md5sum", ".md5", ".json", ".txt"}
+_RETRYABLE_METADATA_ERRORS = {408, 412, 429, 500, 502, 503, 504}
 
 
 def get_workspace_roots() -> list[Path]:
@@ -166,14 +169,22 @@ def _meta_get(path: str) -> str:
     return urllib.request.urlopen(req, timeout=4).read().decode().strip()
 
 
-def _load_instance_metadata() -> tuple[str, str, str, list[dict]]:
-    token = json.loads(_meta_get("instance/service-accounts/default/token"))["access_token"]
-    project = _meta_get("project/project-id")
-    instance = _meta_get("instance/name")
-    zone = _meta_get("instance/zone").split("/")[-1]
-    inst_url = f"https://compute.googleapis.com/compute/v1/projects/{project}/zones/{zone}/instances/{instance}"
+def _read_instance_metadata(inst_url: str, token: str, *, timeout: float = 6) -> dict:
     req = urllib.request.Request(inst_url, headers={"Authorization": f"Bearer {token}"})
-    meta = json.loads(urllib.request.urlopen(req, timeout=6).read().decode()).get("metadata", {})
+    with urllib.request.urlopen(req, timeout=timeout) as response:
+        return json.load(response).get("metadata", {})
+
+
+def _load_instance_metadata(api_access: tuple[str, str] | None = None) -> tuple[str, str, str, list[dict]]:
+    if api_access is None:
+        token = json.loads(_meta_get("instance/service-accounts/default/token"))["access_token"]
+        project = _meta_get("project/project-id")
+        instance = _meta_get("instance/name")
+        zone = _meta_get("instance/zone").split("/")[-1]
+        inst_url = f"https://compute.googleapis.com/compute/v1/projects/{project}/zones/{zone}/instances/{instance}"
+    else:
+        inst_url, token = api_access
+    meta = _read_instance_metadata(inst_url, token)
     return inst_url, token, meta.get("fingerprint", ""), meta.get("items", []) or []
 
 
@@ -185,55 +196,94 @@ def _save_instance_metadata(inst_url: str, token: str, fingerprint: str, items: 
         headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
         method="POST",
     )
-    urllib.request.urlopen(req, timeout=10)
+    with urllib.request.urlopen(req, timeout=10) as response:
+        operation = json.load(response)
+    if operation.get("error"):
+        code = operation.get("httpErrorStatusCode", 0)
+        raise urllib.error.HTTPError(req.full_url, code, "Metadata update failed", None, None)
 
 
-def _update_gcp_metadata_links(lines: list[str]) -> bool:
+def _confirm_instance_metadata(
+    inst_url: str, token: str, lines: list[str], *, result_json: str | None = None,
+) -> None:
+    # setMetadata is asynchronous. Read back the values using the same permissions as the initial read.
+    deadline = time.monotonic() + 8
+    while (remaining := deadline - time.monotonic()) > 0:
+        metadata = _read_instance_metadata(inst_url, token, timeout=min(4, remaining))
+        values = {item["key"]: item.get("value", "") for item in metadata.get("items") or []}
+        if (result_json is None or values.get("last-build-result") == result_json) and set(lines).issubset(
+            values.get("upload-links", "").splitlines()
+        ):
+            return
+        time.sleep(0.5)
+    raise TimeoutError("Google Cloud did not confirm the upload links")
+
+
+def _update_gcp_metadata_links(lines: list[str], *, api_access: tuple[str, str] | None = None) -> bool:
     """Save upload links to GCP instance metadata so they survive shutdown."""
     if not lines:
         return False
-    try:
-        inst_url, token, fp, items = _load_instance_metadata()
-        existing: list[str] = []
-        for it in items:
-            if it.get("key") == "upload-links":
-                existing = (it.get("value") or "").splitlines()
-                break
-
-        combined: list[str] = []
-        seen: set[str] = set()
-        for line in existing + lines:
-            clean = line.strip()
-            if clean and clean not in seen:
-                seen.add(clean)
-                combined.append(clean)
-
-        new_val = "\n".join(combined[-100:]) + ("\n" if combined else "")
-        new_items = [it for it in items if it.get("key") != "upload-links"]
-        new_items.append({"key": "upload-links", "value": new_val})
-        _save_instance_metadata(inst_url, token, fp, new_items)
-        print(">>> [GCP] Upload links successfully synchronized to cloud instance metadata.")
-        return True
-    except Exception:
-        return False
+    for attempt in range(2):
+        try:
+            inst_url, token, fp, items = _load_instance_metadata(api_access)
+            history = next((item["value"] for item in items if item["key"] == "upload-links"), "")
+            if not set(lines).issubset(history.splitlines()):
+                _save_instance_metadata(inst_url, token, fp, _with_upload_links(items, lines))
+                _confirm_instance_metadata(inst_url, token, lines)
+            return True
+        except urllib.error.HTTPError as exc:
+            if exc.code not in _RETRYABLE_METADATA_ERRORS or attempt:
+                return False
+        except (TimeoutError, urllib.error.URLError):
+            if attempt:
+                return False
+        except Exception:
+            return False
+    return False
 
 
-def _update_gcp_metadata_build_status(status: str, error: str = "") -> bool:
+def _with_upload_links(items: list[dict], lines: list[str]) -> list[dict]:
+    history = next((it.get("value") or "" for it in items if it.get("key") == "upload-links"), "")
+    combined = list(dict.fromkeys(line.strip() for line in history.splitlines() + lines if line.strip()))
+    return [
+        *(it for it in items if it.get("key") != "upload-links"),
+        {"key": "upload-links", "value": "\n".join(combined[-100:]) + "\n"},
+    ]
+
+
+def _update_gcp_metadata_build_status(status: str, error: str = "", *, result: dict | None = None) -> bool:
     """Save build status & root error to GCP instance metadata so they survive shutdowns."""
     if not status:
         return False
-    try:
-        inst_url, token, fp, items = _load_instance_metadata()
-        keys_to_replace = {"last-build-status", "last-build-error", "last-build-timestamp"}
-        new_items = [it for it in items if it.get("key") not in keys_to_replace]
-        new_items.append({"key": "last-build-status", "value": status.strip()})
-        if error:
-            new_items.append({"key": "last-build-error", "value": error.strip()})
-        new_items.append({"key": "last-build-timestamp", "value": time.strftime("%Y-%m-%d %I:%M:%S %p %Z")})
-        _save_instance_metadata(inst_url, token, fp, new_items)
-        return True
-    except Exception:
-        return False
+    for attempt in range(2):
+        try:
+            inst_url, token, fp, items = _load_instance_metadata()
+            keys_to_replace = {"last-build-status", "last-build-error", "last-build-timestamp"}
+            if result is not None:
+                keys_to_replace.add("last-build-result")
+            new_items = [it for it in items if it.get("key") not in keys_to_replace]
+            new_items.append({"key": "last-build-status", "value": status.strip()})
+            if error:
+                new_items.append({"key": "last-build-error", "value": error.strip()})
+            new_items.append({"key": "last-build-timestamp", "value": time.strftime("%Y-%m-%d %I:%M:%S %p %Z")})
+            if result is not None:
+                result_json = json.dumps(result)
+                new_items.append({"key": "last-build-result", "value": result_json})
+                if result["links"]:
+                    new_items = _with_upload_links(new_items, result["links"])
+            _save_instance_metadata(inst_url, token, fp, new_items)
+            if result is not None and result["links"]:
+                _confirm_instance_metadata(inst_url, token, result["links"], result_json=result_json)
+            return True
+        except urllib.error.HTTPError as exc:
+            if exc.code not in _RETRYABLE_METADATA_ERRORS or attempt:
+                return False
+        except (TimeoutError, urllib.error.URLError):
+            if attempt:
+                return False
+        except Exception:
+            return False
+    return False
 
 
 def record_links(entries: list[tuple[str, str, str]], remote_subdir: str) -> None:
@@ -248,13 +298,21 @@ def record_links(entries: list[tuple[str, str, str]], remote_subdir: str) -> Non
             seen_urls.add(url)
             deduped.append((prov, name, url))
 
-    ts = time.strftime("%Y-%m-%d %I:%M:%S %p %Z")
+    ts = time.strftime("%Y-%m-%d %H:%M:%S %z")
     lines = [f"[{ts}] [{remote_subdir}] [{prov}] {name} -> {url}" for prov, name, url in deduped]
 
     print("\n=== UPLOAD LINKS SUMMARY ===")
     for line in lines:
         print(f" {line}")
     print("============================")
+
+    build_log = os.environ.get("GCP_BUILD_UPLOAD_LOG")
+    if build_log:
+        try:
+            with Path(build_log).open("a", encoding="utf-8") as fh:
+                fh.write("\n".join(lines) + "\n")
+        except OSError as exc:
+            print(f">>> [WARN] Could not save links for the current build: {exc}")
 
     vm_log = Path.home() / ".upload_links.log"
     try:
@@ -276,4 +334,5 @@ def record_links(entries: list[tuple[str, str, str]], remote_subdir: str) -> Non
         except Exception:
             pass
 
-    _update_gcp_metadata_links(lines)
+    if _update_gcp_metadata_links(lines):
+        print(">>> [GCP] Upload links successfully synchronized to cloud instance metadata.")

@@ -153,7 +153,10 @@ def main() -> None:
     record_links(uploaded_links, remote_subdir)
     if uploaded_links and not env_truthy("GCP_FARM_NOTIFY_HANDLED", False):
         notify_upload_result(remote_subdir, uploaded_links, files)
-    print("\nUpload complete.")
+    if uploaded_links:
+        print("\nUpload complete.")
+    elif do_sf or do_gofile:
+        print("\n>>> [WARN] No upload provider returned a download link.")
 
 
 if __name__ == "__main__":

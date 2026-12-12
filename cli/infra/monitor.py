@@ -234,8 +234,10 @@ def read_metadata_state(vm: dict) -> dict:
         info = json.loads(res.stdout)
     except Exception:
         return {}
-    keys = {"last-build-status", "last-build-error", "last-build-timestamp", "upload-links"}
-    return {it["key"]: it.get("value") or "" for it in (info.get("metadata", {}).get("items") or []) if it.get("key") in keys}
+    keys = {"last-build-status", "last-build-error", "last-build-timestamp", "last-build-result", "upload-links"}
+    state = {it["key"]: it.get("value") or "" for it in (info.get("metadata", {}).get("items") or []) if it.get("key") in keys}
+    state["instance-status"] = info.get("status", "")
+    return state
 
 
 def write_metadata_build_status(vm: dict, status: str, error: str = "") -> bool:

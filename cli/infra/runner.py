@@ -13,9 +13,11 @@ import threading
 import time
 from pathlib import Path
 from typing import Callable
+from uuid import uuid4
 
 from cli.infra.disk import MOUNT_POINTS, ensure_disk_attached, resolve_build_disk
 from cli.infra.gcloud import REPO_ROOT
+from cli.infra.link import BUILD_RESULT_FILE, cache_upload_links, publish_upload_links, read_build_result
 from cli.infra.ssh import VM_SHUTDOWN_STATES, get_vm_state, is_mac_screen_locked, reset_ssh_control_sockets, vm_exec, vm_exec_tty, vm_push, wait_for_ssh_reconnect, wait_while_mac_locked
 from cli.infra.vm import ensure_running, ensure_vm_online
 from shared.config import get_work_folder, load_config, load_config_tokens
@@ -84,8 +86,15 @@ tmux set-option -t rom-build status-right '#[fg=colour245]Detach #[fg=colour82,b
 """
 
 
-def attach_tmux_session(vm: dict) -> int:
+def attach_tmux_session(vm: dict, on_complete: Callable[[], None] | None = None) -> int:
     """Attach to live 'rom-build' tmux session, auto-reconnecting if SSH drops (e.g. Mac sleep)."""
+    def finish_session(message: str) -> int:
+        print(message, flush=True)
+        if on_complete:
+            on_complete()
+        return 0
+
+    poweroff_message = f"\n>>> Build session ended. Live session closed and VM '{vm.get('instance', '')}' is powering off."
     attach_cmd = (
         "stty -ixon -ixoff 2>/dev/null || true\n"
         + net_speed_setup_cmd()
@@ -103,11 +112,9 @@ def attach_tmux_session(vm: dict) -> int:
         if rc == 0:
             return 0
         if rc == 43:
-            print(f"\n>>> Build session ended. Live session closed and VM '{vm.get('instance', '')}' is powering off.")
-            return 0
+            return finish_session(poweroff_message)
         if rc == 42:
-            print(">>> Live 'rom-build' tmux session has ended (build finished or stopped).")
-            return 0
+            return finish_session(">>> Live 'rom-build' tmux session has ended (build finished or stopped).")
 
         reset_ssh_control_sockets()
         if rc == 254 or is_mac_screen_locked():
@@ -119,8 +126,7 @@ def attach_tmux_session(vm: dict) -> int:
         else:
             state, _ = get_vm_state(vm, refresh=True)
             if state in VM_SHUTDOWN_STATES:
-                print(f"\n>>> VM '{vm.get('instance', '')}' is {state.lower()} (build finished / session closed).")
-                return 0
+                return finish_session(f"\n>>> VM '{vm.get('instance', '')}' is {state.lower()} (build finished / session closed).")
             print(
                 f"\n>>> Live session disconnected (SSH exit {rc}, e.g. Mac lock/sleep or network drop).\n"
                 f">>> Waiting to auto-reconnect to '{vm.get('instance', 'VM')}'... (Ctrl+C to return to menu)",
@@ -135,16 +141,13 @@ def attach_tmux_session(vm: dict) -> int:
             print("\n>>> Reconnect cancelled. Your build continues safely on the VM.", flush=True)
             return 130
         if status == "SHUTDOWN":
-            print(f"\n>>> VM '{vm.get('instance', '')}' is now {payload} (build finished/powered off).")
-            return 0
+            return finish_session(f"\n>>> VM '{vm.get('instance', '')}' is now {payload} (build finished/powered off).")
         if "TMUX_ALIVE" in payload:
             print(">>> Reconnected! Re-attaching to live 'rom-build' session...\n", flush=True)
             continue
         if "TMUX_POWEROFF" in payload:
-            print(f"\n>>> Build session ended. Live session closed and VM '{vm.get('instance', '')}' is powering off.")
-            return 0
-        print(">>> Live 'rom-build' tmux session already finished while disconnected.")
-        return 0
+            return finish_session(poweroff_message)
+        return finish_session(">>> Live 'rom-build' tmux session already finished while disconnected.")
 
 
 def check_build_slot(vm: dict) -> bool:
@@ -346,7 +349,7 @@ def ensure_and_report_swap(vm: dict, mount_point: str) -> None:
 def _runner_script(command: str, branch: str, mount_point: str, variant: str,
                    sf_upload: bool, gofile_upload: bool, auto_shutdown: bool,
                    build_label: str, win_label: str, device: str,
-                   target_label: str = "", detail_label: str = "", target_id: str = "") -> str:
+                   target_label: str = "", detail_label: str = "", target_id: str = "", run_id: str = "") -> str:
     net_setup = net_speed_setup_cmd()
     q_mp = shlex.quote(mount_point)
     q_status = shlex.quote(f"{mount_point}/build.status")
@@ -362,6 +365,9 @@ export DEFAULT_AUTO_SHUTDOWN=false
 export WRAPPER_SHUTDOWN={'true' if auto_shutdown else 'false'}
 export DEVICE={shlex.quote(device)}
 export PYTHONPATH="$HOME/.gcp_farm:$HOME/.gcp_farm/scripts:/tmp:/tmp/scripts:${{PYTHONPATH:-}}"
+export GCP_BUILD_RUN_ID={shlex.quote(run_id)}
+export GCP_BUILD_UPLOAD_LOG="/tmp/gcp-build-uploads-$GCP_BUILD_RUN_ID.log"
+rm -f "$GCP_BUILD_UPLOAD_LOG" "$GCP_BUILD_UPLOAD_LOG.synced" {BUILD_RESULT_FILE}
 {net_setup}
 export CCACHE_MAXSIZE=15G
 readonly CCACHE_MAXSIZE 2>/dev/null || true
@@ -452,7 +458,7 @@ elif [ "$BUILD_EXIT" -eq 0 ]; then
     echo "BUILD_STATUS: $GCP_META_STATUS" | sudo tee {q_status} >/dev/null 2>&1 || true
     [ -f "$HOME/.upload_links.log" ] && sudo cp -f "$HOME/.upload_links.log" "{mount_point}/.upload_links.log" 2>/dev/null || true
     echo -e '\\n\\033[1;32m============================================================\\033[0m'
-    echo -e '\\033[1;32m [SUCCESS] Build and upload completed successfully!\\033[0m'
+    echo -e '\\033[1;32m [SUCCESS] Build completed successfully!\\033[0m'
     echo -e '\\033[1;32m============================================================\\033[0m'
 else
     tmux set-option -t rom-build @build_icon "✗" 2>/dev/null || true
@@ -474,34 +480,41 @@ else
     echo "Historical failure archive is saved at: $FAIL_LOG"
 fi
 
-BUILD_EXIT="$BUILD_EXIT" GCP_META_STATUS="$GCP_META_STATUS" GCP_BUILD_LOG={q_log} python3 - <<'EOF_META' 2>/dev/null || true
-import os, sys, importlib.util
-sys.path.extend([os.path.expanduser("~/.gcp_farm"), os.path.expanduser("~/.gcp_farm/scripts")])
-p = os.path.expanduser("~/.gcp_farm/scripts/upload.py")
-if not os.path.exists(p):
-    p = os.path.expanduser("~/upload.py")
-if os.path.exists(p):
-    spec = importlib.util.spec_from_file_location("u", p)
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    log = os.path.expanduser("~/.upload_links.log")
-    if os.path.exists(log) and hasattr(mod, "_update_gcp_metadata_links"):
-        with open(log, encoding="utf-8", errors="replace") as fh:
-            lines = [l.strip() for l in fh if l.strip()]
-        mod._update_gcp_metadata_links(lines)
-    root_err = ""
-    if os.environ.get("BUILD_EXIT", "0") != "0":
-        log_p = os.environ.get("GCP_BUILD_LOG", "")
-        if log_p and os.path.exists(log_p):
-            try:
-                with open(log_p, encoding="utf-8", errors="replace") as fh:
-                    lines = fh.readlines()[-150:]
-                errs = [l.strip() for l in lines if any(k in l.lower() for k in ("failed:", "ninja: build stopped", "error:"))]
-                root_err = "\\n".join(errs[-8:])
-            except Exception:
-                pass
-    if hasattr(mod, "_update_gcp_metadata_build_status"):
-        mod._update_gcp_metadata_build_status(os.environ.get("GCP_META_STATUS", ""), root_err)
+GCP_LINKS_PENDING=false
+BUILD_EXIT="$BUILD_EXIT" GCP_META_STATUS="$GCP_META_STATUS" GCP_BUILD_LOG={q_log} python3 - <<'EOF_META' 2>/dev/null || GCP_LINKS_PENDING=true
+import json
+import os
+from collections import deque
+from pathlib import Path
+from uploader.metadata import _update_gcp_metadata_build_status
+
+status = os.environ["GCP_META_STATUS"]
+links_path = Path(os.environ["GCP_BUILD_UPLOAD_LOG"])
+try:
+    links = links_path.read_text(encoding="utf-8").splitlines()
+except OSError:
+    links = []
+result = {{"run_id": os.environ["GCP_BUILD_RUN_ID"], "status": status, "links": links}}
+root_err = ""
+if os.environ["BUILD_EXIT"] != "0":
+    try:
+        with open(os.environ["GCP_BUILD_LOG"], encoding="utf-8", errors="replace") as fh:
+            lines = deque(fh, maxlen=150)
+        errs = [l.strip() for l in lines if any(k in l.lower() for k in ("failed:", "ninja: build stopped", "error:"))]
+        root_err = "\\n".join(errs[-8:])
+    except OSError:
+        pass
+result["cloud_synced"] = _update_gcp_metadata_build_status(status, root_err, result=result)
+path = Path("{BUILD_RESULT_FILE}")
+try:
+    temporary = path.with_suffix(".tmp")
+    temporary.write_text(json.dumps(result), encoding="utf-8")
+    temporary.replace(path)
+except OSError:
+    pass
+if links and not result["cloud_synced"]:
+    print(">>> [WARN] The VM could not sync its upload links. The launcher can retry using its Google Cloud account.")
+    raise SystemExit(1)
 EOF_META
 
 sudo rm -f /run/gcp-build-active 2>/dev/null || true
@@ -517,15 +530,21 @@ EOF_VM_NOTIFY
 if [ "$WRAPPER_SHUTDOWN" = 'true' ] && [ "$BUILD_EXIT" -eq 0 ] && [[ "$GCP_META_STATUS" != CANCELLED* ]]; then
     sudo rm -f /run/gcp-build-shutdown-pending 2>/dev/null || true
     _SHUT_SUMMARY="Build succeeded"
-    _SHUT_REASON="Build and upload finished cleanly; powering off VM."
-    echo -e "\\n\\033[1;33m>>> $_SHUT_SUMMARY. Auto-shutdown requested: Powering off VM in 30 seconds...\\033[0m"
+    _SHUT_REASON="Build finished; powering off VM."
+    echo -e "\\n\\033[1;33m>>> $_SHUT_SUMMARY. Auto-shutdown requested in 30 seconds.\\033[0m"
     echo -e '\\033[1;33m>>> Press any key to cancel shutdown and keep the VM online for inspection...\\033[0m'
     if read -t 30 -n 1 -s -r; then
         echo -e '\\n\\033[1;32m>>> Auto-shutdown cancelled by user. Session will remain open.\\033[0m'
         sudo rm -f /run/gcp-build-poweroff 2>/dev/null || true
         date +%s | sudo tee /run/gcp-build-shutdown-pending >/dev/null 2>&1 || true
         _vm_notify ONLINE "Auto-shutdown cancelled by user after: $_SHUT_SUMMARY."
+    elif [ "$GCP_LINKS_PENDING" = 'true' ] && [ -s "$GCP_BUILD_UPLOAD_LOG" ] && [ ! -e "$GCP_BUILD_UPLOAD_LOG.synced" ]; then
+        echo ">>> Upload links are saved on the VM. Cloud sync could not be confirmed, so the idle shutdown timer will take over."
+        date +%s | sudo tee /run/gcp-build-shutdown-pending >/dev/null 2>&1 || true
+        rm -f "$GCP_BUILD_UPLOAD_LOG" "$GCP_BUILD_UPLOAD_LOG.synced"
+        exit 0
     else
+        rm -f "$GCP_BUILD_UPLOAD_LOG" "$GCP_BUILD_UPLOAD_LOG.synced"
         echo -e '\\n\\033[1;32m>>> Powering off VM and closing live session...\\033[0m'
         _vm_notify POWERING_OFF "$_SHUT_REASON"
         date +%s | sudo tee /run/gcp-build-poweroff >/dev/null 2>&1 || true
@@ -550,6 +569,7 @@ else
         echo -e '\\033[1;36m>>> Build failed. VM will remain available for inspection and power off after 30 minutes of idle.\\033[0m'
     fi
 fi
+rm -f "$GCP_BUILD_UPLOAD_LOG" "$GCP_BUILD_UPLOAD_LOG.synced"
 
 echo -e '\\n\\033[1;36m============================================================\\033[0m'
 echo -e "\\033[1;36m Build session finished (Exit code: $BUILD_EXIT). Session remains open.\\033[0m"
@@ -859,12 +879,13 @@ def dispatch_build(
     args.append("--sf" if sf_upload else "--no-sf")
     args.append("--gofile" if gofile_upload else "--no-gofile")
 
+    run_id = uuid4().hex
     runner = _runner_script(
         command=" ".join(shlex.quote(a) for a in args), branch=branch, mount_point=mount_point,
         variant=variant, sf_upload=sf_upload, gofile_upload=gofile_upload,
         auto_shutdown=auto_shutdown, build_label=build_label,
         win_label=win_label, device=device, target_label=target_label,
-        detail_label=detail_label, target_id=target_id,
+        detail_label=detail_label, target_id=target_id, run_id=run_id,
     )
     runner_b64 = base64.b64encode(runner.encode()).decode()
 
@@ -899,23 +920,64 @@ def dispatch_build(
 
     if attach_live:
         stop_watcher = threading.Event()
+        sync_lock = threading.Lock()
+        build_result = None
+        links_synced = False
 
-        def _link_sync_watcher():
-            from cli.infra.link import sync_links_from_vm
-            while not stop_watcher.is_set():
-                if stop_watcher.wait(10):
-                    break
-                if wait_while_mac_locked(stop_watcher):
-                    continue
-                try:
-                    sync_links_from_vm(vm)
-                except Exception:
-                    pass
+        def _save_build_links(result: dict) -> bool:
+            nonlocal links_synced
+            links = result["links"]
+            if not links:
+                return True
+            cache_upload_links(links)
+            with sync_lock:
+                if not links_synced:
+                    if result.get("cloud_synced") is True:
+                        links_synced = True
+                    elif publish_upload_links(vm, links):
+                        links_synced = True
+                        if auto_shutdown:
+                            try:
+                                vm_exec(vm, f"touch /tmp/gcp-build-uploads-{run_id}.log.synced", check=False, timeout=3)
+                            except OSError:
+                                pass
+                return links_synced
 
-        threading.Thread(target=_link_sync_watcher, daemon=True).start()
+        def _capture_build_result():
+            nonlocal build_result
+            while not stop_watcher.wait(5):
+                if result := read_build_result(vm, run_id):
+                    build_result = result
+                    _save_build_links(result)
+                    return
+                if get_vm_state(vm)[0] in VM_SHUTDOWN_STATES:
+                    return
+
+        def _show_build_links():
+            result = build_result
+            if result is None and (result := read_build_result(vm, run_id, cloud=True)) is not None:
+                result["cloud_synced"] = True
+            if result is None:
+                result = build_result or read_build_result(vm, run_id)
+            if result is None:
+                print(">>> The build's upload results could not be retrieved.")
+                return
+            if not str(result.get("status", "")).startswith("SUCCESS"):
+                return
+            links = list(dict.fromkeys(result["links"]))
+            if not links:
+                print(">>> Build succeeded. No download links were created.")
+                return
+            print("\nDownload links")
+            for line in links:
+                print(f"  {line}", flush=True)
+            if not _save_build_links(result):
+                print(">>> Google Cloud sync failed. These links are available from this Mac's upload history.")
+
+        threading.Thread(target=_capture_build_result, name="build-result", daemon=True).start()
         print("\nConnecting to live build session in tmux... (Detach: Ctrl+B then D)\n")
-        attach_tmux_session(vm)
-        stop_watcher.set()
+        if attach_tmux_session(vm, on_complete=_show_build_links if auto_shutdown else None) != 0:
+            stop_watcher.set()
 
         def _post_detach_cleanup():
             state, _ = get_vm_state(vm, refresh=True)

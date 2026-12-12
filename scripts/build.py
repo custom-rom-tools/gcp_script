@@ -108,15 +108,9 @@ def report_summary(successes: list[str], failures: list[str], upload_links: list
         for item in failures:
             print(f"  [FAIL] {item}")
 
-    links_to_display = list(upload_links) if upload_links else []
-    if not links_to_display and successes:
-        all_links = get_recorded_upload_links()
-        if all_links:
-            links_to_display = all_links[-len(successes):]
-
-    if links_to_display:
+    if upload_links:
         print("\n Upload Links:")
-        for raw_line in links_to_display:
+        for raw_line in upload_links:
             cleaned_line = re.sub(r"^\[\d{4}-\d{2}-\d{2}[^\]]+\]\s*", "", raw_line)
             print(f"  • {cleaned_line}")
     banner("")

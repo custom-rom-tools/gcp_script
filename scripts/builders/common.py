@@ -380,7 +380,8 @@ def upload_artifacts(
 
 
 def get_recorded_upload_links() -> list[str]:
-    candidate_paths = (
+    build_log = os.environ.get("GCP_BUILD_UPLOAD_LOG")
+    candidate_paths = (Path(build_log),) if build_log else (
         Path.home() / ".upload_links.log",
         *(Path(get_build_defaults(target)["disk_mount"]) / ".upload_links.log"
           for target in ("rom", "recovery", "kernel", "linux", "port_rom")),

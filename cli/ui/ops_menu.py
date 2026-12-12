@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import re
 import subprocess
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable
 
@@ -18,7 +19,7 @@ from cli.infra.download import (
     pull_one_artifact,
 )
 from cli.infra.gcloud import REPO_ROOT, check_gcloud_auth, load_vm_preset, login_gcloud
-from cli.infra.link import sync_links_from_vm
+from cli.infra.link import UploadLink, parse_upload_link, sync_links_from_vm
 from cli.infra.monitor import (
     collect_build_status,
     follow_live_logs,
@@ -340,23 +341,55 @@ def run_downloads_menu(vm: dict) -> None:
             pause()
 
 
+def _print_upload_history(links: list[str]) -> None:
+    ist = timezone(timedelta(hours=5, minutes=30))
+    provider_order = {"gofile": 0, "sourceforge": 1, "filebin": 2}
+    batches: dict[tuple[datetime, str], list[UploadLink]] = {}
+    older_records: list[str] = []
+    for line in links:
+        if entry := parse_upload_link(line):
+            batches.setdefault((entry.timestamp, entry.target), []).append(entry)
+        else:
+            older_records.append(line)
+
+    previous_day = None
+    ordered_batches = sorted(batches.items(), key=lambda item: (-item[0][0].timestamp(), item[0][1]))
+    for (stamp, target), entries in ordered_batches:
+        local_stamp = stamp.astimezone(ist)
+        if local_stamp.date() != previous_day:
+            print(f"\n {BOLD}{local_stamp:%d %b %Y} · IST{NC}")
+            previous_day = local_stamp.date()
+
+        target_label = " / ".join(target.split("/")) or "Build artifacts"
+        entries.sort(key=lambda entry: (provider_order.get(entry.provider.casefold(), 3), entry.provider, entry.url))
+        artifact = next((entry.artifact for entry in entries if entry.artifact and entry.artifact != target), "")
+        print(f"  {DIM}{local_stamp:%H:%M:%S}{NC}  {BOLD}{target_label}{NC}")
+        if artifact:
+            print(f"            {artifact}")
+        for entry in entries:
+            print(f"            {entry.provider:<11}  {CYAN}{entry.url}{NC}")
+            if entry.artifact and entry.artifact not in (target, artifact):
+                print(f"                         {DIM}{entry.artifact}{NC}")
+        print()
+
+    if older_records:
+        print(f"\n {BOLD}Other saved links{NC}")
+        for line in older_records:
+            print(f"  {line}")
+
+
 def submenu_upload_links(vm: dict) -> None:
     while True:
         clear_screen()
-        print_header("BUILD UPLOAD LINKS (GOFILE / SOURCEFORGE / FILEBIN)", vm["instance"])
-        print(" Syncing history from VM, GCP metadata & local cache...\n")
+        print_header("BUILD UPLOAD LINKS", vm["instance"])
+        print(" Refreshing upload history…", flush=True)
         links = sync_links_from_vm(vm)
+        clear_screen()
+        print_header("BUILD UPLOAD LINKS", vm["instance"])
         if not links:
             print(f" {YELLOW}No upload links recorded yet.{NC}")
         else:
-            for idx, line in enumerate(links, 1):
-                url_m = re.search(r"(https?://\S+)", line)
-                if url_m:
-                    prefix = line[: url_m.start()].strip()
-                    print(f" {GREEN}{idx:2d}){NC} {prefix}")
-                    print(f"     {CYAN}{url_m.group(1)}{NC}")
-                else:
-                    print(f" {GREEN}{idx:2d}){NC} {line}")
+            _print_upload_history(links)
         print_menu_footer(show_reload=True)
         print_divider()
         choice = read_input(" Select [r, 0/q, default: 0]: ").strip().lower() or "0"
