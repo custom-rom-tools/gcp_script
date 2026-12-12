@@ -60,9 +60,9 @@ def _machine_spec_catalog() -> dict[str, tuple[str, str, str, str, str]]:
 
 MACHINE_GROUPS = [
     ("8-Core  /  32GB RAM", "8-core"),
-    ("12-Core / 48-64GB RAM (Fits 12-vCPU Free Trial Quota)", "12-core"),
+    ("12-Core / 48-64GB RAM", "12-core"),
     ("16-Core /  64GB RAM", "16-core"),
-    ("32-Core / 128GB RAM (one VM at a time; global quota 32)", "32-core"),
+    ("32-Core / 128GB RAM", "32-core"),
 ]
 
 
