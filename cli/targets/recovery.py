@@ -9,7 +9,7 @@ import sys
 from cli.infra.disk import MOUNT_POINTS, resolve_build_disk
 from cli.infra.runner import dispatch_build
 from cli.ui.prompts import (
-    BOLD, CYAN, GREEN, NC, RED, YELLOW,
+    BOLD, CYAN, DEVICE_ACTION_DOWNLOAD, DEVICE_ACTION_REUPLOAD, GREEN, NC, RED, YELLOW,
     clear_screen, device_label, ordered_device_items, pause, print_divider, print_header,
     prompt_build_options, prompt_build_variant, read_input,
 )
@@ -46,7 +46,12 @@ def load_recovery_devices(recovery_key: str) -> dict:
     return load_config("recovery").get(recovery_key, {}).get("devices", {})
 
 
-def prompt_recovery_device(recovery_label: str, recovery_key: str) -> str:
+def prompt_recovery_device(
+    recovery_label: str,
+    recovery_key: str,
+    *,
+    show_artifact_actions: bool = False,
+) -> str:
     entries = ordered_device_items(load_recovery_devices(recovery_key))
     while True:
         clear_screen()
@@ -63,12 +68,21 @@ def prompt_recovery_device(recovery_label: str, recovery_key: str) -> str:
 
         print(f"   {GREEN}{num}){NC} {YELLOW}All Devices sequentially{NC}")
         index[str(num)] = "all"
+        num += 1
+        if show_artifact_actions:
+            print()
+            print(f"   {GREEN}{num}){NC} {BOLD}Re-upload existing artifact (skip build){NC}")
+            index[str(num)] = DEVICE_ACTION_REUPLOAD
+            num += 1
+            print(f"   {GREEN}{num}){NC} {BOLD}Download existing artifact to Mac{NC}")
+            index[str(num)] = DEVICE_ACTION_DOWNLOAD
+        max_choice = max((int(option) for option in index), default=0)
         print(f"\n   {CYAN}0){NC} Back")
         print(f"   {RED}q){NC} Quit")
         print(f"{CYAN}{'-' * 65}{NC}")
 
         def_dev = entries[0][0] if entries else ""
-        choice = read_input(f" Select device [0-{num}, q, default: 1 ({def_dev})]: ").strip().lower() or "1"
+        choice = read_input(f" Select device [0-{max_choice}, q, default: 1 ({def_dev})]: ").strip().lower() or "1"
         if choice == "0":
             return ""
         if choice in index:
@@ -127,14 +141,46 @@ def submenu_recovery_builds(vm: dict) -> None:
         if choice.isdigit() and 1 <= int(choice) <= len(recoveries):
             recovery_key, config = recoveries[int(choice) - 1]
             recovery_name = config["name"]
-            dev = prompt_recovery_device(recovery_name, recovery_key)
-            if dev:
-                _run_recovery_build(vm, recovery_key, f"{recovery_name} ({dev})", dev)
+            while True:
+                device = prompt_recovery_device(recovery_name, recovery_key, show_artifact_actions=True)
+                if device in (DEVICE_ACTION_REUPLOAD, DEVICE_ACTION_DOWNLOAD):
+                    from cli.ui.ops_menu import run_existing_artifact_action
+
+                    action = "reupload" if device == DEVICE_ACTION_REUPLOAD else "download"
+                    run_existing_artifact_action(
+                        vm,
+                        "recovery",
+                        action,
+                        "Recovery",
+                        lambda: prompt_recovery_device(recovery_name, recovery_key),
+                    )
+                    continue
+                if not device:
+                    break
+                _run_recovery_build(vm, recovery_key, f"{recovery_name} ({device})", device)
+                break
         elif choice == str(batch_number):
             first_key = recoveries[0][0]
-            dev = prompt_recovery_device(f"{recovery_names} Batch", first_key)
-            if dev:
-                _run_recovery_build(vm, "all", f"{recovery_names} Batch ({dev})", dev)
+            while True:
+                device = prompt_recovery_device(
+                    f"{recovery_names} Batch", first_key, show_artifact_actions=True,
+                )
+                if device in (DEVICE_ACTION_REUPLOAD, DEVICE_ACTION_DOWNLOAD):
+                    from cli.ui.ops_menu import run_existing_artifact_action
+
+                    action = "reupload" if device == DEVICE_ACTION_REUPLOAD else "download"
+                    run_existing_artifact_action(
+                        vm,
+                        "recovery",
+                        action,
+                        "Recovery",
+                        lambda: prompt_recovery_device(f"{recovery_names} Batch", first_key),
+                    )
+                    continue
+                if not device:
+                    break
+                _run_recovery_build(vm, "all", f"{recovery_names} Batch ({device})", device)
+                break
         else:
             print(f"{RED}Invalid choice.{NC}")
             pause()

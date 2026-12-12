@@ -15,16 +15,24 @@ from shared.config import get_build_defaults
 PATTERNS = {k: v["patterns"] for k, v in DOWNLOAD_SPECS.items() if "patterns" in v}
 
 
-def find_remote_artifacts(vm: dict, artifact_type: str) -> list[tuple[str, str]]:
+def find_remote_artifacts(
+    vm: dict,
+    artifact_type: str,
+    *,
+    search_roots: tuple[str, ...] | None = None,
+) -> list[tuple[str, str]]:
     """Return remote [(size, path), ...] matching artifact_type via target download spec."""
     spec = get_download_spec(artifact_type)
     patterns = spec.get("patterns") or PATTERNS["rom"]
     quoted_patterns = " ".join(f"-name {shlex.quote(pat)}" for pat in patterns)
     quoted_patterns = quoted_patterns.replace(" -name ", " -o -name ")
-    roots = spec.get("roots") or " ".join(
-        get_build_defaults(target)["disk_mount"]
-        for target in ("rom", "recovery", "kernel", "linux", "port_rom")
-    ) + " /tmp"
+    if search_roots is not None:
+        roots = " ".join(shlex.quote(root) for root in search_roots)
+    else:
+        roots = spec.get("roots") or " ".join(
+            get_build_defaults(target)["disk_mount"]
+            for target in ("rom", "recovery", "kernel", "linux", "port_rom")
+        ) + " /tmp"
     path_filter = spec.get("path_filter", "-path '*/out/target/product/*'")
     name_filter = spec.get("name_filter", "")
     cmd = (

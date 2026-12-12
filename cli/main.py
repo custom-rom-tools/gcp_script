@@ -100,37 +100,32 @@ def run_build_dashboard(vm: dict) -> None:
         print(f"   {prompts.GREEN}5){prompts.NC} Kernel")
         print(f"   {prompts.GREEN}6){prompts.NC} Linux OS")
         print()
-        prompts.print_section("[DOWNLOADS TO MAC]")
-        print(f"   {prompts.GREEN}7){prompts.NC} Download ROM (.zip)")
-        print(f"   {prompts.GREEN}8){prompts.NC} Download Port ROM (.zip)")
-        print(f"   {prompts.GREEN}9){prompts.NC} Download Recovery (.img/.zip)")
-        print(f"  {prompts.GREEN}10){prompts.NC} Download Kernel (.zip/.img)")
-        print(f"  {prompts.GREEN}11){prompts.NC} Download Linux OS (.zip)")
-        print(f"  {prompts.GREEN}12){prompts.NC} Download Build Log (.log)")
+        prompts.print_section("[DOWNLOADS]")
+        print(f"   {prompts.GREEN}7){prompts.NC} Download Build Log (.log)")
         print()
         prompts.print_section("[MONITOR]")
-        print(f"  {prompts.GREEN}13){prompts.NC} {prompts.GREEN}Live Build Progress (tmux){prompts.NC}")
-        print(f"  {prompts.GREEN}14){prompts.NC} Build Status & Error Logs")
-        print(f"  {prompts.GREEN}15){prompts.NC} {prompts.RED}Stop Active Build{prompts.NC}")
-        print(f"  {prompts.GREEN}16){prompts.NC} Live System Monitor (htop/top/net)")
+        print(f"   {prompts.GREEN}8){prompts.NC} {prompts.GREEN}Live Build Progress (tmux){prompts.NC}")
+        print(f"   {prompts.GREEN}9){prompts.NC} Build Status & Error Logs")
+        print(f"  {prompts.GREEN}10){prompts.NC} {prompts.RED}Stop Active Build{prompts.NC}")
+        print(f"  {prompts.GREEN}11){prompts.NC} Live System Monitor (htop/top/net)")
         print()
         prompts.print_section("[VM MANAGEMENT]")
-        print(f"  {prompts.GREEN}17){prompts.NC} VM Status & Info")
-        print(f"  {prompts.GREEN}18){prompts.NC} {prompts.GREEN}Start VM{prompts.NC}")
-        print(f"  {prompts.GREEN}19){prompts.NC} {prompts.RED}Stop VM{prompts.NC}")
-        print(f"  {prompts.GREEN}20){prompts.NC} {prompts.YELLOW}Restart VM{prompts.NC}")
-        print(f"  {prompts.GREEN}21){prompts.NC} Disk Manager")
-        print(f"  {prompts.GREEN}22){prompts.NC} Swap Manager")
-        print(f"  {prompts.GREEN}23){prompts.NC} Machine Type Switcher")
-        print(f"  {prompts.GREEN}24){prompts.NC} {prompts.GREEN}SSH Console{prompts.NC}")
+        print(f"  {prompts.GREEN}12){prompts.NC} VM Status & Info")
+        print(f"  {prompts.GREEN}13){prompts.NC} {prompts.GREEN}Start VM{prompts.NC}")
+        print(f"  {prompts.GREEN}14){prompts.NC} {prompts.RED}Stop VM{prompts.NC}")
+        print(f"  {prompts.GREEN}15){prompts.NC} {prompts.YELLOW}Restart VM{prompts.NC}")
+        print(f"  {prompts.GREEN}16){prompts.NC} Disk Manager")
+        print(f"  {prompts.GREEN}17){prompts.NC} Swap Manager")
+        print(f"  {prompts.GREEN}18){prompts.NC} Machine Type Switcher")
+        print(f"  {prompts.GREEN}19){prompts.NC} {prompts.GREEN}SSH Console{prompts.NC}")
         print()
         prompts.print_section("[TOOLS]")
-        print(f"  {prompts.GREEN}25){prompts.NC} Setup & Tools")
-        print(f"  {prompts.GREEN}26){prompts.NC} Upload Links (works while VM stopped)")
+        print(f"  {prompts.GREEN}20){prompts.NC} Setup & Tools")
+        print(f"  {prompts.GREEN}21){prompts.NC} Upload Links (works while VM stopped)")
         prompts.print_menu_footer(show_reload=True)
         prompts.print_divider()
 
-        choice = prompts.read_input(" Select option [0-26, r, q, default: r]: ").strip().lower() or "r"
+        choice = prompts.read_input(" Select option [0-21, r, q, default: r]: ").strip().lower() or "r"
         if choice in ("q", "quit", "exit"):
             print("Goodbye!")
             sys.exit(0)
@@ -146,23 +141,18 @@ def run_build_dashboard(vm: dict) -> None:
             "4": lambda: target_recovery.submenu_recovery_builds(vm),
             "5": lambda: target_kernel.submenu_kernel_builds(vm),
             "6": lambda: target_linux.submenu_linux_builds(vm),
-            "7": lambda: ops_menu.submenu_download_rom(vm),
-            "8": lambda: ops_menu.submenu_download_port_rom(vm),
-            "9": lambda: ops_menu.submenu_download_recovery(vm),
-            "10": lambda: ops_menu.submenu_download_kernel(vm),
-            "11": lambda: ops_menu.submenu_download_linux(vm),
-            "12": lambda: ops_menu.submenu_download_log(vm),
-            "13": lambda: ops_menu.submenu_live_tmux(vm),
-            "14": lambda: ops_menu.submenu_build_status(vm),
-            "15": lambda: ops_menu.submenu_stop_build(vm),
-            "16": lambda: ops_menu.submenu_live_monitor(vm),
-            "17": lambda: ops_menu.submenu_vm_info(vm),
-            "21": lambda: storage_menu.submenu_disk_manager(vm),
-            "22": lambda: storage_menu.submenu_swap_manager(vm),
-            "23": lambda: vm_menu.submenu_machine_type(vm),
-            "24": lambda: ops_menu.submenu_ssh_console(vm),
-            "25": lambda: setup_menu.run_tools_menu(vm),
-            "26": lambda: ops_menu.submenu_upload_links(vm),
+            "7": lambda: ops_menu.submenu_download_log(vm),
+            "8": lambda: ops_menu.submenu_live_tmux(vm),
+            "9": lambda: ops_menu.submenu_build_status(vm),
+            "10": lambda: ops_menu.submenu_stop_build(vm),
+            "11": lambda: ops_menu.submenu_live_monitor(vm),
+            "12": lambda: ops_menu.submenu_vm_info(vm),
+            "16": lambda: storage_menu.submenu_disk_manager(vm),
+            "17": lambda: storage_menu.submenu_swap_manager(vm),
+            "18": lambda: vm_menu.submenu_machine_type(vm),
+            "19": lambda: ops_menu.submenu_ssh_console(vm),
+            "20": lambda: setup_menu.run_tools_menu(vm),
+            "21": lambda: ops_menu.submenu_upload_links(vm),
         }
         if rom_v1:
             actions["1"] = lambda v=rom_v1: target_android.submenu_android_builds(vm, v)
@@ -170,9 +160,9 @@ def run_build_dashboard(vm: dict) -> None:
             actions["2"] = lambda v=rom_v2: target_android.submenu_android_builds(vm, v)
         if choice in actions:
             actions[choice]()
-        elif choice in ("18", "19", "20"):
+        elif choice in ("13", "14", "15"):
             prompts.clear_screen()
-            {"18": vm_svc.start_vm, "19": vm_svc.stop_vm, "20": vm_svc.restart_vm}[choice](vm)
+            {"13": vm_svc.start_vm, "14": vm_svc.stop_vm, "15": vm_svc.restart_vm}[choice](vm)
             prompts.pause()
         elif choice == "0":
             new_vm = vm_menu.run_cluster_menu()

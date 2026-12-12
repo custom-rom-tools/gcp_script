@@ -9,7 +9,7 @@ import sys
 from cli.infra.disk import MOUNT_POINTS, resolve_build_disk
 from cli.infra.runner import dispatch_build
 from cli.ui.prompts import (
-    BOLD, CYAN, DIM, GREEN, NC, RED,
+    BOLD, CYAN, DEVICE_ACTION_DOWNLOAD, DEVICE_ACTION_REUPLOAD, DIM, GREEN, NC, RED,
     clear_screen, pause, print_divider, print_header,
     prompt_build_options, prompt_build_variant, prompt_simple_device, read_input,
 )
@@ -71,8 +71,12 @@ def _port_base_device(oem_cfg: dict | None = None) -> str:
     return "target device"
 
 
-def prompt_port_rom_device(oem_label: str, oem_key: str) -> str:
-    return prompt_simple_device(oem_label, load_port_rom_devices(oem_key))
+def prompt_port_rom_device(oem_label: str, oem_key: str, *, show_artifact_actions: bool = False) -> str:
+    return prompt_simple_device(
+        oem_label,
+        load_port_rom_devices(oem_key),
+        show_artifact_actions=show_artifact_actions,
+    )
 
 
 def prompt_port_rom_inputs(
@@ -188,9 +192,24 @@ def submenu_port_rom_builds(vm: dict) -> None:
             return
         if choice.isdigit() and 1 <= int(choice) <= len(entries):
             o_key, o_cfg = entries[int(choice) - 1]
-            dev = prompt_port_rom_device(o_cfg["name"], o_key)
-            if dev:
-                _run_port_rom_build(vm, o_key, o_cfg, dev)
+            while True:
+                device = prompt_port_rom_device(o_cfg["name"], o_key, show_artifact_actions=True)
+                if device in (DEVICE_ACTION_REUPLOAD, DEVICE_ACTION_DOWNLOAD):
+                    from cli.ui.ops_menu import run_existing_artifact_action
+
+                    action = "reupload" if device == DEVICE_ACTION_REUPLOAD else "download"
+                    run_existing_artifact_action(
+                        vm,
+                        "port_rom",
+                        action,
+                        "Port ROM",
+                        lambda: prompt_port_rom_device(o_cfg["name"], o_key),
+                    )
+                    continue
+                if not device:
+                    break
+                _run_port_rom_build(vm, o_key, o_cfg, device)
+                break
         else:
             print(f"{RED}Invalid choice.{NC}")
             pause()

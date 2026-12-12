@@ -24,6 +24,8 @@ BOLD = "\033[1m"
 DIM = "\033[2m"
 NC = "\033[0m"
 
+DEVICE_ACTION_REUPLOAD = "__reupload__"
+DEVICE_ACTION_DOWNLOAD = "__download__"
 DIVIDER = "=" * 65
 THIN_DIVIDER = "-" * 65
 ANSI_ESCAPE = re.compile(r"\033\[[0-?]*[ -/]*[@-~]")
@@ -191,14 +193,24 @@ def device_label(code: str, info: dict) -> str:
     return f"{code} ({model})" if model and model.upper() != code.upper() else code
 
 
-def prompt_simple_device(title: str, devices: dict) -> str:
+def prompt_simple_device(title: str, devices: dict, *, show_artifact_actions: bool = False) -> str:
     entries = ordered_device_items(devices)
     index: dict[str, str] = {}
     for num, (code, _info) in enumerate(entries, 1):
         index[str(num)] = code
     if len(entries) > 1:
         index[str(len(entries) + 1)] = "all"
-    max_num = len(index)
+    num = len(index) + 1
+    reupload_choice = ""
+    download_choice = ""
+    if show_artifact_actions:
+        reupload_choice = str(num)
+        index[reupload_choice] = DEVICE_ACTION_REUPLOAD
+        num += 1
+        download_choice = str(num)
+        index[download_choice] = DEVICE_ACTION_DOWNLOAD
+        num += 1
+    max_num = num - 1
     def_dev = entries[0][0] if entries else (DEVICE_ORDER[0] if DEVICE_ORDER else "")
 
     while True:
@@ -210,6 +222,10 @@ def prompt_simple_device(title: str, devices: dict) -> str:
             print(f"   {GREEN}{num}){NC} {device_label(code, info)}")
         if len(entries) > 1:
             print(f"   {GREEN}{len(entries) + 1}){NC} {YELLOW}All Devices sequentially{NC}")
+        if show_artifact_actions:
+            print()
+            print(f"   {GREEN}{reupload_choice}){NC} {BOLD}Re-upload existing artifact (skip build){NC}")
+            print(f"   {GREEN}{download_choice}){NC} {BOLD}Download existing artifact to Mac{NC}")
         print(f"\n   {CYAN}0){NC} Back")
         print(f"   {RED}q){NC} Quit")
         print(f"{CYAN}{'-' * 65}{NC}")
