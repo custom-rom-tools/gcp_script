@@ -277,7 +277,7 @@ def submenu_live_tmux(vm: dict) -> None:
         pause()
         return
     clear_screen()
-    print_header("Live Build Session (tmux)")
+    print_header("LIVE BUILD SESSION (TMUX)")
     print(">>> Attaching to 'rom-build'... (Detach: Ctrl+B then D)\n")
     if attach_tmux_session(vm) != 0:
         pause()

@@ -299,24 +299,29 @@ WantedBy=multi-user.target
 """
     unit_b64 = base64.b64encode(unit.encode()).decode()
     print(">>> Updating idle-shutdown watchdog...", end="", flush=True)
-    parts: list[str] = []
-    if script.is_file():
-        script_b64 = base64.b64encode(script.read_bytes()).decode()
-        parts.append(
-            f"NEW_W=$(printf '%s' '{script_b64}' | base64 -d); "
-            "OLD_W=$(sudo cat /usr/local/bin/idle_watchdog.sh 2>/dev/null || true); "
-            "if [ \"$NEW_W\" != \"$OLD_W\" ]; then "
-            f"printf '%s' '{script_b64}' | base64 -d | sudo tee /usr/local/bin/idle_watchdog.sh >/dev/null && "
-            "sudo chmod +x /usr/local/bin/idle_watchdog.sh; fi"
-        )
-    parts.append(
-        "if ! systemctl is-active --quiet idle-shutdown.service 2>/dev/null || "
-        f"[ \"$(printf '%s' '{unit_b64}' | base64 -d)\" != \"$(cat /etc/systemd/system/idle-shutdown.service 2>/dev/null || true)\" ]; then "
-        f"printf '%s' '{unit_b64}' | base64 -d | sudo tee /etc/systemd/system/idle-shutdown.service >/dev/null "
-        "&& sudo systemctl daemon-reload && sudo systemctl enable --now idle-shutdown.service "
-        "&& sudo systemctl restart idle-shutdown.service; fi"
-    )
-    res = vm_exec(vm, " && ".join(parts), check=False, timeout=60)
+    script_b64 = base64.b64encode(script.read_bytes()).decode()
+    cmd = f"""
+set -e
+watchdog=/usr/local/bin/idle_watchdog.sh
+unit=/etc/systemd/system/idle-shutdown.service
+changed=0
+if [ "$(printf '%s' '{script_b64}' | base64 -d)" != "$(sudo cat "$watchdog" 2>/dev/null || true)" ]; then
+    printf '%s' '{script_b64}' | base64 -d | sudo tee "$watchdog" >/dev/null
+    sudo chmod +x "$watchdog"
+    changed=1
+fi
+if [ "$(printf '%s' '{unit_b64}' | base64 -d)" != "$(cat "$unit" 2>/dev/null || true)" ]; then
+    printf '%s' '{unit_b64}' | base64 -d | sudo tee "$unit" >/dev/null
+    sudo systemctl daemon-reload
+    changed=1
+fi
+if [ "$changed" -eq 1 ] || ! systemctl is-active --quiet idle-shutdown.service; then
+    sudo systemctl enable idle-shutdown.service
+    sudo systemctl restart idle-shutdown.service
+fi
+systemctl is-active --quiet idle-shutdown.service
+"""
+    res = vm_exec(vm, cmd, check=False, timeout=60)
     if res.returncode == 0:
         print(" Done.", flush=True)
         print(">>> Auto-Idle Shutdown Watchdog successfully active (30 min threshold).")
@@ -527,10 +532,18 @@ notify_vm_status(sys.argv[1], reason=sys.argv[2])
 EOF_VM_NOTIFY
 }}
 
-if [ "$WRAPPER_SHUTDOWN" = 'true' ] && [ "$BUILD_EXIT" -eq 0 ] && [[ "$GCP_META_STATUS" != CANCELLED* ]]; then
+if [ "$WRAPPER_SHUTDOWN" = 'true' ]; then
     sudo rm -f /run/gcp-build-shutdown-pending 2>/dev/null || true
-    _SHUT_SUMMARY="Build succeeded"
-    _SHUT_REASON="Build finished; powering off VM."
+    if [ "$BUILD_EXIT" -eq 0 ]; then
+        _SHUT_SUMMARY="Build succeeded"
+        _SHUT_REASON="Build finished; powering off VM."
+    elif [ "$BUILD_EXIT" -eq 130 ] || [ "$BUILD_EXIT" -eq 143 ] || [ -e /run/gcp-build-cancel-requested ]; then
+        _SHUT_SUMMARY="Build cancelled"
+        _SHUT_REASON="Build cancelled; powering off VM."
+    else
+        _SHUT_SUMMARY="Build failed (exit code $BUILD_EXIT)"
+        _SHUT_REASON="Build failed; powering off VM."
+    fi
     echo -e "\\n\\033[1;33m>>> $_SHUT_SUMMARY. Auto-shutdown requested in 30 seconds.\\033[0m"
     echo -e '\\033[1;33m>>> Press any key to cancel shutdown and keep the VM online for inspection...\\033[0m'
     if read -t 30 -n 1 -s -r; then
@@ -562,11 +575,11 @@ else
         _vm_notify ONLINE "Auto-shutdown disabled for this build."
         echo -e '\\033[1;36m>>> VM will remain alive and automatically power off after 30 minutes of idle.\\033[0m'
     elif [ "$BUILD_EXIT" -eq 130 ] || [ "$BUILD_EXIT" -eq 143 ] || [ -e /run/gcp-build-cancel-requested ]; then
-        _vm_notify ONLINE "Build cancelled; VM will remain available and power off after 30 minutes of idle."
-        echo -e '\\033[1;36m>>> Build cancelled. VM will remain available and power off after 30 minutes of idle.\\033[0m'
+        _vm_notify ONLINE "Auto-shutdown disabled; build cancelled. VM stays online and powers off after 30 minutes of idle."
+        echo -e '\\033[1;36m>>> Auto-shutdown disabled. Build cancelled; VM stays online and powers off after 30 minutes of idle.\\033[0m'
     else
-        _vm_notify ONLINE "Build failed; VM will remain available for inspection and power off after 30 minutes of idle."
-        echo -e '\\033[1;36m>>> Build failed. VM will remain available for inspection and power off after 30 minutes of idle.\\033[0m'
+        _vm_notify ONLINE "Auto-shutdown disabled; build failed. VM stays online for inspection and powers off after 30 minutes of idle."
+        echo -e '\\033[1;36m>>> Auto-shutdown disabled. Build failed; VM stays online for inspection and powers off after 30 minutes of idle.\\033[0m'
     fi
 fi
 rm -f "$GCP_BUILD_UPLOAD_LOG" "$GCP_BUILD_UPLOAD_LOG.synced"

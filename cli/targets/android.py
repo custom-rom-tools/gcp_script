@@ -4,17 +4,17 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import shlex
 import sys
 from pathlib import Path
 
-from cli.infra.disk import MOUNT_POINTS, resolve_build_disk
+from cli.infra.disk import MOUNT_POINTS, mount_all_build_disks, resolve_build_disk
 from cli.infra.gcloud import REPO_ROOT
 from cli.infra.runner import check_build_slot, dispatch_build
 from cli.infra.ssh import vm_exec
-from cli.infra.vm import ensure_running
 from cli.ui.prompts import (
-    BOLD, CYAN, DEVICE_ACTION_DOWNLOAD, DEVICE_ACTION_REUPLOAD, DIM, GREEN, NC, RED, YELLOW,
+    BOLD, CYAN, DEVICE_ACTION_DOWNLOAD, DEVICE_ACTION_REUPLOAD, GREEN, NC, RED, YELLOW,
     clear_screen, ordered_device_items, pause, print_divider, print_header, print_menu_footer,
     prompt_build_options, prompt_build_variant, read_input, device_label,
 )
@@ -223,7 +223,7 @@ def _mount_kind_and_workspace(artifact_path: str) -> tuple[str, str]:
     return "rom", ""
 
 
-def _workspace_upload_subdir(workspace: str, version: str = "") -> tuple[str, str]:
+def _workspace_upload_subdir(workspace: str, version: str = "", name: str = "") -> tuple[str, str]:
     """Find the config and upload subdir for the workspace that produced an artifact.
 
     A shared disk can be mounted at a different path than the one used for its
@@ -262,6 +262,11 @@ def _workspace_upload_subdir(workspace: str, version: str = "") -> tuple[str, st
         exact = [m for m in matches if m[2] == str(version)]
         if exact:
             return exact[0][0], exact[0][1]
+    if name:
+        # No explicit version: pick the one named in the artifact file name.
+        for cfg_name, subdir, ver in matches:
+            if ver and re.search(rf"(?<!\d){re.escape(str(ver))}(?!\d)", name):
+                return cfg_name, subdir
     return matches[0][0], matches[0][1]
 
 
@@ -279,7 +284,7 @@ def _reupload_remote_subdir(artifact_path: str, device: str, version: str = "") 
     device_tag = device.upper()
     kind, workspace = _mount_kind_and_workspace(artifact_path)
     name = Path(artifact_path).name.lower()
-    cfg_name, subdir = _workspace_upload_subdir(workspace, version)
+    cfg_name, subdir = _workspace_upload_subdir(workspace, version, name)
 
     if subdir:
         base = f"{device_tag}/{subdir}"
@@ -291,6 +296,13 @@ def _reupload_remote_subdir(artifact_path: str, device: str, version: str = "") 
     if kind == "rom" and (name in ("boot.img", "dtbo.img") or "kernel" in name):
         return f"{device_tag}/{label}/Kernel"
     return f"{device_tag}/{label}"
+
+
+def _artifact_kind(artifact_path: str) -> str:
+    """Best-effort target kind for an artifact path (config lookup beats mount prefix)."""
+    kind, workspace = _mount_kind_and_workspace(artifact_path)
+    cfg_name, _subdir = _workspace_upload_subdir(workspace, name=Path(artifact_path).name.lower())
+    return cfg_name or kind
 
 
 def _select_existing_artifact(
@@ -312,21 +324,23 @@ def _select_existing_artifact(
     if not check_build_slot(vm):
         pause()
         return None
-    resolved = resolve_build_disk(vm, "rom")
-    mount_point = resolved["mount_point"]
-    print(f"\n>>> Preparing ROM storage at {mount_point} for {device}...", flush=True)
-    if not ensure_running(vm, resolved["disk"], mount_point):
-        print(f"{RED}>>> Could not start the VM or mount ROM storage. {action_label} cancelled.{NC}")
+    mounted = mount_all_build_disks(vm)
+    if not mounted:
+        print(f"{RED}>>> Could not start the VM or mount any build disk. {action_label} cancelled.{NC}")
         pause()
         return None
+    mount_roots = tuple(dict.fromkeys(entry["mount_point"].rstrip("/") for entry in mounted))
+    print(f"\n>>> Preparing build storage ({', '.join(mount_roots)}) for {device}...", flush=True)
 
-    mount_root = shlex.quote(mount_point.rstrip("/"))
-    patterns = (
-        f"{mount_root}/out/target/product/{shlex.quote(device)}",
-        f"{mount_root}/*/out/target/product/{shlex.quote(device)}",
-        f"{mount_root}/out/kernel",
-        f"{mount_root}/*/out/kernel",
-    )
+    patterns: list[str] = []
+    for mount_root in mount_roots:
+        quoted = shlex.quote(mount_root)
+        patterns.extend((
+            f"{quoted}/out/target/product/{shlex.quote(device)}",
+            f"{quoted}/*/out/target/product/{shlex.quote(device)}",
+            f"{quoted}/out/kernel",
+            f"{quoted}/*/out/kernel",
+        ))
     list_cmd = (
         "for d in " + " ".join(patterns) + "; do "
         f"if [ -d \"$d\" ]; then "
@@ -369,8 +383,9 @@ def _select_existing_artifact(
         print_header(f"{action_label.upper()} EXISTING ARTIFACT", vm["instance"])
         available_word = "uploadable" if action == "reupload" else "downloadable"
         print(f"\n{RED}>>> No {available_word} artifacts found for {device} on the VM.{NC}")
-        print(f"    Searched: {mount_point}/out/target/product/{device}/ and {mount_point}/*/out/target/product/{device}/")
-        print(f"              {mount_point}/out/kernel/ and {mount_point}/*/out/kernel/")
+        for mount_root in mount_roots:
+            print(f"    Searched: {mount_root}/out/target/product/{device}/, {mount_root}/*/out/target/product/{device}/")
+            print(f"              {mount_root}/out/kernel/ and {mount_root}/*/out/kernel/")
         print("    Tip: run a build for this device first, or check Disk Manager if a disk failed to mount.", flush=True)
         pause()
         return None
@@ -382,7 +397,7 @@ def _select_existing_artifact(
 
     print(f"\n{BOLD}Found artifacts for {device}:{NC}")
     for i, (name, size, full_path, _mtime) in enumerate(files, 1):
-        print(f"   {GREEN}{i}){NC} {name} ({size / (1024 * 1024):.2f} MB) [rom]")
+        print(f"   {GREEN}{i}){NC} {name} ({size / (1024 * 1024):.2f} MB) [{_artifact_kind(full_path)}]")
     print_menu_footer()
 
     choice = read_input(f"\n Select file to {action_label.lower()} [0-{len(files)}, default: 0]: ").strip() or "0"
@@ -466,13 +481,14 @@ def _reupload_existing_artifact(vm: dict, rom_key: str = "", version: str = "") 
 
     # 7. Dispatch re-upload to VM (no build, source disk is resolved from the path)
     print(f"\n>>> Starting re-upload of {artifact_name} on the VM...", flush=True)
+    default_variant = load_config("rom").get(rom_key, {}).get("default_variant", "userdebug")
     ok = dispatch_build(
         vm,
         target_type="rom",
         name="",
         version=str(version or ""),
         device=device,
-        variant=load_config("rom")[rom_key]["default_variant"],
+        variant=default_variant,
         sf_upload=sf_upload,
         gofile_upload=gofile_upload,
         auto_shutdown=False,

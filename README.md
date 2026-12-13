@@ -208,9 +208,9 @@ mountpoints, ccache and workspaces are preserved.
 
 1. **30-minute idle watchdog**:
    * `idle-shutdown.service` runs `/usr/local/bin/idle_watchdog.sh` every minute.
-   * If no build processes and no interactive SSH users are active for 30
-     minutes, the VM powers off.
-   * Deploy or inspect it from **Setup & Tools -> 3**, or CLI
+   * The VM powers off only after 30 minutes without build or transfer activity,
+     running terminal jobs, or recent terminal input. An untouched tmux or SSH prompt can time out.
+   * Deploy or inspect it from **Setup & Tools -> 4**, or CLI
      `./gcp_menu.sh watchdog`.
 2. **Post-build shutdown**:
    * CLI builds shut down on success by default; `--keep-alive` or
