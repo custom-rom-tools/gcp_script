@@ -251,10 +251,21 @@ def get_configured_workspaces() -> set[str]:
 
 
 def select_devices(devices_cfg: dict, requested: str | None) -> list[str]:
-    """Return ordered devices or a single resolved device matching ``requested``."""
-    if not requested or requested.lower() == "all":
+    """Return ordered devices matching ``requested`` (supports 'all' or comma-separated codes)."""
+    raw = (requested or "").strip()
+    if not raw or raw.lower() == "all":
         return ordered_devices(devices_cfg)
-    return [resolve_device(devices_cfg, requested)]
+    selected: list[str] = []
+    for part in raw.split(","):
+        tok = part.strip()
+        if not tok:
+            continue
+        if tok.lower() == "all":
+            return ordered_devices(devices_cfg)
+        resolved = resolve_device(devices_cfg, tok)
+        if resolved not in selected:
+            selected.append(resolved)
+    return selected or ordered_devices(devices_cfg)
 
 
 def _iter_config_devices(cfg_name: str):

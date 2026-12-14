@@ -20,6 +20,10 @@ import urllib.request
 import uuid
 from pathlib import Path
 
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
 from shared.config import find_repo_root, get_build_defaults, get_display_name, load_config, load_env_files
 
 TELEGRAM_MAX_LEN = 4096

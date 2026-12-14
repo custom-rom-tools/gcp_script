@@ -1,18 +1,16 @@
 #!/usr/bin/env python3
 """
 Clean and align Android source projects before repo sync.
-- Kills orphaned git network processes from aborted syncs.
-- Cleans stale lock files (*.lock, index.lock, HEAD.lock) and 0-byte .git/index files.
-- Removes unmanaged/manual clones under configured workspaces.
-- Resets local changes and detaches projects at active manifest revisions.
-- NOTE: NEVER touches out/ (intermediate build objects are 100% preserved).
+1. Clean stale git/repo lock files and unmanaged clones/symlinks.
+2. Check every git repo for local changes and revert them.
+3. Detach any repo attached to a branch or checked out at the wrong revision.
+- NOTE: NEVER touches out/ (intermediate build objects are preserved).
 """
 
 from __future__ import annotations
 
 import argparse
 import os
-import signal
 import shutil
 import subprocess
 import sys
@@ -20,6 +18,16 @@ import time
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
+
+_GIT_FAST_ENV = ("-c", "core.preloadIndex=false", "--no-optional-locks")
+_STATIC_UNTRACKED_PREFIXES = (
+    "cts",
+    "prebuilts/",
+    "toolchain/",
+    "ndk/",
+    "developers/",
+    "external/",
+)
 
 
 def kill_stale_processes() -> None:
@@ -29,58 +37,144 @@ def kill_stale_processes() -> None:
             ["pkill", "-9", "-f", "git-remote-http|git-remote-https|git index-pack"],
             capture_output=True,
         )
-    except Exception:
+    except OSError:
         pass
 
 
+def _resolve_git_dir(repo_dir: Path) -> Path | None:
+    """Resolve the real .git directory for a repo worktree (dir, symlink, or gitfile)."""
+    git_entry = repo_dir / ".git"
+    try:
+        if git_entry.is_symlink():
+            target = git_entry.resolve()
+        elif git_entry.is_file():
+            pointer = git_entry.read_text(encoding="utf-8", errors="ignore").strip()
+            if not pointer.startswith("gitdir:"):
+                return None
+            raw = Path(pointer.partition(":")[2].strip())
+            target = (raw if raw.is_absolute() else (repo_dir / raw)).resolve()
+        elif git_entry.is_dir():
+            target = git_entry.resolve()
+        else:
+            return None
+        return target if target.is_dir() else None
+    except OSError:
+        return None
+
+
+def _read_project_list(repo_root: Path) -> list[str]:
+    """Return project paths listed in .repo/project.list."""
+    plist = repo_root / ".repo" / "project.list"
+    if not plist.is_file():
+        return []
+    try:
+        return [line.strip() for line in plist.read_text(encoding="utf-8", errors="ignore").splitlines() if line.strip()]
+    except OSError:
+        return []
+
+
+def is_repo_managed(repo_dir: Path, repo_root: Path) -> bool:
+    """Return True if repo_dir is managed by the Android repo tool (.repo)."""
+    git_entry = repo_dir / ".git"
+    if not git_entry.exists() and not git_entry.is_symlink():
+        return False
+    if git_entry.is_symlink():
+        try:
+            return ".repo" in os.readlink(str(git_entry))
+        except OSError:
+            return False
+    if git_entry.is_file():
+        try:
+            return ".repo" in git_entry.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            return False
+    if git_entry.is_dir():
+        cfg = git_entry / "config"
+        if cfg.is_file():
+            try:
+                text = cfg.read_text(encoding="utf-8", errors="ignore")
+                if '[remote "m"]' in text or ".repo/projects" in text:
+                    return True
+            except OSError:
+                pass
+        rel = repo_dir.relative_to(repo_root)
+        if (repo_root / ".repo" / "projects" / f"{rel}.git").is_dir():
+            return True
+    return False
+
+
+def find_target_repos(repo_root: Path) -> list[Path]:
+    """Find local_manifest project paths and git repos under kernel/device/vendor/hardware."""
+    found: set[Path] = set()
+    lm_dir = repo_root / ".repo" / "local_manifests"
+    if lm_dir.is_dir():
+        for xml_file in lm_dir.glob("*.xml"):
+            try:
+                tree = ET.parse(xml_file)
+                for proj in tree.getroot().findall("project"):
+                    rel_path = proj.attrib.get("path") or proj.attrib.get("name")
+                    if rel_path:
+                        target = repo_root / rel_path.strip("/")
+                        if target.exists() or target.is_symlink():
+                            found.add(target)
+            except Exception:
+                pass
+
+    def _scan_dir(current: Path, depth: int) -> None:
+        if depth > 3:
+            return
+        try:
+            with os.scandir(current) as entries:
+                for entry in entries:
+                    if not entry.is_symlink() and not entry.is_dir(follow_symlinks=True):
+                        continue
+                    sub = Path(entry.path)
+                    git_entry = sub / ".git"
+                    if sub.is_symlink() or git_entry.exists() or git_entry.is_symlink():
+                        found.add(sub)
+                        continue
+                    _scan_dir(sub, depth + 1)
+        except OSError:
+            pass
+
+    for category in ("kernel", "device", "vendor", "hardware"):
+        cat_dir = repo_root / category
+        if cat_dir.is_dir() or cat_dir.is_symlink():
+            if (cat_dir / ".git").exists() or (cat_dir / ".git").is_symlink() or cat_dir.is_symlink():
+                found.add(cat_dir)
+            else:
+                _scan_dir(cat_dir, 1)
+
+    return sorted(found)
+
+
 def clean_locks(repo_root: Path) -> None:
-    """Remove stale lock files from Git metadata without traversing source/object trees."""
-    print(">>> Cleaning stale git & repo lock files...")
+    """Remove stale *.lock files and 0-byte index files from .repo and git metadata."""
+    print(">>> Cleaning stale git & repo lock files...", flush=True)
     repo_meta = repo_root / ".repo"
     git_dirs: set[Path] = set()
 
-    def add_git_dir(repo_dir: Path) -> None:
-        git_entry = repo_dir / ".git"
-        try:
-            if git_entry.is_symlink():
-                git_dir = git_entry.resolve()
-            elif git_entry.is_file():
-                pointer = git_entry.read_text(encoding="utf-8", errors="ignore").strip()
-                if not pointer.startswith("gitdir:"):
-                    return
-                git_dir = Path(pointer.partition(":")[2].strip())
-                if not git_dir.is_absolute():
-                    git_dir = repo_dir / git_dir
-                git_dir = git_dir.resolve()
-            elif git_entry.is_dir():
-                git_dir = git_entry.resolve()
-            else:
-                return
-            if git_dir.is_dir():
-                git_dirs.add(git_dir)
-        except OSError as exc:
-            print(f">>> [WARN] Could not inspect Git metadata at {git_entry}: {exc}", flush=True)
+    for rel in _read_project_list(repo_root):
+        gd = _resolve_git_dir(repo_root / rel)
+        if gd:
+            git_dirs.add(gd)
 
-    project_list = repo_meta / "project.list"
-    if project_list.is_file():
-        try:
-            for line in project_list.read_text(encoding="utf-8", errors="ignore").splitlines():
-                project = line.strip()
-                if project:
-                    add_git_dir(repo_root / project)
-        except OSError as exc:
-            print(f">>> [WARN] Could not read {project_list}: {exc}", flush=True)
-    else:
+    if not git_dirs:
         for repo_dir in find_target_repos(repo_root):
-            add_git_dir(repo_dir)
-        for project in ("frameworks/base", "build/make", "build/soong", "system/core", "bootable/recovery"):
-            add_git_dir(repo_root / project)
+            gd = _resolve_git_dir(repo_dir)
+            if gd:
+                git_dirs.add(gd)
+        for prefix in ("frameworks/base", "build/make", "build/soong", "system/core", "bootable/recovery"):
+            gd = _resolve_git_dir(repo_root / prefix)
+            if gd:
+                git_dirs.add(gd)
 
-    for repo_dir in (repo_meta / "manifests", repo_meta / "local_manifests", repo_meta / "repo"):
-        add_git_dir(repo_dir)
-    for git_dir in (repo_meta / "manifests.git",):
-        if git_dir.is_dir():
-            git_dirs.add(git_dir.resolve())
+    for extra in (repo_meta / "manifests", repo_meta / "local_manifests", repo_meta / "repo"):
+        gd = _resolve_git_dir(extra)
+        if gd:
+            git_dirs.add(gd)
+    if (repo_meta / "manifests.git").is_dir():
+        git_dirs.add((repo_meta / "manifests.git").resolve())
 
     removed = 0
     for git_dir in git_dirs:
@@ -100,8 +194,8 @@ def clean_locks(repo_root: Path) -> None:
                         if name.endswith(".lock"):
                             Path(root, name).unlink(missing_ok=True)
                             removed += 1
-        except OSError as exc:
-            print(f">>> [WARN] Could not clean Git metadata at {git_dir}: {exc}", flush=True)
+        except OSError:
+            pass
 
     if repo_meta.is_dir():
         try:
@@ -110,358 +204,280 @@ def clean_locks(repo_root: Path) -> None:
                     if entry.name.endswith(".lock"):
                         Path(entry.path).unlink(missing_ok=True)
                         removed += 1
-        except OSError as exc:
-            print(f">>> [WARN] Could not inspect {repo_meta}: {exc}", flush=True)
+        except OSError:
+            pass
     print(f">>> Removed {removed} stale Git lock/index file(s).", flush=True)
 
 
-def is_repo_managed(repo_dir: Path, repo_root: Path) -> bool:
-    """Check if a project directory is managed by android repo tool (connected to .repo)."""
-    git_entry = repo_dir / ".git"
-    if not git_entry.exists() and not git_entry.is_symlink():
-        return False
-
-    # Symlink pointing into .repo/projects
-    if git_entry.is_symlink():
-        try:
-            return ".repo" in os.readlink(str(git_entry))
-        except OSError:
-            return False
-
-    # Gitfile (worktree pointer) containing gitdir: .../.repo/...
-    if git_entry.is_file():
-        try:
-            return ".repo" in git_entry.read_text(errors="ignore")
-        except Exception:
-            return False
-
-    # Standalone .git directory: check config or matching .repo/projects directory
-    if git_entry.is_dir():
-        cfg = git_entry / "config"
-        if cfg.is_file():
-            try:
-                content = cfg.read_text(errors="ignore")
-                if '[remote "m"]' in content or ".repo/projects" in content:
-                    return True
-            except Exception:
-                pass
-        rel = repo_dir.relative_to(repo_root)
-        if (repo_root / ".repo" / "projects" / f"{rel}.git").is_dir():
-            return True
-
-    return False
-
-
-def find_target_repos(repo_root: Path) -> list[Path]:
-    """Find device, vendor, kernel, hardware repos and local_manifest paths."""
-    found: set[Path] = set()
-
-    # 1. Projects declared in .repo/local_manifests
-    lm_dir = repo_root / ".repo" / "local_manifests"
-    if lm_dir.is_dir():
-        for xml_file in lm_dir.glob("*.xml"):
-            try:
-                tree = ET.parse(xml_file)
-                for p in tree.getroot().findall("project"):
-                    path = p.attrib.get("path") or p.attrib.get("name")
-                    if path:
-                        target = repo_root / path.strip("/")
-                        if target.exists():
-                            found.add(target)
-            except Exception:
-                pass
-
-    # 2. Inspect kernel, device, vendor, hardware (up to depth 3)
-    for category in ["kernel", "device", "vendor", "hardware"]:
-        cat_dir = repo_root / category
-        if not cat_dir.is_dir():
-            continue
-        for root, dirs, _ in os.walk(str(cat_dir)):
-            rel_parts = Path(root).relative_to(repo_root).parts
-            if len(rel_parts) > 3:
-                dirs.clear()
-                continue
-            git_path = Path(root) / ".git"
-            if git_path.exists() or git_path.is_symlink():
-                found.add(Path(root))
-                dirs.clear()
-
-    return sorted(found)
-
-
-def _git(repo_dir: Path, args: list[str], timeout: int = 300) -> bool:
-    """Run one git command in a repository without ever blocking the cleanup forever."""
-    try:
-        res = subprocess.run(
-            ["git", "-C", str(repo_dir), *args],
-            capture_output=True,
-            timeout=timeout,
-        )
-        return res.returncode == 0
-    except (subprocess.TimeoutExpired, OSError):
-        return False
-
-
 def prepare_target_repos(repo_root: Path) -> None:
-    """Remove unmanaged target clones before processing manifest projects."""
+    """Remove manual symlinks and unmanaged clones under target directories."""
     target_repos = find_target_repos(repo_root)
     if not target_repos:
         return
-
     print(f">>> Inspecting {len(target_repos)} target repositories...", flush=True)
     for repo_dir in target_repos:
         rel = repo_dir.relative_to(repo_root)
-
         if repo_dir.is_symlink():
-            print(f">>> Removing manual symlink: {rel}")
+            print(f">>> Removing manual symlink: {rel}", flush=True)
             repo_dir.unlink()
-            continue
-
-        if not is_repo_managed(repo_dir, repo_root):
-            print(f">>> Removing manual/unmanaged clone: {rel}")
+        elif not is_repo_managed(repo_dir, repo_root):
+            print(f">>> Removing manual/unmanaged clone: {rel}", flush=True)
             shutil.rmtree(repo_dir, ignore_errors=True)
+
+
+def _load_manifest_expectations(repo_root: Path) -> dict[str, tuple[str, str]]:
+    """Map project relative path -> (remote, revision) from merged repo manifest XML."""
+    try:
+        res = subprocess.run(
+            ["repo", "manifest", "-o", "-"],
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        if res.returncode != 0 or not res.stdout.strip():
+            return {}
+        root = ET.fromstring(res.stdout)
+    except Exception:
+        return {}
+
+    default_el = root.find("default")
+    default_remote = default_el.attrib.get("remote", "") if default_el is not None else ""
+    default_rev = default_el.attrib.get("revision", "") if default_el is not None else ""
+    remote_revs = {
+        r.attrib["name"]: r.attrib.get("revision", "")
+        for r in root.findall("remote")
+        if "name" in r.attrib
+    }
+
+    expected: dict[str, tuple[str, str]] = {}
+    for proj in root.findall("project"):
+        rel = (proj.attrib.get("path") or proj.attrib.get("name") or "").strip("/")
+        if not rel:
             continue
+        remote = proj.attrib.get("remote") or default_remote
+        rev = proj.attrib.get("revision") or remote_revs.get(remote, "") or default_rev
+        if rev:
+            expected[rel] = (remote, rev)
+    return expected
 
 
-def _inspect_manifest_projects(
-    repo_root: Path,
-    workers: int,
-    project_paths: list[str] | None = None,
-) -> dict[str, dict[str, str]]:
-    """Inspect manifest projects in bounded batches so one slow project cannot time out all results."""
-    shell_script = (
-        'status=$(git status --porcelain=v2 --branch --no-renames 2>/dev/null); status_rc=$?; '
-        'head=; branch=; dirty=0; '
-        'while IFS= read -r line; do '
-        'case "$line" in '
-        '"# branch.oid "*) head=${line#\\# branch.oid } ;; '
-        '"# branch.head "*) branch=${line#\\# branch.head } ;; '
-        "'#'*) ;; *) dirty=1 ;; "
-        'esac; done <<EOF_STATUS\n$status\nEOF_STATUS\n'
-        'expected=$(git rev-parse --verify "${REPO_LREV}^{commit}" 2>/dev/null || true); '
-        'printf "%s\\t%s\\t%s\\t%s\\t%s\\t%s\\n" '
-        '"$REPO_PATH" "$expected" "$head" "$branch" "$dirty" "$status_rc"'
+def _is_sha40(value: str) -> bool:
+    return len(value) == 40 and all(ch in "0123456789abcdefABCDEF" for ch in value)
+
+
+def _lookup_git_ref(git_dir: Path, ref_candidates: list[str]) -> str:
+    """Resolve ref names against loose refs and packed-refs without spawning git."""
+    for ref in ref_candidates:
+        loose = git_dir / ref
+        if loose.is_file():
+            val = loose.read_text(encoding="utf-8", errors="ignore").strip()
+            if _is_sha40(val):
+                return val.lower()
+    packed = git_dir / "packed-refs"
+    if packed.is_file():
+        want = set(ref_candidates)
+        found_sha = ""
+        try:
+            for line in packed.read_text(encoding="utf-8", errors="ignore").splitlines():
+                if not line or line.startswith("#"):
+                    continue
+                if line.startswith("^"):
+                    # Use peeled commit SHA when preceding line matched an annotated tag.
+                    if found_sha and _is_sha40(line[1:].strip()):
+                        return line[1:].strip().lower()
+                    continue
+                if found_sha:
+                    return found_sha
+                parts = line.split(" ", 1)
+                if len(parts) == 2 and parts[1].strip() in want and _is_sha40(parts[0].strip()):
+                    found_sha = parts[0].strip().lower()
+            if found_sha:
+                return found_sha
+        except OSError:
+            pass
+    return ""
+
+
+def _resolve_expected_commit(repo_dir: Path, git_dir: Path, remote: str, rev: str) -> str:
+    """Resolve expected manifest revision to a 40-char commit SHA."""
+    if not rev:
+        return ""
+    if _is_sha40(rev):
+        return rev.lower()
+
+    candidates: list[str] = []
+    if rev.startswith("refs/tags/"):
+        candidates.append(rev)
+    elif rev.startswith("refs/heads/"):
+        branch = rev[len("refs/heads/"):]
+        if remote:
+            candidates.append(f"refs/remotes/{remote}/{branch}")
+        candidates.append(f"refs/remotes/m/{branch}")
+    elif rev.startswith("refs/"):
+        candidates.append(rev)
+    else:
+        if remote:
+            candidates.append(f"refs/remotes/{remote}/{rev}")
+        candidates.extend([f"refs/remotes/m/{rev}", f"refs/tags/{rev}"])
+
+    sha = _lookup_git_ref(git_dir, candidates)
+    if sha:
+        return sha
+
+    # Fallback to git rev-parse only when direct metadata lookup misses.
+    for ref in candidates:
+        res = subprocess.run(
+            ["git", "-C", str(repo_dir), "rev-parse", "--verify", f"{ref}^{{commit}}"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        if res.returncode == 0:
+            return res.stdout.strip().lower()
+    return ""
+
+
+def _run_git(repo_dir: Path, args: list[str], timeout: int = 300) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["git", "-C", str(repo_dir), *_GIT_FAST_ENV, *args],
+        capture_output=True,
+        text=True,
+        timeout=timeout,
     )
-    states: dict[str, dict[str, str]] = {}
-
-    def parse_output(output: str) -> None:
-        for line in output.splitlines():
-            parts = line.split("\t")
-            if len(parts) == 6 and parts[0]:
-                states[parts[0]] = {
-                    "expected": parts[1],
-                    "head": parts[2],
-                    "branch": parts[3],
-                    "dirty": parts[4],
-                    "status_rc": parts[5],
-                }
-
-    def inspect_batch(paths: list[str]) -> None:
-        command = ["repo", "forall", *paths, "-j", str(workers), "-c", shell_script]
-        try:
-            process = subprocess.Popen(
-                command,
-                cwd=repo_root,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                start_new_session=True,
-            )
-        except OSError as exc:
-            print(f">>> [ERROR] Could not run repo forall: {exc}", flush=True)
-            return
-
-        def terminate_group() -> None:
-            try:
-                os.killpg(process.pid, signal.SIGTERM)
-            except ProcessLookupError:
-                pass
-            try:
-                process.communicate(timeout=5)
-            except subprocess.TimeoutExpired:
-                try:
-                    os.killpg(process.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                process.communicate()
-
-        try:
-            stdout, stderr = process.communicate(timeout=120)
-        except subprocess.TimeoutExpired:
-            terminate_group()
-            if len(paths) == 1:
-                print(
-                    f">>> [ERROR] Timed out inspecting repository {paths[0]} after 120 seconds.",
-                    flush=True,
-                )
-                return
-            midpoint = len(paths) // 2
-            print(
-                f">>> [WARN] Repository batch timed out ({len(paths)} projects); retrying in smaller batches.",
-                flush=True,
-            )
-            inspect_batch(paths[:midpoint])
-            inspect_batch(paths[midpoint:])
-            return
-        except BaseException:
-            terminate_group()
-            raise
-
-        parse_output(stdout or "")
-        if process.returncode != 0:
-            detail = (stderr or stdout).strip()
-            print(f">>> [ERROR] Could not inspect a batch of {len(paths)} manifest projects.", flush=True)
-            if detail:
-                print(detail[-1000:], flush=True)
-
-    paths = project_paths or []
-    if not paths:
-        command = ["repo", "forall", "-j", str(workers), "-c", shell_script]
-        try:
-            result = subprocess.run(
-                command, cwd=repo_root, capture_output=True, text=True, timeout=60,
-            )
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            print(f">>> [ERROR] Could not read project revisions from repo manifest: {exc}", flush=True)
-            return {}
-        if result.returncode != 0:
-            detail = (result.stderr or result.stdout).strip()
-            print(">>> [ERROR] Could not inspect projects through the active repo manifest.", flush=True)
-            if detail:
-                print(detail[-2000:], flush=True)
-            return {}
-        parse_output(result.stdout or "")
-        return states
-
-    batch_size = 100
-    batches = [paths[i:i + batch_size] for i in range(0, len(paths), batch_size)]
-    for index, batch in enumerate(batches, start=1):
-        print(f">>> [CLEAN] Inspecting repository batch {index}/{len(batches)}...", flush=True)
-        inspect_batch(batch)
-    return states
 
 
-def _normalize_repo(
+def _check_and_fix_repo(
     repo_dir: Path,
     repo_root: Path,
-    *,
-    expected: str,
-    dirty: bool,
-    attached: bool,
-    wrong_revision: bool,
-) -> tuple[str | None, str | None]:
-    """Reset local changes if present, then detach the project at its manifest revision."""
+    expected_spec: tuple[str, str] | None,
+) -> tuple[bool, bool, str | None]:
+    """Check one repo for local changes and attached/wrong branch; fix in place if needed.
+    Returns (changed, ok, rel_path).
+    """
     rel = str(repo_dir.relative_to(repo_root))
+    git_dir = _resolve_git_dir(repo_dir)
+    if not git_dir:
+        return False, False, rel
+
+    try:
+        head_raw = (git_dir / "HEAD").read_text(encoding="utf-8", errors="ignore").strip()
+    except OSError:
+        return False, False, rel
+
+    attached = head_raw.startswith("ref:")
+    current_sha = head_raw.lower() if _is_sha40(head_raw) else ""
+    if attached:
+        ref_name = head_raw[4:].strip()
+        current_sha = _lookup_git_ref(git_dir, [ref_name])
+
+    expected_sha = ""
+    if expected_spec:
+        expected_sha = _resolve_expected_commit(repo_dir, git_dir, expected_spec[0], expected_spec[1])
+
+    wrong_revision = bool(expected_sha and current_sha != expected_sha)
+
+    status_args = ["status", "--porcelain"]
+    if rel == "cts" or rel.startswith(_STATIC_UNTRACKED_PREFIXES):
+        # Avoid crawling hundreds of thousands of static prebuilt/CTS subdirs; tracked edits still show.
+        status_args.append("-uno")
+
+    try:
+        st = _run_git(repo_dir, status_args, timeout=300)
+    except (subprocess.TimeoutExpired, OSError):
+        return False, False, rel
+    if st.returncode != 0:
+        return False, False, rel
+
+    dirty = bool(st.stdout.strip())
+    if not dirty and not attached and not wrong_revision:
+        return False, True, None
+
     try:
         if dirty:
-            if not _git(repo_dir, ["reset", "--hard", "HEAD"]):
-                return None, rel
-            # Remove untracked patch leftovers but retain ignored build outputs.
-            if not _git(repo_dir, ["clean", "-fd"]):
-                return None, rel
+            if _run_git(repo_dir, ["reset", "--hard", "HEAD"]).returncode != 0:
+                return True, False, rel
+            if _run_git(repo_dir, ["clean", "-fd"]).returncode != 0:
+                return True, False, rel
 
         if attached or wrong_revision:
-            if not _git(repo_dir, ["checkout", "--force", "--detach", expected]):
-                return None, rel
-        return rel, None
-    except OSError:
-        return None, rel
+            target = expected_sha or current_sha
+            if not target:
+                rev = _run_git(repo_dir, ["rev-parse", "--verify", "HEAD^{commit}"], timeout=15)
+                target = rev.stdout.strip().lower() if rev.returncode == 0 else ""
+            if target and _run_git(repo_dir, ["checkout", "--force", "--detach", target]).returncode != 0:
+                return True, False, rel
+    except (subprocess.TimeoutExpired, OSError):
+        return True, False, rel
+
+    return True, True, rel
 
 
 def reset_all_dirty_repos(repo_root: Path) -> bool:
-    """Inspect all synced projects once, normalizing only dirty or misaligned repos."""
-    repos: list[Path] = []
-
-    plist = repo_root / ".repo" / "project.list"
-    if plist.is_file():
-        try:
-            for line in plist.read_text(encoding="utf-8", errors="ignore").splitlines():
-                proj = line.strip()
-                if proj:
-                    p = repo_root / proj
-                    if (p / ".git").exists() or (p / ".git").is_file():
-                        repos.append(p)
-        except Exception:
-            pass
-
-    # Fall back to discovered target/core trees only when repo has no project list.
-    if not repos and not plist.is_file():
-        repos = [
-            repo for repo in find_target_repos(repo_root)
-            if (repo / ".git").exists() or (repo / ".git").is_file()
-        ]
-        for prefix in ["frameworks/base", "build/make", "build/soong", "system/core", "bootable/recovery"]:
+    """Check all git repos in parallel and revert local changes / detach misaligned branches."""
+    project_paths = _read_project_list(repo_root)
+    if project_paths:
+        repos = [repo_root / p for p in project_paths if (repo_root / p / ".git").exists() or (repo_root / p / ".git").is_symlink()]
+    else:
+        repos = [r for r in find_target_repos(repo_root) if (r / ".git").exists() or (r / ".git").is_symlink()]
+        for prefix in ("frameworks/base", "build/make", "build/soong", "system/core", "bootable/recovery"):
             p = repo_root / prefix
-            if (p / ".git").exists() or (p / ".git").is_file():
+            if (p / ".git").exists() or (p / ".git").is_symlink():
                 repos.append(p)
         repos = list(dict.fromkeys(repos))
 
     if not repos:
         return True
 
-    workers = min(16, max(4, (os.cpu_count() or 4) * 2))
-    print(
-        f">>> [CLEAN] Checking {len(repos)} repositories in batches "
-        f"({workers} workers; comparing against manifest revisions)...",
-        flush=True,
-    )
-    project_paths = [str(repo.relative_to(repo_root)) for repo in repos]
-    states = _inspect_manifest_projects(repo_root, workers, project_paths)
-    if not states:
-        return False
-
-    tasks: list[tuple[Path, str, bool, bool, bool]] = []
-    failed_list: list[str] = []
-    for repo_dir in repos:
-        rel = str(repo_dir.relative_to(repo_root))
-        state = states.get(rel)
-        if not state or state["status_rc"] != "0" or not state["expected"] or not state["head"]:
-            failed_list.append(rel)
-            continue
-        dirty = state["dirty"] == "1"
-        attached = state["branch"] not in ("", "(detached)")
-        wrong_revision = state["head"] != state["expected"]
-        if dirty or attached or wrong_revision:
-            tasks.append((repo_dir, state["expected"], dirty, attached, wrong_revision))
-
+    expectations = _load_manifest_expectations(repo_root)
+    # Keep concurrency bounded (<= 8) with preloadIndex disabled so disk I/O stays smooth on large trees.
+    workers = min(8, max(2, os.cpu_count() or 4))
     started = time.monotonic()
-    normalized_list: list[str] = []
+    print(f">>> [CLEAN] Checking {len(repos)} repositories ({workers} workers)...", flush=True)
+
+    normalized: list[str] = []
+    failed: list[str] = []
+    total = len(repos)
+    is_tty = sys.stdout.isatty()
+
     with ThreadPoolExecutor(max_workers=workers) as executor:
-        futures = [
+        futures = {
             executor.submit(
-                _normalize_repo, repo_dir, repo_root,
-                expected=expected, dirty=dirty, attached=attached, wrong_revision=wrong_revision,
-            )
-            for repo_dir, expected, dirty, attached, wrong_revision in tasks
-        ]
+                _check_and_fix_repo,
+                repo_dir,
+                repo_root,
+                expectations.get(str(repo_dir.relative_to(repo_root))),
+            ): repo_dir
+            for repo_dir in repos
+        }
         for done, fut in enumerate(as_completed(futures), start=1):
-            rel, failed = fut.result()
-            if rel:
-                normalized_list.append(rel)
-            if failed:
-                failed_list.append(failed)
-            if done % 100 == 0 or done == len(tasks):
-                print(
-                    f"\r>>> [CLEAN] Normalized {done}/{len(tasks)} changed repositories...",
-                    end="",
-                    flush=True,
-                )
+            changed, ok, rel = fut.result()
+            if not ok and rel:
+                failed.append(rel)
+            elif changed and rel:
+                normalized.append(rel)
+            if done % 250 == 0 or done == total:
+                if is_tty:
+                    print(f"\r>>> [CLEAN] Checked {done}/{total} repositories...", end="", flush=True)
+                else:
+                    print(f">>> [CLEAN] Checked {done}/{total} repositories...", flush=True)
 
-    if normalized_list:
-        print(f">>> [CLEAN] Normalized {len(normalized_list)} dirty or misaligned repositories:")
-        for r in sorted(normalized_list):
-            print(f"    - {r}")
-    if failed_list:
-        print(f">>> [WARNING] Could not verify/reset {len(failed_list)} repositories:")
-        for r in sorted(failed_list):
-            print(f"    - {r}")
-    print(f"\r>>> [CLEAN] Repository check completed in {time.monotonic() - started:.1f}s.          ", flush=True)
-    return not failed_list
-
+    if is_tty:
+        print("", flush=True)
+    if normalized:
+        print(f">>> [CLEAN] Normalized {len(normalized)} dirty or misaligned repositories:")
+        for rel in sorted(normalized):
+            print(f"    - {rel}")
+    if failed:
+        print(f">>> [WARNING] Could not verify/reset {len(failed)} repositories:")
+        for rel in sorted(failed):
+            print(f"    - {rel}")
+    print(f">>> [CLEAN] Repository check completed in {time.monotonic() - started:.1f}s.", flush=True)
+    return not failed
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Clean repo locks and reset manual repos")
+    parser = argparse.ArgumentParser(description="Clean repo locks, revert local changes, and detach branches")
     parser.add_argument("path", nargs="?", default=".", help="Root directory of repo source tree")
     parser.add_argument("--clean-trees", action="store_true", help="Clean trees flag")
     parser.add_argument("--target", default="", help="Target type")
@@ -469,13 +485,13 @@ def main() -> int:
     args, _ = parser.parse_known_args()
 
     repo_root = Path(args.path).resolve()
-    print(f"=== Starting Source Workspace Cleanup in {repo_root} ===")
+    print(f"=== Starting Source Workspace Cleanup in {repo_root} ===", flush=True)
     kill_stale_processes()
     clean_locks(repo_root)
     prepare_target_repos(repo_root)
     if not reset_all_dirty_repos(repo_root):
         return 1
-    print("=== Cleanup Complete (out/ directory preserved) ===")
+    print("=== Cleanup Complete (out/ directory preserved) ===", flush=True)
     return 0
 
 

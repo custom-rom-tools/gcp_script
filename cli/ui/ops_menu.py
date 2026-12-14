@@ -528,7 +528,11 @@ def submenu_build_status(vm: dict) -> None:
                 print(f"   {line}")
             print_thin_divider()
 
-        local_logs = sorted(Path.home().glob("Downloads/build_*.log"), key=lambda p: p.stat().st_mtime, reverse=True)
+        local_logs = sorted(
+            [*REPO_ROOT.glob("downloads/logs/*.log"), *Path.home().glob("Downloads/build_*.log")],
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
         print(f"\n {GREEN}1){NC} Power on VM to view full interactive dashboard & live logs")
         if local_logs:
             print(f" {GREEN}2){NC} View most recent local build log ({local_logs[0].name})")

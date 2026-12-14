@@ -63,13 +63,13 @@ def _build_process_pattern() -> str:
 
 
 def net_speed_setup_cmd() -> str:
-    """Shell snippet installing vm_net_speed.sh V5 and tmux V19 styling on VM."""
+    """Shell snippet installing vm_net_speed.sh V5 and tmux V20 styling on VM."""
     net_b64 = base64.b64encode(_read_host_asset("vm_net_speed.sh").encode()).decode()
     tmux_b64 = base64.b64encode(_read_host_asset("tmux.conf").encode()).decode()
     return f"""if ! grep -q 'GCP-NET-SPEED-V5' /usr/local/bin/vm_net_speed.sh 2>/dev/null; then
   printf '%s' '{net_b64}' | base64 -d | sudo tee /usr/local/bin/vm_net_speed.sh >/dev/null && sudo chmod +x /usr/local/bin/vm_net_speed.sh
 fi
-if ! grep -q 'GCP-TMUX-STYLE-V19' /etc/tmux.conf 2>/dev/null; then
+if ! grep -q 'GCP-TMUX-STYLE-V20' /etc/tmux.conf 2>/dev/null; then
   sudo touch /etc/tmux.conf 2>/dev/null || true
   sudo sed -i '/# GCP Build Farm:/,$d;/# GCP-TMUX-STYLE-V/,$d' /etc/tmux.conf 2>/dev/null || true
   {{ printf '\\n'; printf '%s' '{tmux_b64}' | base64 -d; printf '\\n'; }} | sudo tee -a /etc/tmux.conf >/dev/null 2>&1 || true
@@ -233,7 +233,7 @@ fi
                 print(f" Session : {', '.join(tags)}")
             for p in procs[:5]:
                 print(f" Process : {p}")
-            print(" Tip     : Open Dashboard options 13 (Live tmux), 14 (Build Status), or 15 (Stop Build).")
+            print(" Tip     : Open Dashboard options 8 (Live tmux), 9 (Build Status), or 10 (Stop Build).")
             print("=" * 65)
         else:
             print("[ERROR] Could not check whether a build is already running.")
@@ -552,6 +552,7 @@ if [ "$_BUILD_STATE" = 'succeeded' ] && [ "$WRAPPER_SHUTDOWN" = 'true' ]; then
     elif [ "$GCP_LINKS_PENDING" = 'true' ] && [ -s "$GCP_BUILD_UPLOAD_LOG" ] && [ ! -e "$GCP_BUILD_UPLOAD_LOG.synced" ]; then
         echo ">>> Upload links are saved on the VM. Cloud sync could not be confirmed, so the idle shutdown timer will take over."
         date +%s | sudo tee /run/gcp-build-shutdown-pending >/dev/null 2>&1 || true
+        _vm_notify ONLINE "Upload links saved on VM; keeping VM online until cloud sync completes (30-min idle watchdog active)."
         rm -f "$GCP_BUILD_UPLOAD_LOG" "$GCP_BUILD_UPLOAD_LOG.synced"
         exit 0
     else
@@ -988,7 +989,9 @@ def dispatch_build(
 
         threading.Thread(target=_capture_build_result, name="build-result", daemon=True).start()
         print("\nConnecting to live build session in tmux... (Detach: Ctrl+B then D)\n")
-        if attach_tmux_session(vm, on_complete=_show_build_links if auto_shutdown else None) != 0:
+        try:
+            attach_tmux_session(vm, on_complete=_show_build_links if auto_shutdown else None)
+        finally:
             stop_watcher.set()
 
         def _post_detach_cleanup():

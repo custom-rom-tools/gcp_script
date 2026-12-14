@@ -221,13 +221,14 @@ echo "Auto-Idle Shutdown Watchdog active (30 min threshold)."
 # Install live network speed reporter and tmux styling from single source of truth
 install_host_asset "host/vm_net_speed.sh" /usr/local/bin/vm_net_speed.sh 755 "$HOME/vm_net_speed.sh"
 
-if ! grep -q "GCP-TMUX-STYLE-V19" /etc/tmux.conf 2>/dev/null; then
+if ! grep -q "GCP-TMUX-STYLE-V20" /etc/tmux.conf 2>/dev/null; then
   sudo sed -i '/# GCP Build Farm:/,$d;/# GCP-TMUX-STYLE-V/,$d' /etc/tmux.conf 2>/dev/null || true
   TMP_TMUX="/tmp/gcp_tmux_conf.$$"
   install_host_asset "host/tmux.conf" "$TMP_TMUX" 644 "$HOME/tmux.conf"
   printf '\n' | sudo tee -a /etc/tmux.conf > /dev/null
   cat "$TMP_TMUX" | sudo tee -a /etc/tmux.conf > /dev/null
   sudo rm -f "$TMP_TMUX"
+  tmux source-file /etc/tmux.conf 2>/dev/null || true
 fi
 
 echo "============================================================"

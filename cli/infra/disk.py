@@ -338,6 +338,7 @@ def attach_disk(vm: dict, disk_name: str, device_name: str = "") -> bool:
     ], check=False, timeout=120)
     if res.returncode == 0:
         invalidate_vm_cache(vm)
+        invalidate_disk_cache(vm)
         return True
     print(f">>> Error: Failed to attach {meta['name']}: {(res.stderr or res.stdout).strip()}")
     return False
@@ -350,6 +351,7 @@ def detach_disk(vm: dict, disk_name: str) -> bool:
     ], check=False, timeout=120)
     if res.returncode == 0:
         invalidate_vm_cache(vm)
+        invalidate_disk_cache(vm)
         return True
     print(f">>> Error: Failed to detach {disk_name}: {(res.stderr or res.stdout).strip()}")
     return False
@@ -423,6 +425,7 @@ fi
         print(f">>> Error mounting {disk_name} at {mount_point}:")
         print((res.stderr or res.stdout or "").strip()[-800:])
         return False
+    invalidate_disk_cache(vm)
     return True
 
 
@@ -448,7 +451,10 @@ elif mountpoint -q '{fallback_mp}' 2>/dev/null; then
     sudo umount -l '{fallback_mp}' 2>/dev/null || true
 fi
 """
-    return vm_exec(vm, cmd, check=False, timeout=120).returncode == 0
+    ok = vm_exec(vm, cmd, check=False, timeout=120).returncode == 0
+    if ok:
+        invalidate_disk_cache(vm)
+    return ok
 
 
 def is_mounted(vm: dict, mount_point: str) -> bool:
@@ -478,6 +484,7 @@ def create_and_attach_disk(
         if current and current < size_gb:
             print(f">>> Growing '{disk_name}' from {current}GB to {size_gb}GB...")
             res = run_gcloud(["compute", "disks", "resize", disk_name, f"--zone={vm['zone']}", f"--size={size_gb}GB", "--quiet", *_project_arg(vm)], check=False, timeout=300)
+            invalidate_disk_cache(vm)
             print(" ✔ Disk resized." if res.returncode == 0 else f">>> Resize failed: {(res.stderr or res.stdout).strip()}")
     else:
         res = run_gcloud([
@@ -545,6 +552,7 @@ def delete_disk_gcp(vm: dict, disk_name: str) -> bool:
     if get_disk_users(vm, disk_name):
         detach_disk(vm, disk_name)
     res = run_gcloud(["compute", "disks", "delete", disk_name, f"--zone={vm['zone']}", "--quiet", *_project_arg(vm)], check=False, timeout=180)
+    invalidate_disk_cache(vm)
     return res.returncode == 0
 
 
@@ -584,6 +592,7 @@ sudo blkid "$REAL_DEV" | grep -q 'TYPE="ext4"'
 """
     print(f">>> Unmounting and formatting '{disk_name}' as clean ext4...")
     rc = vm_exec_stream(vm, cmd, timeout=600)
+    invalidate_disk_cache(vm)
     if rc != 0:
         print(f">>> Error: Failed to format {disk_name} (exit {rc}).")
         return False

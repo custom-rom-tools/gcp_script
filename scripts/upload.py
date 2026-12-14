@@ -63,6 +63,13 @@ def main() -> None:
     repo_root = find_repo_root()
     load_env_files((Path.home() / ".build_env", repo_root / ".env", Path.cwd() / ".env"))
     args = sys.argv[1:]
+    if any(a in ("-h", "--help", "help") for a in args):
+        print(
+            f"Usage: {sys.argv[0]} <remote_subdir> <device_or_path> "
+            "[build_type] [extra_files...] [--sf|--no-sf] [--gofile|--no-gofile]"
+        )
+        return
+
     do_sf: bool | None = None
     do_gofile: bool | None = None
 

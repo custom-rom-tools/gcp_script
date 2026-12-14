@@ -7,6 +7,7 @@ Main interactive dashboard and headless CLI entrypoint for ROM, recovery, and ke
 from __future__ import annotations
 
 import importlib
+import os
 import sys
 from pathlib import Path
 
@@ -221,13 +222,23 @@ def main() -> None:
         from shared import notify
         sys.exit(notify.main(["--test"]))
 
+    if command in ("login", "auth"):
+        gcloud.login_gcloud()
+        return
+
     vm = vm_svc.get_active_vm()
 
     if command in ("cluster", "menu-cluster", "vms", "switch-vm", "select-vm"):
         chosen = vm_menu.run_cluster_menu()
         if chosen and chosen.get("instance"):
             print(f">>> Selected VM: {chosen['instance']} {chosen['zone']}")
-    elif cli_targets.dispatch_cli_target(command, vm):
+        return
+
+    if not vm or not vm.get("instance"):
+        print(">>> No active VM configured/selected. Run './gcp_menu.sh vms' or add a VM preset first.")
+        sys.exit(1)
+
+    if cli_targets.dispatch_cli_target(command, vm):
         return
     elif command == "start":
         vm_svc.start_vm(vm)
@@ -247,8 +258,6 @@ def main() -> None:
             print(f"Project      : {vm.get('project', '')}")
         else:
             print(f"Could not query VM status for {vm['instance']} (state: {status}).")
-    elif command in ("login", "auth"):
-        gcloud.login_gcloud()
     elif command in ("info", "specs"):
         ops_menu.show_farm_specs(vm)
     elif command == "ssh":
@@ -265,7 +274,10 @@ def main() -> None:
         def_disk = disk.GENERAL_DISK
         def_size = disk.DISK_PRESETS["general"]["size_gb"]
         disk_name = sys.argv[2] if len(sys.argv) > 2 else (prompts.read_input(f"Enter disk name [default: {def_disk}]: ").strip() or def_disk)
-        if len(sys.argv) > 3 and sys.argv[3].isdigit():
+        if len(sys.argv) > 3:
+            if not sys.argv[3].isdigit() or int(sys.argv[3]) <= 0:
+                print(f"Invalid disk size '{sys.argv[3]}': expected a positive number (GB).")
+                sys.exit(1)
             size = int(sys.argv[3])
         else:
             in_sz = prompts.read_input(f"Enter disk size in GB [default: {def_size}]: ").strip()
@@ -284,7 +296,13 @@ def main() -> None:
     elif command in ("swap", "swap-menu"):
         storage_menu.submenu_swap_manager(vm)
     elif command == "swap-create":
-        size = int(sys.argv[2]) if len(sys.argv) > 2 and sys.argv[2].isdigit() else 16
+        if len(sys.argv) > 2:
+            if not sys.argv[2].isdigit() or int(sys.argv[2]) <= 0:
+                print(f"Invalid swap size '{sys.argv[2]}': expected a positive number (GB).")
+                sys.exit(1)
+            size = int(sys.argv[2])
+        else:
+            size = 16
         mount = (sys.argv[3].rsplit("/", 1)[0] or "/") if len(sys.argv) > 3 else disk.MOUNT_POINTS["rom"]
         swap.create_swap(vm, size_gb=size, target_dir=mount)
     elif command in ("swap-off", "swapoff"):
