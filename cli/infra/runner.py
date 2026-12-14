@@ -63,16 +63,16 @@ def _build_process_pattern() -> str:
 
 
 def net_speed_setup_cmd() -> str:
-    """Shell snippet installing vm_net_speed.sh V5 and tmux V18 styling on VM."""
+    """Shell snippet installing vm_net_speed.sh V5 and tmux V19 styling on VM."""
     net_b64 = base64.b64encode(_read_host_asset("vm_net_speed.sh").encode()).decode()
     tmux_b64 = base64.b64encode(_read_host_asset("tmux.conf").encode()).decode()
     return f"""if ! grep -q 'GCP-NET-SPEED-V5' /usr/local/bin/vm_net_speed.sh 2>/dev/null; then
   printf '%s' '{net_b64}' | base64 -d | sudo tee /usr/local/bin/vm_net_speed.sh >/dev/null && sudo chmod +x /usr/local/bin/vm_net_speed.sh
 fi
-if ! grep -q 'GCP-TMUX-STYLE-V18' /etc/tmux.conf 2>/dev/null; then
+if ! grep -q 'GCP-TMUX-STYLE-V19' /etc/tmux.conf 2>/dev/null; then
   sudo touch /etc/tmux.conf 2>/dev/null || true
   sudo sed -i '/# GCP Build Farm:/,$d;/# GCP-TMUX-STYLE-V/,$d' /etc/tmux.conf 2>/dev/null || true
-  printf '%s' '{tmux_b64}' | base64 -d | sudo tee -a /etc/tmux.conf >/dev/null 2>&1 || true
+  {{ printf '\\n'; printf '%s' '{tmux_b64}' | base64 -d; printf '\\n'; }} | sudo tee -a /etc/tmux.conf >/dev/null 2>&1 || true
 fi
 tmux source-file /etc/tmux.conf 2>/dev/null || true
 for opt in "mouse on" "focus-events off" "repeat-time 250" "mode-style bg=colour214,fg=colour232,bold" "history-limit 20000" "status-interval 3" "status-style bg=colour235,fg=colour252" "status-left-length 65" "status-right-length 180"; do
@@ -540,26 +540,15 @@ else
     _BUILD_STATE="failed"
 fi
 
-if [ "$_BUILD_STATE" = 'failed' ]; then
-    date +%s | sudo tee /run/gcp-build-shutdown-pending >/dev/null 2>&1 || true
-    _vm_notify ONLINE "Build failed (exit code $BUILD_EXIT). Keeping VM online for inspection; will auto-shutdown after 30 minutes of idle."
-    echo -e "\\n\\033[1;33m>>> Build failed (exit code $BUILD_EXIT). Keeping VM online for inspection (powers off after 30 minutes of idle).\\033[0m"
-elif [ "$WRAPPER_SHUTDOWN" = 'true' ]; then
+if [ "$_BUILD_STATE" = 'succeeded' ] && [ "$WRAPPER_SHUTDOWN" = 'true' ]; then
     sudo rm -f /run/gcp-build-shutdown-pending 2>/dev/null || true
-    if [ "$_BUILD_STATE" = 'succeeded' ]; then
-        _SHUT_SUMMARY="Build succeeded"
-        _SHUT_REASON="Build finished; powering off VM."
-    else
-        _SHUT_SUMMARY="Build cancelled"
-        _SHUT_REASON="Build cancelled; powering off VM."
-    fi
-    echo -e "\\n\\033[1;33m>>> $_SHUT_SUMMARY. Auto-shutdown requested in 30 seconds.\\033[0m"
+    echo -e '\\n\\033[1;33m>>> Build succeeded. Auto-shutdown requested in 30 seconds.\\033[0m'
     echo -e '\\033[1;33m>>> Press any key to cancel shutdown and keep the VM online for inspection...\\033[0m'
     if read -t 30 -n 1 -s -r; then
         echo -e '\\n\\033[1;32m>>> Auto-shutdown cancelled by user. Session will remain open.\\033[0m'
         sudo rm -f /run/gcp-build-poweroff 2>/dev/null || true
         date +%s | sudo tee /run/gcp-build-shutdown-pending >/dev/null 2>&1 || true
-        _vm_notify ONLINE "Auto-shutdown cancelled by user after: $_SHUT_SUMMARY."
+        _vm_notify ONLINE "Auto-shutdown cancelled by user after: Build succeeded. VM stays online (30-min idle watchdog active)."
     elif [ "$GCP_LINKS_PENDING" = 'true' ] && [ -s "$GCP_BUILD_UPLOAD_LOG" ] && [ ! -e "$GCP_BUILD_UPLOAD_LOG.synced" ]; then
         echo ">>> Upload links are saved on the VM. Cloud sync could not be confirmed, so the idle shutdown timer will take over."
         date +%s | sudo tee /run/gcp-build-shutdown-pending >/dev/null 2>&1 || true
@@ -568,7 +557,7 @@ elif [ "$WRAPPER_SHUTDOWN" = 'true' ]; then
     else
         rm -f "$GCP_BUILD_UPLOAD_LOG" "$GCP_BUILD_UPLOAD_LOG.synced"
         echo -e '\\n\\033[1;32m>>> Powering off VM and closing live session...\\033[0m'
-        _vm_notify POWERING_OFF "$_SHUT_REASON"
+        _vm_notify POWERING_OFF "Build finished; powering off VM."
         date +%s | sudo tee /run/gcp-build-poweroff >/dev/null 2>&1 || true
         if command -v systemd-run >/dev/null 2>&1; then
             sudo systemd-run --no-block --on-active=2s /bin/sh -c 'systemctl poweroff --force || poweroff -f || shutdown -h now' >/dev/null 2>&1 || (nohup setsid sh -c 'sleep 2; sudo poweroff || sudo systemctl poweroff --force || true' >/dev/null 2>&1 </dev/null &)
@@ -579,13 +568,17 @@ elif [ "$WRAPPER_SHUTDOWN" = 'true' ]; then
         exit 0
     fi
 else
+    sudo rm -f /run/gcp-build-poweroff 2>/dev/null || true
     date +%s | sudo tee /run/gcp-build-shutdown-pending >/dev/null 2>&1 || true
-    if [ "$_BUILD_STATE" = 'succeeded' ]; then
-        _vm_notify ONLINE "Auto-shutdown disabled for this build."
-        echo -e '\\033[1;36m>>> VM will remain alive and automatically power off after 30 minutes of idle.\\033[0m'
+    if [ "$_BUILD_STATE" = 'failed' ]; then
+        _vm_notify ONLINE "Build failed (exit code $BUILD_EXIT). Keeping VM online for inspection; will auto-shutdown after 30 minutes of idle."
+        echo -e "\\n\\033[1;33m>>> Build failed (exit code $BUILD_EXIT). Keeping VM online for inspection (powers off after 30 minutes of idle).\\033[0m"
+    elif [ "$_BUILD_STATE" = 'cancelled' ]; then
+        _vm_notify ONLINE "Build cancelled. Keeping VM online for inspection; will auto-shutdown after 30 minutes of idle."
+        echo -e '\\n\\033[1;33m>>> Build cancelled. Keeping VM online for inspection (powers off after 30 minutes of idle).\\033[0m'
     else
-        _vm_notify ONLINE "Auto-shutdown disabled; build cancelled. VM stays online and powers off after 30 minutes of idle."
-        echo -e '\\033[1;36m>>> Auto-shutdown disabled. Build cancelled; VM stays online and powers off after 30 minutes of idle.\\033[0m'
+        _vm_notify ONLINE "Auto-shutdown disabled for this build. VM stays online and powers off after 30 minutes of idle."
+        echo -e '\\033[1;36m>>> VM will remain alive and automatically power off after 30 minutes of idle.\\033[0m'
     fi
 fi
 rm -f "$GCP_BUILD_UPLOAD_LOG" "$GCP_BUILD_UPLOAD_LOG.synced"

@@ -117,32 +117,51 @@ def report_summary(successes: list[str], failures: list[str], upload_links: list
     return 1 if failures else 0
 
 
-def maybe_shutdown(failures: list[str], args: argparse.Namespace, *, duration_secs: float | None = None) -> None:
+def _mark_idle_shutdown_pending() -> None:
+    """Start a fresh 30-minute idle shutdown countdown without forcing poweroff."""
+    subprocess.run(
+        [
+            "bash",
+            "-c",
+            "sudo rm -f /run/gcp-build-poweroff 2>/dev/null || true; "
+            "date +%s | sudo tee /run/gcp-build-shutdown-pending >/dev/null 2>&1 || true",
+        ],
+        check=False,
+    )
+
+
+def maybe_shutdown(
+    failures: list[str],
+    args: argparse.Namespace,
+    *,
+    duration_secs: float | None = None,
+    cancelled: bool = False,
+) -> None:
     # When launched inside runner_script, WRAPPER_SHUTDOWN controls poweroff + VM status alert
     # after metadata & upload logs finish and the 30-second cancel window expires.
     if "WRAPPER_SHUTDOWN" in os.environ:
         return
-    if args.no_shutdown or not env_truthy("DEFAULT_AUTO_SHUTDOWN", True):
-        why = "--no-shutdown flag passed" if args.no_shutdown else "DEFAULT_AUTO_SHUTDOWN is disabled"
-        notify_vm_status(
-            "ONLINE",
-            reason=f"Auto-shutdown skipped ({why}). Remember to stop VM when finished.",
-            duration_secs=duration_secs,
-        )
-        return
-    if failures:
-        subprocess.run(
-            ["bash", "-c", "date +%s | sudo tee /run/gcp-build-shutdown-pending >/dev/null 2>&1 || true"],
-            check=False,
-        )
+    is_cancelled = cancelled or Path("/run/gcp-build-cancel-requested").exists()
+    if is_cancelled or failures:
+        _mark_idle_shutdown_pending()
+        state = "cancelled" if is_cancelled else "finished with failures"
         print(
-            "\nBuild failed: Skipping immediate auto-shutdown; keeping VM online for inspection "
+            f"\nBuild {state}: Skipping immediate auto-shutdown; keeping VM online for inspection "
             "(30-min idle watchdog active).",
             flush=True,
         )
         notify_vm_status(
             "ONLINE",
-            reason="Build finished with failures; keeping VM online for inspection (30-min idle watchdog active).",
+            reason=f"Build {state}; keeping VM online for inspection (30-min idle watchdog active).",
+            duration_secs=duration_secs,
+        )
+        return
+    if args.no_shutdown or not env_truthy("DEFAULT_AUTO_SHUTDOWN", True):
+        _mark_idle_shutdown_pending()
+        why = "--no-shutdown flag passed" if args.no_shutdown else "DEFAULT_AUTO_SHUTDOWN is disabled"
+        notify_vm_status(
+            "ONLINE",
+            reason=f"Auto-shutdown skipped ({why}); 30-min idle watchdog active.",
             duration_secs=duration_secs,
         )
         return
@@ -239,6 +258,31 @@ def reupload_artifact(
         gofile_upload=gofile_upload,
         artifact_path=artifact_path,
     )
+
+
+def _handle_build_cancel(
+    args: argparse.Namespace,
+    target_desc: str,
+    start_ts: float,
+    exit_code: int,
+    message: str,
+) -> int:
+    print(f"\n>>> [CANCELLED] {message}", flush=True)
+    subprocess.run(
+        [
+            "bash",
+            "-c",
+            "sudo touch /run/gcp-build-cancel-requested 2>/dev/null "
+            "|| touch /run/gcp-build-cancel-requested 2>/dev/null || true",
+        ],
+        check=False,
+    )
+    elapsed = time.monotonic() - start_ts
+    if not args.dry_run:
+        if not env_truthy("GCP_FARM_PER_TARGET_NOTIFY", False):
+            notify_build_result([], [], cancelled=True, duration_secs=elapsed, target_desc=target_desc)
+        maybe_shutdown([], args, duration_secs=elapsed, cancelled=True)
+    return exit_code
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -344,10 +388,20 @@ def main(argv: list[str] | None = None) -> int:
             return status
         if status is True:
             return report_summary([], [])
+    except KeyboardInterrupt:
+        return _handle_build_cancel(args, target_desc, start_ts, 130, "Build interrupted by user.")
     except (KeyError, FileNotFoundError) as exc:
         print(f"Error: {exc}")
         return 2
     except subprocess.CalledProcessError as exc:
+        if exc.returncode in (130, 143):
+            return _handle_build_cancel(
+                args,
+                target_desc,
+                start_ts,
+                exc.returncode,
+                f"Command stopped with signal exit {exc.returncode}.",
+            )
         print(f"\n>>> [ERROR] Command failed with exit code {exc.returncode}: {exc.cmd}")
         failures.append(str(exc.cmd))
     except Exception as exc:
