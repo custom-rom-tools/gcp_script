@@ -131,11 +131,23 @@ def maybe_shutdown(failures: list[str], args: argparse.Namespace, *, duration_se
         )
         return
     if failures:
-        reason = "Build finished with failures; powering off VM as requested (auto-shutdown enabled)."
-        print("\nAuto-shutdown enabled: Powering down VM in 10 seconds after the failed build...", flush=True)
-    else:
-        reason = "Build and upload finished cleanly; powering off VM in 10s."
-        print("\nAuto-shutdown enabled: Powering down VM in 10 seconds to stop billing...", flush=True)
+        subprocess.run(
+            ["bash", "-c", "date +%s | sudo tee /run/gcp-build-shutdown-pending >/dev/null 2>&1 || true"],
+            check=False,
+        )
+        print(
+            "\nBuild failed: Skipping immediate auto-shutdown; keeping VM online for inspection "
+            "(30-min idle watchdog active).",
+            flush=True,
+        )
+        notify_vm_status(
+            "ONLINE",
+            reason="Build finished with failures; keeping VM online for inspection (30-min idle watchdog active).",
+            duration_secs=duration_secs,
+        )
+        return
+    reason = "Build and upload finished cleanly; powering off VM in 10s."
+    print("\nAuto-shutdown enabled: Powering down VM in 10 seconds to stop billing...", flush=True)
     notify_vm_status("POWERING_OFF", reason=reason, duration_secs=duration_secs)
     time.sleep(10)
     subprocess.run(["sudo", "poweroff"], check=False)

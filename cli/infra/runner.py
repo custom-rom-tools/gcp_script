@@ -532,17 +532,26 @@ notify_vm_status(sys.argv[1], reason=sys.argv[2])
 EOF_VM_NOTIFY
 }}
 
-if [ "$WRAPPER_SHUTDOWN" = 'true' ]; then
+if [ "$BUILD_EXIT" -eq 0 ]; then
+    _BUILD_STATE="succeeded"
+elif [ "$BUILD_EXIT" -eq 130 ] || [ "$BUILD_EXIT" -eq 143 ] || [ -e /run/gcp-build-cancel-requested ]; then
+    _BUILD_STATE="cancelled"
+else
+    _BUILD_STATE="failed"
+fi
+
+if [ "$_BUILD_STATE" = 'failed' ]; then
+    date +%s | sudo tee /run/gcp-build-shutdown-pending >/dev/null 2>&1 || true
+    _vm_notify ONLINE "Build failed (exit code $BUILD_EXIT). Keeping VM online for inspection; will auto-shutdown after 30 minutes of idle."
+    echo -e "\\n\\033[1;33m>>> Build failed (exit code $BUILD_EXIT). Keeping VM online for inspection (powers off after 30 minutes of idle).\\033[0m"
+elif [ "$WRAPPER_SHUTDOWN" = 'true' ]; then
     sudo rm -f /run/gcp-build-shutdown-pending 2>/dev/null || true
-    if [ "$BUILD_EXIT" -eq 0 ]; then
+    if [ "$_BUILD_STATE" = 'succeeded' ]; then
         _SHUT_SUMMARY="Build succeeded"
         _SHUT_REASON="Build finished; powering off VM."
-    elif [ "$BUILD_EXIT" -eq 130 ] || [ "$BUILD_EXIT" -eq 143 ] || [ -e /run/gcp-build-cancel-requested ]; then
+    else
         _SHUT_SUMMARY="Build cancelled"
         _SHUT_REASON="Build cancelled; powering off VM."
-    else
-        _SHUT_SUMMARY="Build failed (exit code $BUILD_EXIT)"
-        _SHUT_REASON="Build failed; powering off VM."
     fi
     echo -e "\\n\\033[1;33m>>> $_SHUT_SUMMARY. Auto-shutdown requested in 30 seconds.\\033[0m"
     echo -e '\\033[1;33m>>> Press any key to cancel shutdown and keep the VM online for inspection...\\033[0m'
@@ -571,15 +580,12 @@ if [ "$WRAPPER_SHUTDOWN" = 'true' ]; then
     fi
 else
     date +%s | sudo tee /run/gcp-build-shutdown-pending >/dev/null 2>&1 || true
-    if [ "$BUILD_EXIT" -eq 0 ]; then
+    if [ "$_BUILD_STATE" = 'succeeded' ]; then
         _vm_notify ONLINE "Auto-shutdown disabled for this build."
         echo -e '\\033[1;36m>>> VM will remain alive and automatically power off after 30 minutes of idle.\\033[0m'
-    elif [ "$BUILD_EXIT" -eq 130 ] || [ "$BUILD_EXIT" -eq 143 ] || [ -e /run/gcp-build-cancel-requested ]; then
+    else
         _vm_notify ONLINE "Auto-shutdown disabled; build cancelled. VM stays online and powers off after 30 minutes of idle."
         echo -e '\\033[1;36m>>> Auto-shutdown disabled. Build cancelled; VM stays online and powers off after 30 minutes of idle.\\033[0m'
-    else
-        _vm_notify ONLINE "Auto-shutdown disabled; build failed. VM stays online for inspection and powers off after 30 minutes of idle."
-        echo -e '\\033[1;36m>>> Auto-shutdown disabled. Build failed; VM stays online for inspection and powers off after 30 minutes of idle.\\033[0m'
     fi
 fi
 rm -f "$GCP_BUILD_UPLOAD_LOG" "$GCP_BUILD_UPLOAD_LOG.synced"
