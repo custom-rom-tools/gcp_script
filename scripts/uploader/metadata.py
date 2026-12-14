@@ -1,8 +1,7 @@
-"""Checksum generation, recovery version detection, and GCP metadata persistence."""
+"""Recovery version detection and GCP metadata persistence."""
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import re
@@ -13,7 +12,6 @@ from pathlib import Path
 
 from shared.config import get_build_defaults, get_configured_workspaces as _shared_workspaces, load_config
 
-_COMPANION_SUFFIXES = {".sha256sum", ".sha256", ".md5sum", ".md5", ".json", ".txt"}
 _RETRYABLE_METADATA_ERRORS = {408, 412, 429, 500, 502, 503, 504}
 
 
@@ -114,51 +112,6 @@ def detect_recovery_version(
 def detect_twrp_version(work_dir: Path | None = None, out_dir: Path | None = None) -> str:
     """Backward-compatible alias for :func:`detect_recovery_version`."""
     return detect_recovery_version(work_dir, out_dir)
-
-
-def _write_hash_companion(file_path: Path, algorithm: str, suffix: str) -> Path | None:
-    sum_file = file_path.with_name(f"{file_path.name}{suffix}")
-    if sum_file.exists() and sum_file.stat().st_size > 0:
-        return sum_file
-    try:
-        h = hashlib.new(algorithm)
-        with file_path.open("rb") as f:
-            while chunk := f.read(65536):
-                h.update(chunk)
-        sum_file.write_text(f"{h.hexdigest()}  {file_path.name}\n", encoding="utf-8")
-        return sum_file
-    except Exception as exc:
-        print(f">>> [WARN] Could not generate {suffix.lstrip('.')} for {file_path.name}: {exc}")
-        return None
-
-
-def generate_sha256sum(file_path: Path) -> Path | None:
-    """Generate <file_path>.sha256sum companion if not already present."""
-    if not file_path.is_file() or file_path.stat().st_size == 0:
-        return None
-    if file_path.suffix.lower() in _COMPANION_SUFFIXES:
-        return None
-    return _write_hash_companion(file_path, "sha256", ".sha256sum")
-
-
-def generate_md5sum(file_path: Path) -> Path | None:
-    """Generate <file_path>.md5sum companion only if no sha256sum exists."""
-    if not file_path.is_file() or file_path.stat().st_size == 0:
-        return None
-    if file_path.suffix.lower() in _COMPANION_SUFFIXES:
-        return None
-
-    for ext in (".sha256sum", ".sha256"):
-        sha_file = file_path.with_name(f"{file_path.name}{ext}")
-        if sha_file.exists() and sha_file.stat().st_size > 0:
-            return None
-
-    for ext in (".md5sum", ".md5"):
-        existing = file_path.with_name(f"{file_path.name}{ext}")
-        if existing.exists() and existing.stat().st_size > 0:
-            return existing
-
-    return _write_hash_companion(file_path, "md5", ".md5sum")
 
 
 def _meta_get(path: str) -> str:

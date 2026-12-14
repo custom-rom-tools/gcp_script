@@ -280,9 +280,9 @@ def prompt_build_options(default_shutdown: bool | None = None) -> dict | None:
         return raw not in ("n", "no") if default else raw in ("y", "yes")
 
     print(f"\n{BOLD}Build options (or 'q' to quit):{NC}")
-    if (sf_upload := _ask("Upload to SourceForge too?", sf_default)) is None:
+    if (sf_upload := _ask("Upload to SourceForge?", sf_default)) is None:
         return None
-    if (gofile_upload := _ask("Upload to Gofile.io too?", gofile_default)) is None:
+    if (gofile_upload := _ask("Upload to Gofile.io?", gofile_default)) is None:
         return None
     if (auto_shutdown := _ask("Power off immediately when build ends?", shut_default)) is None:
         return None

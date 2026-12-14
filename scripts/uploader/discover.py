@@ -7,12 +7,7 @@ import time
 from pathlib import Path
 
 from shared.config import collect_configured_devices, load_config, load_rom_flavor_names
-from uploader.metadata import (
-    detect_recovery_version,
-    generate_md5sum,
-    generate_sha256sum,
-    get_workspace_roots,
-)
+from uploader.metadata import detect_recovery_version, get_workspace_roots
 
 
 def _load_config_devices() -> tuple[list[str], str]:
@@ -376,13 +371,7 @@ def _collect_artifact_and_companions(path: Path, targets: list[Path], is_rec: bo
     if not path.is_file() or path in targets:
         return
     targets.append(path)
-    sha_comp = generate_sha256sum(path)
-    if sha_comp and sha_comp.is_file() and sha_comp not in targets:
-        targets.append(sha_comp)
-    elif not sha_comp:
-        md5_comp = generate_md5sum(path)
-        if md5_comp and md5_comp.is_file() and md5_comp not in targets:
-            targets.append(md5_comp)
+    # Only upload checksums/manifests that the build already produced; never create them here.
     for comp in find_companions(path):
         if comp.is_file() and comp not in targets:
             targets.append(comp)
