@@ -122,7 +122,7 @@ def run_build_dashboard(vm: dict) -> None:
         print()
         prompts.print_section("[TOOLS]")
         print(f"  {prompts.GREEN}20){prompts.NC} Setup & Tools")
-        print(f"  {prompts.GREEN}21){prompts.NC} Upload Links (works while VM stopped)")
+        print(f"  {prompts.GREEN}21){prompts.NC} Download Links (works while VM stopped)")
         prompts.print_menu_footer(show_reload=True)
         prompts.print_divider()
 

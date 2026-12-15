@@ -381,11 +381,11 @@ def _print_upload_history(links: list[str]) -> None:
 def submenu_upload_links(vm: dict) -> None:
     while True:
         clear_screen()
-        print_header("BUILD UPLOAD LINKS", vm["instance"])
-        print(" Refreshing upload history…", flush=True)
+        print_header("DOWNLOAD LINKS", vm["instance"])
+        print(" Refreshing download links…", flush=True)
         links = sync_links_from_vm(vm)
         clear_screen()
-        print_header("BUILD UPLOAD LINKS", vm["instance"])
+        print_header("DOWNLOAD LINKS", vm["instance"])
         if not links:
             print(f" {YELLOW}No upload links recorded yet.{NC}")
         else:

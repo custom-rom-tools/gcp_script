@@ -331,6 +331,7 @@ def upload_artifacts(
     *,
     sf_upload: bool,
     gofile_upload: bool,
+    gofile_fallback_on_sf_fail: bool = True,
     artifact_path: Path | None = None,
     artifact_paths: list[Path] | None = None,
 ) -> bool:
@@ -366,6 +367,8 @@ def upload_artifacts(
         "--sf" if sf_upload else "--no-sf",
         "--gofile" if gofile_upload else "--no-gofile",
     ]
+    if gofile_fallback_on_sf_fail:
+        uploader_cmd.append("--gofile-fallback")
     env = {
         "DEFAULT_SF_UPLOAD": "true" if sf_upload else "false",
         "DEFAULT_GOFILE_UPLOAD": "true" if gofile_upload else "false",

@@ -43,7 +43,7 @@ from builders.common import (
     load_env,
     upload_artifacts,
 )  # noqa: E402
-from shared.notify import notify_build_result, notify_vm_status  # noqa: E402
+from shared.notify import notify_build_result, notify_upload_result, notify_vm_status  # noqa: E402
 from builders.kernel import run_cli as run_kernel_cli  # noqa: E402
 from builders.linux import run_cli as run_linux_cli  # noqa: E402
 from builders.port_rom import run_cli as run_port_rom_cli  # noqa: E402
@@ -256,6 +256,7 @@ def reupload_artifact(
         build_type,
         sf_upload=sf_upload,
         gofile_upload=gofile_upload,
+        gofile_fallback_on_sf_fail=False,
         artifact_path=artifact_path,
     )
 
@@ -300,7 +301,7 @@ def main(argv: list[str] | None = None) -> int:
         remote_subdir = _derive_remote_subdir(artifact_path, args.remote_subdir)
         device = args.dev or artifact_path.parent.name.upper()
         build_type = _derive_build_type(remote_subdir, artifact_path)
-        target_desc = f"--reupload {artifact_path}"
+        target_desc = f"--reupload {artifact_path}" + (f" --dev {args.dev}" if args.dev else "")
 
         os.environ["GCP_FARM_NOTIFY_HANDLED"] = "1"
         os.environ["GCP_BUILD_DRY_RUN"] = "1" if args.dry_run else "0"
@@ -335,29 +336,32 @@ def main(argv: list[str] | None = None) -> int:
             return 1
 
         new_links = get_new_upload_links(initial_links)
-        if ok:
+        elapsed = time.monotonic() - start_ts
+        upload_ok = bool(ok and (new_links or (not sf_upload and not gofile_upload)))
+        if upload_ok:
             print("\n>>> [REUPLOAD] Re-upload completed successfully.", flush=True)
-            notify_build_result(
-                [f"reupload: {artifact_path.name}"],
-                [],
-                upload_links=new_links,
-                duration_secs=time.monotonic() - start_ts,
+            notify_upload_result(
+                remote_subdir,
+                raw_links=new_links,
+                files=[artifact_path],
+                duration_secs=elapsed,
                 target_desc=target_desc,
             )
             if not args.dry_run:
-                maybe_shutdown([], args, duration_secs=time.monotonic() - start_ts)
+                maybe_shutdown([], args, duration_secs=elapsed)
             return 0
         else:
             print("\n>>> [REUPLOAD] Re-upload failed.", flush=True)
-            notify_build_result(
-                [],
-                [f"reupload: {artifact_path.name}"],
-                upload_links=new_links,
-                duration_secs=time.monotonic() - start_ts,
+            notify_upload_result(
+                remote_subdir,
+                raw_links=new_links,
+                files=[artifact_path],
+                duration_secs=elapsed,
                 target_desc=target_desc,
+                failed=True,
             )
             if not args.dry_run:
-                maybe_shutdown(["reupload failed"], args, duration_secs=time.monotonic() - start_ts)
+                maybe_shutdown(["reupload failed"], args, duration_secs=elapsed)
             return 1
 
     selected = [(flag, fn) for flag, fn in _BUILD_RUNNERS if getattr(args, flag, None)]

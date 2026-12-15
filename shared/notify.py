@@ -234,6 +234,12 @@ def _parse_target_details(target_desc: str) -> dict[str, str]:
                 info["target"] = ", ".join(get_display_name(btype, p.strip(), default=p.strip().upper()) for p in val.split(",") if p.strip())
             else:
                 info["target"] = get_display_name(btype, val, default=val.upper())
+        elif tok == "--reupload" and val:
+            info["build_type"] = "upload"
+            info["target"] = Path(val).name
+        elif tok == "upload" and i == 0 and val:
+            info["build_type"] = "upload"
+            info["target"] = val
         elif tok in ("--ver", "--version") and val:
             info["version"] = val
         elif tok in ("--dev", "--device") and val:
@@ -1193,13 +1199,51 @@ def _format_links_tg(links: list[str]) -> list[str]:
     for link in links:
         url_m = re.search(r"(https?://\S+)", link)
         if url_m:
-            label = link[: url_m.start()].strip().rstrip(":")
+            label = re.sub(r"(?:\s*->|\s*:)+\s*$", "", link[: url_m.start()].strip())
             url_val = url_m.group(1)
             prefix = f"<b>{html.escape(label)}:</b> " if label else ""
             rows.append(f"  • {prefix}<a href=\"{html.escape(url_val)}\">{html.escape(url_val)}</a>")
         else:
             rows.append(f"  • {html.escape(link)}")
     return rows
+
+
+def _send_download_links_card(
+    target_label: str,
+    links: list[str],
+    *,
+    host: str,
+    batch_suffix: str = "",
+    duration_secs: float | None = None,
+    has_tg: bool = True,
+    has_dc: bool = True,
+) -> dict[str, bool]:
+    """Send standalone Download Links card to Telegram and Discord."""
+    dur_str = _format_duration(duration_secs)
+    tg_ok = False
+    dc_ok = False
+    if has_tg:
+        link_lines = [
+            f"🔗 <b>DOWNLOAD LINKS{html.escape(batch_suffix)}</b>",
+            "━━━━━━━━━━━━━━━━",
+            f"📦 <b>Target:</b> <code>{html.escape(target_label)}</code>",
+        ]
+        if dur_str:
+            link_lines.append(f"⏰ <b>Elapsed:</b> <code>{html.escape(dur_str)}</code>")
+        link_lines.extend(["", *_format_links_tg(links)])
+        tg_ok = send_telegram("\n".join(link_lines))
+    if has_dc:
+        dc_fields: list[dict] = [{"name": "Links", "value": "\n".join(f"- {l}" for l in links)[:1000], "inline": False}]
+        if dur_str:
+            dc_fields.append({"name": "Elapsed", "value": f"`{dur_str}`", "inline": True})
+        dc_ok = send_discord(
+            f"🔗 Download Links{batch_suffix}",
+            f"**Target:** `{target_label}`",
+            color=0x57F287,
+            fields=dc_fields,
+            footer=f"VM: {host}",
+        )
+    return {"telegram": tg_ok, "discord": dc_ok}
 
 
 def _deliver_final_telegram_card(msg_html: str, tracked_tg: dict[str, int] | None) -> bool:
@@ -1910,23 +1954,14 @@ def notify_build_result(
 
     # Message 3: Separate Download Links (on success) or Error Log / File / Gofile Link (on failure)
     if links and (not failures or successes) and not cancelled:
-        if has_tg:
-            link_lines = [
-                f"🔗 <b>DOWNLOAD LINKS{html.escape(batch_suffix)}</b>",
-                "━━━━━━━━━━━━━━━━",
-                f"📦 <b>Target:</b> <code>{html.escape(target_label)}</code>",
-                "",
-                *_format_links_tg(links),
-            ]
-            send_telegram("\n".join(link_lines))
-        if has_dc:
-            send_discord(
-                f"🔗 Download Links{batch_suffix}",
-                f"**Target:** `{target_label}`",
-                color=0x57F287,
-                fields=[{"name": "Links", "value": "\n".join(f"- {l}" for l in links)[:1000], "inline": False}],
-                footer=f"VM: {host}",
-            )
+        _send_download_links_card(
+            target_label,
+            links,
+            host=host,
+            batch_suffix=batch_suffix,
+            has_tg=has_tg,
+            has_dc=has_dc,
+        )
 
     if failures:
         full_log = _find_latest_build_log(work_dir=work_dir)
@@ -2087,18 +2122,69 @@ def notify_vm_status(
 
 
 def notify_upload_result(
-    remote_subdir: str,
-    uploaded_links: list[tuple[str, str, str]],
+    remote_subdir: str = "",
+    uploaded_links: list[tuple[str, str, str]] | None = None,
     files: list[Path] | None = None,
+    *,
+    raw_links: list[str] | None = None,
+    duration_secs: float | None = None,
+    target_desc: str = "",
+    failed: bool = False,
 ) -> dict[str, bool]:
-    """Dispatch standalone artifact upload summary to Telegram and Discord."""
-    if not uploaded_links:
+    """Dispatch standalone upload/re-upload result without emitting a BUILD SUCCEEDED card."""
+    _load_runtime_env()
+    has_tg, has_dc = _has_telegram(), _has_discord()
+    if not has_tg and not has_dc:
         return {"telegram": False, "discord": False}
 
-    formatted_links = [f"{provider} ({label}): {url}" for provider, label, url in uploaded_links]
-    file_names = ", ".join(f.name for f in (files or [])[:5])
-    desc = f"upload {remote_subdir}" + (f" [{file_names}]" if file_names else "")
-    return notify_build_result([f"Uploaded {remote_subdir}"], [], formatted_links, target_desc=desc)
+    host_key, host = _host_label()
+    links = _clean_links(raw_links) if raw_links else []
+    for provider, label, url in uploaded_links or ():
+        prefix = f"[{remote_subdir}] " if remote_subdir else ""
+        links.append(f"{prefix}[{provider}] {label} -> {url}")
+
+    if target_desc:
+        target_label = _target_display_label(target_desc)
+    else:
+        file_names = ", ".join(f.name for f in (files or [])[:5])
+        target_label = file_names or remote_subdir or "Manual Upload"
+
+    if failed or not links:
+        dur_str = _format_duration(duration_secs)
+        tg_lines = [
+            "❌ <b>UPLOAD FAILED</b>",
+            "━━━━━━━━━━━━━━━━",
+            f"🖥 <b>{host_key}:</b> <code>{html.escape(host)}</code>",
+            f"📦 <b>Target:</b> <code>{html.escape(target_label)}</code>",
+        ]
+        if remote_subdir:
+            tg_lines.append(f"📁 <b>Folder:</b> <code>{html.escape(remote_subdir)}</code>")
+        if dur_str:
+            tg_lines.append(f"⏰ <b>Elapsed:</b> <code>{html.escape(dur_str)}</code>")
+        tg_lines.append("\nNo upload provider returned a download link.")
+        tg_lines.append(f"🕒 <i>Failed {time.strftime('%I:%M:%S %p %Z')}</i>")
+        dc_fields = [{"name": "Folder", "value": f"`{remote_subdir}`", "inline": True}] if remote_subdir else []
+        if dur_str:
+            dc_fields.append({"name": "Elapsed", "value": f"`{dur_str}`", "inline": True})
+        return {
+            "telegram": send_telegram("\n".join(tg_lines)) if has_tg else False,
+            "discord": send_discord(
+                "❌ UPLOAD FAILED",
+                f"**Target:** `{target_label}`\nNo upload provider returned a download link.",
+                color=0xED4245,
+                fields=dc_fields,
+                footer=f"VM: {host}",
+            ) if has_dc else False,
+        }
+
+    return _send_download_links_card(
+        target_label,
+        links,
+        host=host,
+        duration_secs=duration_secs,
+        has_tg=has_tg,
+        has_dc=has_dc,
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
