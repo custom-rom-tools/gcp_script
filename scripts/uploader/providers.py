@@ -75,17 +75,21 @@ def upload_sf(files: list[Path], remote_subdir: str, key_file: Path | None) -> s
         dirs = clean_sub.split("/")
         curr = f"/home/frs/project/{sf_project}"
         sftp_cmds = "\n".join(f"mkdir {curr}/{'/'.join(dirs[:i + 1])}" for i in range(len(dirs))) + "\n"
-        subprocess.run(
+        sftp_res = subprocess.run(
             ["sftp", "-i", str(key_file), "-o", "StrictHostKeyChecking=no", f"{sf_user}@{SF_HOST}"],
             input=sftp_cmds,
             text=True,
             capture_output=True,
             timeout=60,
         )
+        if sftp_res.returncode in (-2, -15, 130, 143) or Path("/run/gcp-build-cancel-requested").exists():
+            raise KeyboardInterrupt
 
         ssh_cmd = f"ssh -q -i {shlex.quote(str(key_file))} -o StrictHostKeyChecking=no"
         cmd = ["rsync", "-avz", "--partial", "--progress", "-e", ssh_cmd, *[str(f) for f in files], f"{sf_user}@{SF_HOST}:{dest}"]
         res = subprocess.run(cmd)
+        if res.returncode in (-2, -15, 130, 143) or Path("/run/gcp-build-cancel-requested").exists():
+            raise KeyboardInterrupt
         if res.returncode == 0:
             url = f"https://sourceforge.net/projects/{sf_project}/files/{clean_sub}/"
             print(f">>> [SF UPLOAD] Success! View at: {url}")
@@ -146,6 +150,8 @@ def upload_fallback(files: list[Path], remote_subdir: str = "") -> list[tuple[st
                 cmd.extend([f"https://{gf_server}.gofile.io/contents/uploadfile", "-o", str(tmp_resp)])
 
                 res = subprocess.run(cmd, timeout=1200)
+                if res.returncode in (-2, -15, 130, 143) or Path("/run/gcp-build-cancel-requested").exists():
+                    raise KeyboardInterrupt
                 if res.returncode == 0 and tmp_resp.exists():
                     resp = json.loads(tmp_resp.read_text(encoding="utf-8", errors="replace"))
                     if resp.get("status") == "ok":

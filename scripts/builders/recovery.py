@@ -184,7 +184,8 @@ def build_recovery_flavor(
         f" Workspace : {work_dir}\n"
         f" Base Repo : {rec_cfg['base_manifest_url']} [{rec_cfg['base_manifest_branch']}]\n"
         f" Device    : {rec_cfg['device_manifest_url']} [{rec_cfg['device_manifest_branch']}]\n"
-        f" Variant   : {variant}"
+        f" Variant   : {variant}",
+        show_options=True,
     )
 
     successes: list[str] = []

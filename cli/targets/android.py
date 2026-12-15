@@ -16,7 +16,8 @@ from cli.infra.ssh import vm_exec
 from cli.ui.prompts import (
     BOLD, CYAN, DEVICE_ACTION_DOWNLOAD, DEVICE_ACTION_REUPLOAD, GREEN, NC, RED, YELLOW,
     clear_screen, ordered_device_items, pause, print_divider, print_header, print_menu_footer,
-    prompt_build_options, prompt_build_variant, read_input, device_label,
+    prompt_auto_shutdown, prompt_build_options, prompt_build_variant, prompt_reupload_options,
+    read_input, device_label,
 )
 from shared.config import build_alias_map, env_truthy, get_display_name, load_config, load_rom_options, resolve_entry
 
@@ -419,15 +420,24 @@ def _select_existing_artifact(
 
 def _download_existing_artifact(vm: dict, rom_key: str = "", version: str = "") -> str | None:
     from cli.infra.download import pull_one_artifact
+    from cli.ui.ops_menu import run_download_with_lifecycle
 
     selected = _select_existing_artifact(
         vm, rom_key=rom_key, version=str(version or ""), action="download",
     )
     if not selected:
         return "back"
-    _, (_, _, selected_path, _) = selected
-    downloaded = pull_one_artifact(
-        vm, selected_path, REPO_ROOT / "downloads" / "artifacts", label="Artifact",
+    _, (artifact_name, artifact_size, selected_path, _) = selected
+    print(f"\n Artifact : {artifact_name} ({artifact_size / (1024 * 1024):.2f} MB)")
+    auto_shutdown = prompt_auto_shutdown("download ends")
+    if auto_shutdown is None:
+        return "back"
+    downloaded = run_download_with_lifecycle(
+        vm,
+        lambda: pull_one_artifact(
+            vm, selected_path, REPO_ROOT / "downloads" / "artifacts", label="Artifact",
+        ),
+        auto_shutdown=auto_shutdown,
     )
     pause()
     return None if downloaded else "back"
@@ -451,35 +461,12 @@ def _reupload_existing_artifact(vm: dict, rom_key: str = "", version: str = "") 
     if dest_input:
         remote_subdir = dest_input.strip("/")
 
-    # 6. Prompt for upload targets (defaults from .env)
-    sf_default = env_truthy("DEFAULT_SF_UPLOAD", False)
-    gofile_default = env_truthy("DEFAULT_GOFILE_UPLOAD", True)
-    print(f"\n{BOLD}Upload options for {artifact_name} ({artifact_size / (1024 * 1024):.2f} MB):{NC}")
-
-    def ask_provider(provider: str, default: bool) -> bool:
-        default_label = "Y" if default else "N"
-        prompt = f" Upload to {provider}? [Y/n, default: Y]: " if default else (
-            f" Upload to {provider}? [y/N, default: N]: "
-        )
-        while True:
-            answer = read_input(prompt).strip().lower()
-            if not answer:
-                return default
-            if answer in ("y", "yes"):
-                return True
-            if answer in ("n", "no"):
-                return False
-            print(f"{RED}Enter y or n (default: {default_label}).{NC}")
-
-    sf_upload = ask_provider("SourceForge", sf_default)
-    gofile_upload = ask_provider("Gofile.io", gofile_default)
-
-    if not sf_upload and not gofile_upload:
-        print(f"\n{YELLOW}>>> No upload targets selected. Aborting.{NC}")
+    opts = prompt_reupload_options(f"{artifact_name} ({artifact_size / (1024 * 1024):.2f} MB)")
+    if not opts:
         pause()
         return "back"
 
-    # 7. Dispatch re-upload to VM (no build, source disk is resolved from the path)
+    # Dispatch re-upload to VM (no build, source disk is resolved from the path)
     print(f"\n>>> Starting re-upload of {artifact_name} on the VM...", flush=True)
     default_variant = load_config("rom").get(rom_key, {}).get("default_variant", "userdebug")
     ok = dispatch_build(
@@ -489,9 +476,9 @@ def _reupload_existing_artifact(vm: dict, rom_key: str = "", version: str = "") 
         version=str(version or ""),
         device=device,
         variant=default_variant,
-        sf_upload=sf_upload,
-        gofile_upload=gofile_upload,
-        auto_shutdown=False,
+        sf_upload=opts["sf_upload"],
+        gofile_upload=opts["gofile_upload"],
+        auto_shutdown=opts["auto_shutdown"],
         format_disk=False,
         rom_kernel_only=False,
         reupload_path=selected_path,

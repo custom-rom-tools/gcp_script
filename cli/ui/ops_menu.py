@@ -30,12 +30,19 @@ from cli.infra.monitor import (
     stop_active_build,
     view_log_snapshot,
 )
-from cli.infra.runner import attach_tmux_session, check_build_slot, dispatch_build, net_speed_setup_cmd
-from cli.infra.ssh import is_vm_running, vm_exec_tty
-from cli.infra.vm import ensure_running, get_vm_info, get_vm_ip, machine_type_core_count, start_vm
+from cli.infra.runner import (
+    attach_tmux_session,
+    check_build_slot,
+    deploy_watchdog,
+    dispatch_build,
+    net_speed_setup_cmd,
+)
+from cli.infra.ssh import is_vm_running, vm_exec, vm_exec_tty
+from cli.infra.vm import ensure_running, get_vm_info, get_vm_ip, machine_type_core_count, start_vm, stop_vm
 from cli.ui.prompts import (
     BOLD, CYAN, DIM, GREEN, NC, RED, YELLOW,
-    clear_screen, pause, print_divider, print_header, print_kv, print_menu_footer, print_thin_divider, read_input,
+    clear_screen, pause, print_divider, print_header, print_kv, print_menu_footer, print_thin_divider,
+    prompt_auto_shutdown, prompt_reupload_options, read_input, wait_keypress_timeout,
 )
 from shared.config import env_truthy, load_config
 
@@ -61,7 +68,92 @@ def _ensure_vm_online(vm: dict, action: str) -> bool:
     return start_vm(vm) and is_vm_running(vm)
 
 
-def download_artifacts(vm: dict, artifact_type: str, target_path: str = "", selection: str | None = None) -> bool:
+def _keep_vm_online_after_download(vm: dict, reason: str) -> None:
+    """Activate idle watchdog + pending marker and notify ONLINE when download stays alive."""
+    deploy_watchdog(vm)
+    vm_exec(
+        vm,
+        "sudo rm -f /run/gcp-build-poweroff 2>/dev/null || true; "
+        "date +%s | sudo tee /run/gcp-build-shutdown-pending >/dev/null 2>&1 || true",
+        check=False,
+        timeout=10,
+    )
+    try:
+        from shared.notify import notify_vm_status
+
+        notify_vm_status("ONLINE", reason=reason, host=vm.get("instance", ""))
+    except Exception:
+        pass
+
+
+def run_download_with_lifecycle(
+    vm: dict,
+    download_fn: Callable[[], bool],
+    *,
+    auto_shutdown: bool,
+) -> bool:
+    """Execute download with ROM-matching success/error/cancel VM shutdown behavior."""
+    cancelled = False
+    ok = False
+    try:
+        ok = bool(download_fn())
+    except KeyboardInterrupt:
+        cancelled = True
+
+    if cancelled:
+        print(f"\n{YELLOW}>>> [CANCELLED] Download was cancelled before completion.{NC}")
+        print(f"{YELLOW}>>> Download cancelled. Keeping VM online for inspection (powers off after 30 minutes of idle).{NC}")
+        _keep_vm_online_after_download(
+            vm,
+            "Download cancelled. Keeping VM online for inspection; will auto-shutdown after 30 minutes of idle.",
+        )
+        return False
+
+    if not ok:
+        print(f"\n{YELLOW}>>> Download failed. Keeping VM online for inspection (powers off after 30 minutes of idle).{NC}")
+        _keep_vm_online_after_download(
+            vm,
+            "Download failed. Keeping VM online for inspection; will auto-shutdown after 30 minutes of idle.",
+        )
+        return False
+
+    print(f"\n{GREEN}>>> [SUCCESS] Download completed successfully!{NC}")
+    if not auto_shutdown:
+        print(f"{CYAN}>>> VM will remain alive and automatically power off after 30 minutes of idle.{NC}")
+        _keep_vm_online_after_download(
+            vm,
+            "Auto-shutdown disabled for this download. VM stays online and powers off after 30 minutes of idle.",
+        )
+        return True
+
+    active_res = vm_exec(vm, "[ -e /run/gcp-build-active ] && echo ACTIVE || true", check=False, timeout=10)
+    if "ACTIVE" in (active_res.stdout or ""):
+        print(f"\n{YELLOW}>>> An active build/upload is still running on '{vm['instance']}'; skipping download auto-shutdown.{NC}")
+        return True
+
+    print(f"\n{YELLOW}>>> Download succeeded. Auto-shutdown requested in 10 seconds.{NC}")
+    print(f"{YELLOW}>>> Press any key to cancel shutdown and keep the VM online for inspection...{NC}")
+    if wait_keypress_timeout(10.0):
+        print(f"\n{GREEN}>>> Auto-shutdown cancelled by user. Keeping VM online.{NC}")
+        _keep_vm_online_after_download(
+            vm,
+            "Auto-shutdown cancelled by user after: Download succeeded. VM stays online (30-min idle watchdog active).",
+        )
+        return True
+
+    print(f"\n{GREEN}>>> Powering off VM...{NC}")
+    stop_vm(vm, reason="Download finished; powering off VM.")
+    return True
+
+
+def download_artifacts(
+    vm: dict,
+    artifact_type: str,
+    target_path: str = "",
+    selection: str | None = None,
+    *,
+    prompt_shutdown: bool = False,
+) -> bool:
     if not require_vm_running(vm, f"download {ARTIFACT_NAMES.get(artifact_type, artifact_type)}"):
         return False
 
@@ -73,6 +165,17 @@ def download_artifacts(vm: dict, artifact_type: str, target_path: str = "", sele
 
     local_dir = REPO_ROOT / "downloads" / artifact_type
     if artifact_type == "log":
+        auto_shutdown = False
+        if prompt_shutdown:
+            ans = prompt_auto_shutdown("download ends")
+            if ans is None:
+                return False
+            auto_shutdown = ans
+            return run_download_with_lifecycle(
+                vm,
+                lambda: download_log_smart(vm, target_path, local_dir),
+                auto_shutdown=auto_shutdown,
+            )
         return download_log_smart(vm, target_path, local_dir)
 
     artifacts = find_remote_artifacts(vm, artifact_type)
@@ -94,17 +197,29 @@ def download_artifacts(vm: dict, artifact_type: str, target_path: str = "", sele
         print(">>> No matching selection.")
         return False
 
-    ok = True
-    for idx in indices:
-        _sz, path = artifacts[idx]
-        if not pull_one_artifact(vm, path, local_dir, label=ARTIFACT_NAMES.get(artifact_type, "Artifact")):
-            ok = False
-    return ok
+    auto_shutdown = False
+    if prompt_shutdown:
+        ans = prompt_auto_shutdown("download ends")
+        if ans is None:
+            return False
+        auto_shutdown = ans
+
+    def _pull_selected() -> bool:
+        ok = True
+        for idx in indices:
+            _sz, path = artifacts[idx]
+            if not pull_one_artifact(vm, path, local_dir, label=ARTIFACT_NAMES.get(artifact_type, "Artifact")):
+                ok = False
+        return ok
+
+    if prompt_shutdown:
+        return run_download_with_lifecycle(vm, _pull_selected, auto_shutdown=auto_shutdown)
+    return _pull_selected()
 
 
 def _download_with_pause(vm: dict, artifact_type: str, label: str) -> None:
     if _ensure_vm_online(vm, f"download {label}"):
-        download_artifacts(vm, artifact_type)
+        download_artifacts(vm, artifact_type, prompt_shutdown=True)
     pause()
 
 
@@ -175,13 +290,21 @@ def run_existing_artifact_action(
         pause()
         return
 
-    _size, remote_path = artifacts[selected_idx]
+    size, remote_path = artifacts[selected_idx]
     if action == "download":
-        pull_one_artifact(
+        print(f"\n Artifact : {Path(remote_path).name} ({size})")
+        auto_shutdown = prompt_auto_shutdown("download ends")
+        if auto_shutdown is None:
+            return
+        run_download_with_lifecycle(
             vm,
-            remote_path,
-            REPO_ROOT / "downloads" / "artifacts",
-            label=artifact_label,
+            lambda: pull_one_artifact(
+                vm,
+                remote_path,
+                REPO_ROOT / "downloads" / "artifacts",
+                label=artifact_label,
+            ),
+            auto_shutdown=auto_shutdown,
         )
         pause()
         return
@@ -196,24 +319,8 @@ def run_existing_artifact_action(
     if destination:
         remote_subdir = destination.strip("/")
 
-    def ask_provider(provider: str, default: bool) -> bool:
-        default_choice = "Y/n" if default else "y/N"
-        while True:
-            answer = read_input(
-                f" Upload to {provider}? [{default_choice}, default: {'Y' if default else 'N'}]: "
-            ).strip().lower()
-            if not answer:
-                return default
-            if answer in ("y", "yes"):
-                return True
-            if answer in ("n", "no"):
-                return False
-            print(f"{RED}Enter y or n.{NC}")
-
-    sf_upload = ask_provider("SourceForge", env_truthy("DEFAULT_SF_UPLOAD", False))
-    gofile_upload = ask_provider("Gofile.io", env_truthy("DEFAULT_GOFILE_UPLOAD", True))
-    if not sf_upload and not gofile_upload:
-        print(f"\n{YELLOW}>>> No upload targets selected. Aborting.{NC}")
+    opts = prompt_reupload_options(f"{Path(remote_path).name} ({size})")
+    if not opts:
         pause()
         return
 
@@ -232,9 +339,9 @@ def run_existing_artifact_action(
         version="",
         device=device,
         variant=variant,
-        sf_upload=sf_upload,
-        gofile_upload=gofile_upload,
-        auto_shutdown=False,
+        sf_upload=opts["sf_upload"],
+        gofile_upload=opts["gofile_upload"],
+        auto_shutdown=opts["auto_shutdown"],
         format_disk=False,
         reupload_path=remote_path,
         reupload_remote_subdir=remote_subdir,
@@ -307,23 +414,23 @@ def run_downloads_menu(vm: dict) -> None:
         if choice == "0":
             return
         if choice == "1" and _ensure_vm_online(vm, "download cooked ROMs"):
-            download_artifacts(vm, "rom")
+            download_artifacts(vm, "rom", prompt_shutdown=True)
             pause()
         elif choice == "2" and _ensure_vm_online(vm, "download Port ROMs"):
-            download_artifacts(vm, "port_rom")
+            download_artifacts(vm, "port_rom", prompt_shutdown=True)
             pause()
         elif choice == "3" and _ensure_vm_online(vm, "download recovery builds"):
-            download_artifacts(vm, "recovery")
+            download_artifacts(vm, "recovery", prompt_shutdown=True)
             pause()
         elif choice == "4" and _ensure_vm_online(vm, "download kernel builds"):
-            download_artifacts(vm, "kernel")
+            download_artifacts(vm, "kernel", prompt_shutdown=True)
             pause()
         elif choice == "5":
             submenu_download_linux(vm)
         elif choice == "6" and _ensure_vm_online(vm, "download build logs"):
             logs = list_available_build_logs(vm)
             if not logs:
-                download_artifacts(vm, "log")
+                download_artifacts(vm, "log", prompt_shutdown=True)
                 pause()
                 continue
             print("\nAvailable build logs on VM:")
@@ -333,8 +440,17 @@ def run_downloads_menu(vm: dict) -> None:
             print_menu_footer(extra_items=(("a", "All", GREEN),))
             sel = read_input(f"\nSelect logs [1-{len(logs)}, comma-separated, 'a' for ALL, default: 1]: ").strip() or "1"
             if sel != "0":
-                for i in parse_selection(sel, len(logs)):
-                    download_single_log(vm, logs[i]["path"])
+                picked = parse_selection(sel, len(logs))
+                if not picked:
+                    print(">>> No matching selection.")
+                else:
+                    auto_shutdown = prompt_auto_shutdown("download ends")
+                    if auto_shutdown is not None:
+                        run_download_with_lifecycle(
+                            vm,
+                            lambda: all(download_single_log(vm, logs[i]["path"]) for i in picked),
+                            auto_shutdown=auto_shutdown,
+                        )
             pause()
         elif choice not in ("1", "2", "3", "4", "5", "6"):
             print(f"{RED}Invalid choice.{NC}")
@@ -491,7 +607,9 @@ def _submenu_alternate_logs(vm: dict) -> None:
             continue
         chosen = logs[int(choice) - 1]
         print(f"\n Actions for: {chosen}")
-        print(f"  {GREEN}1){NC} View in Pager (less)   {GREEN}2){NC} Scan for Errors   {GREEN}3){NC} Download (.log)")
+        print(f"  {GREEN}1){NC} View in Pager (less)")
+        print(f"  {GREEN}2){NC} Scan for Errors")
+        print(f"  {GREEN}3){NC} Download (.log)")
         sub = read_input(" Select action [0-3, default: 1]: ").strip() or "1"
         if sub == "1":
             view_log_snapshot(vm, chosen)

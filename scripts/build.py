@@ -136,6 +136,7 @@ def maybe_shutdown(
     *,
     duration_secs: float | None = None,
     cancelled: bool = False,
+    label: str = "Build",
 ) -> None:
     # When launched inside runner_script, WRAPPER_SHUTDOWN controls poweroff + VM status alert
     # after metadata & upload logs finish and the 10-second cancel window expires.
@@ -146,13 +147,13 @@ def maybe_shutdown(
         _mark_idle_shutdown_pending()
         state = "cancelled" if is_cancelled else "finished with failures"
         print(
-            f"\nBuild {state}: Skipping immediate auto-shutdown; keeping VM online for inspection "
+            f"\n{label} {state}: Skipping immediate auto-shutdown; keeping VM online for inspection "
             "(30-min idle watchdog active).",
             flush=True,
         )
         notify_vm_status(
             "ONLINE",
-            reason=f"Build {state}; keeping VM online for inspection (30-min idle watchdog active).",
+            reason=f"{label} {state}; keeping VM online for inspection (30-min idle watchdog active).",
             duration_secs=duration_secs,
         )
         return
@@ -165,7 +166,7 @@ def maybe_shutdown(
             duration_secs=duration_secs,
         )
         return
-    reason = "Build and upload finished cleanly; powering off VM in 10s."
+    reason = f"{label} and upload finished cleanly; powering off VM in 10s." if label == "Build" else f"{label} finished cleanly; powering off VM in 10s."
     print("\nAuto-shutdown enabled: Powering down VM in 10 seconds to stop billing...", flush=True)
     notify_vm_status("POWERING_OFF", reason=reason, duration_secs=duration_secs)
     time.sleep(10)
@@ -267,6 +268,9 @@ def _handle_build_cancel(
     start_ts: float,
     exit_code: int,
     message: str,
+    *,
+    remote_subdir: str = "",
+    upload_files: list[Path] | None = None,
 ) -> int:
     print(f"\n>>> [CANCELLED] {message}", flush=True)
     subprocess.run(
@@ -279,10 +283,25 @@ def _handle_build_cancel(
         check=False,
     )
     elapsed = time.monotonic() - start_ts
+    is_reupload = bool(getattr(args, "reupload", None))
     if not args.dry_run:
-        if not env_truthy("GCP_FARM_PER_TARGET_NOTIFY", False):
+        if is_reupload:
+            notify_upload_result(
+                remote_subdir,
+                files=upload_files or [],
+                duration_secs=elapsed,
+                target_desc=target_desc,
+                cancelled=True,
+            )
+        elif not env_truthy("GCP_FARM_PER_TARGET_NOTIFY", False):
             notify_build_result([], [], cancelled=True, duration_secs=elapsed, target_desc=target_desc)
-        maybe_shutdown([], args, duration_secs=elapsed, cancelled=True)
+        maybe_shutdown(
+            [],
+            args,
+            duration_secs=elapsed,
+            cancelled=True,
+            label="Re-upload" if is_reupload else "Build",
+        )
     return exit_code
 
 
@@ -331,9 +350,61 @@ def main(argv: list[str] | None = None) -> int:
                 sf_upload,
                 gofile_upload,
             )
-        except Exception as exc:
-            print(f"\n>>> [ERROR] {exc}")
+        except KeyboardInterrupt:
+            return _handle_build_cancel(
+                args,
+                target_desc,
+                start_ts,
+                130,
+                "Re-upload interrupted by user.",
+                remote_subdir=remote_subdir,
+                upload_files=[artifact_path],
+            )
+        except subprocess.CalledProcessError as exc:
+            if exc.returncode in (130, 143):
+                return _handle_build_cancel(
+                    args,
+                    target_desc,
+                    start_ts,
+                    exc.returncode,
+                    f"Re-upload stopped with signal exit {exc.returncode}.",
+                    remote_subdir=remote_subdir,
+                    upload_files=[artifact_path],
+                )
+            elapsed = time.monotonic() - start_ts
+            print(f"\n>>> [ERROR] Re-upload failed with exit code {exc.returncode}: {exc.cmd}")
+            notify_upload_result(
+                remote_subdir,
+                files=[artifact_path],
+                duration_secs=elapsed,
+                target_desc=target_desc,
+                failed=True,
+            )
+            maybe_shutdown(["reupload failed"], args, duration_secs=elapsed, label="Re-upload")
             return 1
+        except Exception as exc:
+            elapsed = time.monotonic() - start_ts
+            print(f"\n>>> [ERROR] {exc}")
+            notify_upload_result(
+                remote_subdir,
+                files=[artifact_path],
+                duration_secs=elapsed,
+                target_desc=target_desc,
+                failed=True,
+            )
+            maybe_shutdown(["reupload failed"], args, duration_secs=elapsed, label="Re-upload")
+            return 1
+
+        if Path("/run/gcp-build-cancel-requested").exists():
+            return _handle_build_cancel(
+                args,
+                target_desc,
+                start_ts,
+                130,
+                "Re-upload was cancelled.",
+                remote_subdir=remote_subdir,
+                upload_files=[artifact_path],
+            )
 
         new_links = get_new_upload_links(initial_links)
         elapsed = time.monotonic() - start_ts
@@ -348,7 +419,7 @@ def main(argv: list[str] | None = None) -> int:
                 target_desc=target_desc,
             )
             if not args.dry_run:
-                maybe_shutdown([], args, duration_secs=elapsed)
+                maybe_shutdown([], args, duration_secs=elapsed, label="Re-upload")
             return 0
         else:
             print("\n>>> [REUPLOAD] Re-upload failed.", flush=True)
@@ -361,7 +432,7 @@ def main(argv: list[str] | None = None) -> int:
                 failed=True,
             )
             if not args.dry_run:
-                maybe_shutdown(["reupload failed"], args, duration_secs=elapsed)
+                maybe_shutdown(["reupload failed"], args, duration_secs=elapsed, label="Re-upload")
             return 1
 
     selected = [(flag, fn) for flag, fn in _BUILD_RUNNERS if getattr(args, flag, None)]
@@ -385,6 +456,18 @@ def main(argv: list[str] | None = None) -> int:
     else:
         auto_shut = (not args.no_shutdown) and env_truthy("DEFAULT_AUTO_SHUTDOWN", True)
     os.environ["GCP_BUILD_AUTO_SHUTDOWN"] = "1" if auto_shut else "0"
+    os.environ["GCP_BUILD_SF_UPLOAD"] = "1" if sf_upload else "0"
+    os.environ["GCP_BUILD_GOFILE_UPLOAD"] = "1" if gofile_upload else "0"
+    if getattr(args, "kernel_only", False):
+        os.environ["GCP_BUILD_KERNEL_ONLY"] = "1"
+    else:
+        os.environ.pop("GCP_BUILD_KERNEL_ONLY", None)
+    if getattr(args, "enforcing", False):
+        os.environ["GCP_BUILD_SELINUX_MODE"] = "enforcing"
+    elif getattr(args, "port_rom", None):
+        os.environ["GCP_BUILD_SELINUX_MODE"] = "permissive"
+    else:
+        os.environ.pop("GCP_BUILD_SELINUX_MODE", None)
 
     try:
         successes, failures, status = runner_fn(args, sf_upload, gofile_upload)

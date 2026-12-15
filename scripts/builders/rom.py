@@ -147,7 +147,8 @@ def build_rom_device(
         f" Workspace : {work_dir}\n"
         f" Manifest  : {ver_cfg['base_manifest_url']} [{ver_cfg['base_manifest_branch']}]\n"
         f" Device    : {dev_info['device_manifest_url']} [{dev_info['device_manifest_branch']}]\n"
-        f" Target    : {target}"
+        f" Target    : {target}",
+        show_options=True,
     )
 
     if batch:
@@ -263,7 +264,8 @@ def build_rom_batch(
         f"Starting {rom_cfg['name']} Batch Build ({variant})\n"
         f" Devices   : {', '.join(devices)}\n"
         f" Workspace : {work_dir}\n"
-        f" Manifest  : {ver_cfg['base_manifest_url']} [{ver_cfg['base_manifest_branch']}]"
+        f" Manifest  : {ver_cfg['base_manifest_url']} [{ver_cfg['base_manifest_branch']}]",
+        show_options=True,
     )
 
     successes: list[str] = []
@@ -382,7 +384,8 @@ def run_cli(args, sf_upload: bool, gofile_upload: bool) -> tuple[list[str], list
                 f"[{rom_idx}/{total_roms}] BATCH PIPELINE: {rom_name} (Android {version})\n"
                 f" Devices   : {', '.join(devices)}\n"
                 f" Workspace : {r_cfg['work_dir']}\n"
-                f" Target    : {ver_cfg['build_target']}"
+                f" Target    : {ver_cfg['build_target']}",
+                show_options=True,
             )
             work_dir = Path(r_cfg["work_dir"])
             rom_successes: list[str] = []

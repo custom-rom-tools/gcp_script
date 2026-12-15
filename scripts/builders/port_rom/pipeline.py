@@ -66,7 +66,8 @@ def build_port_rom(
         f"Port ROM Kitchen: {oem_cfg['name']} ({', '.join(devices)})\n"
         f" Workspace : {work_dir}\n"
         f" Donor     : {donor_input or 'auto'}\n"
-        f" Base ROM  : {base_source or 'auto'} ({variant}) | SELinux={'permissive' if permissive else 'enforcing'}"
+        f" Base ROM  : {base_source or 'auto'} ({variant}) | SELinux={'permissive' if permissive else 'enforcing'}",
+        show_options=True,
     )
 
     total = len(devices)

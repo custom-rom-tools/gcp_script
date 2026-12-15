@@ -217,7 +217,8 @@ def build_linux(
         f" Workspace : {work_dir}\n"
         f" Base Repo : {linux_cfg['base_manifest_url']} [{linux_cfg['base_manifest_branch']}]\n"
         f" Manifest  : {linux_cfg['device_manifest_url']} [{linux_cfg['device_manifest_branch']}]\n"
-        f" Variant   : {variant}"
+        f" Variant   : {variant}",
+        show_options=True,
     )
 
     successes: list[str] = []

@@ -1335,12 +1335,64 @@ def _format_target_block_tg(target_desc: str, variant: str = "", work_dir: str =
     return rows
 
 
+def _opt_env_bool(env_key: str) -> bool | None:
+    raw = os.environ.get(env_key, "").strip().lower()
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    if raw in ("0", "false", "no", "off"):
+        return False
+    return None
+
+
+def resolve_build_option_rows(
+    *,
+    auto_shutdown: bool | None = None,
+    sf_upload: bool | None = None,
+    gofile_upload: bool | None = None,
+    clean_workspace: bool | None = None,
+    kernel_only: bool = False,
+) -> list[tuple[str, str]]:
+    """Return resolved (label, value) pairs for user-selected build options."""
+    if sf_upload is None:
+        sf_upload = _opt_env_bool("GCP_BUILD_SF_UPLOAD")
+        if sf_upload is None:
+            sf_upload = _opt_env_bool("DEFAULT_SF_UPLOAD")
+    if gofile_upload is None:
+        gofile_upload = _opt_env_bool("GCP_BUILD_GOFILE_UPLOAD")
+        if gofile_upload is None:
+            gofile_upload = _opt_env_bool("DEFAULT_GOFILE_UPLOAD")
+    if auto_shutdown is None:
+        auto_shutdown = _opt_env_bool("GCP_BUILD_AUTO_SHUTDOWN")
+    if clean_workspace is None:
+        clean_workspace = _opt_env_bool("GCP_BUILD_CLEAN_WORKSPACE")
+
+    rows: list[tuple[str, str]] = []
+    if sf_upload is not None:
+        rows.append(("SourceForge", "On" if sf_upload else "Off"))
+    if gofile_upload is not None:
+        gf_val = "On" if gofile_upload else ("Off (SF fallback)" if sf_upload else "Off")
+        rows.append(("Gofile.io", gf_val))
+    if auto_shutdown is not None:
+        rows.append(("Auto-Shutdown", "On" if auto_shutdown else "Off"))
+    if clean_workspace is not None:
+        rows.append(("Clean Disk", "Yes" if clean_workspace else "No"))
+    if kernel_only or os.environ.get("GCP_BUILD_KERNEL_ONLY") == "1":
+        rows.append(("Kernel Only", "Yes"))
+    selinux_mode = os.environ.get("GCP_BUILD_SELINUX_MODE", "").strip().lower()
+    if selinux_mode in ("enforcing", "permissive"):
+        rows.append(("SELinux", selinux_mode.capitalize()))
+    return rows
+
+
 def notify_build_start(
     target_desc: str,
     *,
     variant: str = "",
     work_dir: str = "",
     auto_shutdown: bool | None = None,
+    sf_upload: bool | None = None,
+    gofile_upload: bool | None = None,
+    clean_workspace: bool | None = None,
     batch_info: str = "",
     batch_items: list[str] | None = None,
 ) -> dict[str, bool]:
@@ -1366,6 +1418,14 @@ def notify_build_start(
     suffix = f" {batch_info}" if batch_info else ""
     header = f"🚀 <b>BUILD STARTED{html.escape(suffix)}</b>"
 
+    option_rows = resolve_build_option_rows(
+        auto_shutdown=auto_shutdown,
+        sf_upload=sf_upload,
+        gofile_upload=gofile_upload,
+        clean_workspace=clean_workspace,
+        kernel_only=bool(parsed.get("kernel_only")),
+    )
+
     tg_lines = [
         header,
         "━━━━━━━━━━━━━━━━━━",
@@ -1377,8 +1437,11 @@ def notify_build_start(
             tg_lines.append(f"<code>  {idx}. {html.escape(item)}</code>")
         if len(batch_items) > 12:
             tg_lines.append(f"<code>  ... +{len(batch_items) - 12} more</code>")
-    if auto_shutdown is not None:
-        tg_lines.append(f"🔌 <b>Auto-Shutdown:</b> {'On' if auto_shutdown else 'Off'}")
+    if option_rows:
+        opt_width = max(len(k) for k, _ in option_rows)
+        tg_lines.append("🎛 <b>Options:</b>")
+        for opt_k, opt_v in option_rows:
+            tg_lines.append(f"<code>  {html.escape(f'{opt_k:<{opt_width}} : {opt_v}')}</code>")
     res_lines = _vm_telemetry_lines(active_work_dir=work_dir)
     telem = _vm_telemetry_summary(active_work_dir=work_dir)
     if res_lines:
@@ -1393,6 +1456,10 @@ def notify_build_start(
         dc_fields.append({"name": "Device", "value": f"`{parsed['device']}`", "inline": True})
     if variant:
         dc_fields.append({"name": "Variant", "value": f"`{variant}`", "inline": True})
+    if option_rows:
+        opt_width = max(len(k) for k, _ in option_rows)
+        opt_block = "\n".join(f"{k:<{opt_width}} : {v}" for k, v in option_rows)
+        dc_fields.append({"name": "Options", "value": f"```\n{opt_block}\n```", "inline": False})
     if telem:
         dc_fields.append({"name": "Resources", "value": f"`{telem}`", "inline": False})
 
@@ -2130,6 +2197,7 @@ def notify_upload_result(
     duration_secs: float | None = None,
     target_desc: str = "",
     failed: bool = False,
+    cancelled: bool = False,
 ) -> dict[str, bool]:
     """Dispatch standalone upload/re-upload result without emitting a BUILD SUCCEEDED card."""
     _load_runtime_env()
@@ -2148,6 +2216,34 @@ def notify_upload_result(
     else:
         file_names = ", ".join(f.name for f in (files or [])[:5])
         target_label = file_names or remote_subdir or "Manual Upload"
+
+    if cancelled:
+        dur_str = _format_duration(duration_secs)
+        tg_lines = [
+            "⏹ <b>UPLOAD CANCELLED</b>",
+            "━━━━━━━━━━━━━━━━",
+            f"🖥 <b>{host_key}:</b> <code>{html.escape(host)}</code>",
+            f"📦 <b>Target:</b> <code>{html.escape(target_label)}</code>",
+        ]
+        if remote_subdir:
+            tg_lines.append(f"📁 <b>Folder:</b> <code>{html.escape(remote_subdir)}</code>")
+        if dur_str:
+            tg_lines.append(f"⏰ <b>Elapsed:</b> <code>{html.escape(dur_str)}</code>")
+        tg_lines.append("\nUpload was stopped before completion.")
+        tg_lines.append(f"🕒 <i>Cancelled {time.strftime('%I:%M:%S %p %Z')}</i>")
+        dc_fields = [{"name": "Folder", "value": f"`{remote_subdir}`", "inline": True}] if remote_subdir else []
+        if dur_str:
+            dc_fields.append({"name": "Elapsed", "value": f"`{dur_str}`", "inline": True})
+        return {
+            "telegram": send_telegram("\n".join(tg_lines)) if has_tg else False,
+            "discord": send_discord(
+                "⏹ UPLOAD CANCELLED",
+                f"**Target:** `{target_label}`\nUpload was stopped before completion.",
+                color=0xFEE75C,
+                fields=dc_fields,
+                footer=f"VM: {host}",
+            ) if has_dc else False,
+        }
 
     if failed or not links:
         dur_str = _format_duration(duration_secs)

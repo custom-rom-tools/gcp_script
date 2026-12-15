@@ -480,7 +480,7 @@ def start_vm(vm: dict) -> bool:
     return True
 
 
-def stop_vm(vm: dict) -> bool:
+def stop_vm(vm: dict, *, reason: str = "") -> bool:
     """Stop the instance to pause compute billing."""
     print("=" * 60)
     print("                 STOPPING GCP INSTANCE")
@@ -502,7 +502,7 @@ def stop_vm(vm: dict) -> bool:
             from shared.notify import notify_vm_status
             notify_vm_status(
                 "POWERING_OFF",
-                reason=f"VM '{vm['instance']}' was stopped manually from the CLI.",
+                reason=reason or f"VM '{vm['instance']}' was stopped manually from the CLI.",
                 host=vm.get("instance", ""),
             )
         except Exception:

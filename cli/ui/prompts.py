@@ -137,6 +137,30 @@ def drain_stdin() -> None:
         pass
 
 
+def wait_keypress_timeout(seconds: float = 10.0) -> bool:
+    """Wait up to ``seconds`` for a single keypress without pressing Enter; returns True if pressed."""
+    drain_stdin()
+    if not sys.stdin.isatty():
+        return False
+    import select
+    import termios
+    import tty
+
+    fd = sys.stdin.fileno()
+    old_attrs = termios.tcgetattr(fd)
+    try:
+        tty.setcbreak(fd)
+        ready, _, _ = select.select([sys.stdin], [], [], seconds)
+        if ready:
+            sys.stdin.read(1)
+            return True
+        return False
+    except Exception:
+        return False
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, old_attrs)
+
+
 def read_input(prompt: str) -> str:
     drain_stdin()
     try:
@@ -265,26 +289,60 @@ def prompt_build_variant(default: str = "userdebug") -> str:
         print(f"{RED}Invalid variant choice.{NC}")
 
 
-def prompt_build_options(default_shutdown: bool | None = None) -> dict | None:
-    sf_default = env_truthy("DEFAULT_SF_UPLOAD", False)
-    gofile_default = env_truthy("DEFAULT_GOFILE_UPLOAD", True)
-    shut_default = env_truthy("DEFAULT_AUTO_SHUTDOWN", True) if default_shutdown is None else default_shutdown
-
-    def _ask(label: str, default: bool) -> bool | None:
-        yn = "Y/n, default: Y" if default else "y/N, default: N"
+def _ask_yes_no_quit(label: str, default: bool) -> bool | None:
+    """Prompt for yes/no with optional ``q`` to abort; Enter selects ``default``."""
+    yn = "Y/n, default: Y" if default else "y/N, default: N"
+    while True:
         raw = read_input(f" {label} [{yn}, q=quit]: ").strip().lower()
         if raw in ("q", "quit", "exit"):
             return None
         if not raw:
             return default
-        return raw not in ("n", "no") if default else raw in ("y", "yes")
+        if raw in ("y", "yes"):
+            return True
+        if raw in ("n", "no"):
+            return False
+        print(f"{RED}Enter y, n, or q.{NC}")
+
+
+def prompt_auto_shutdown(when_label: str = "build ends", default: bool | None = None) -> bool | None:
+    """Prompt whether to power off the VM immediately when ``when_label``."""
+    shut_default = env_truthy("DEFAULT_AUTO_SHUTDOWN", True) if default is None else default
+    return _ask_yes_no_quit(f"Power off immediately when {when_label}?", shut_default)
+
+
+def prompt_reupload_options(header_detail: str = "") -> dict | None:
+    """Prompt upload providers and auto-shutdown option for re-uploading an existing artifact."""
+    sf_default = env_truthy("DEFAULT_SF_UPLOAD", False)
+    gofile_default = env_truthy("DEFAULT_GOFILE_UPLOAD", True)
+    title = f"Upload options for {header_detail}:" if header_detail else "Upload options (or 'q' to quit):"
+    print(f"\n{BOLD}{title}{NC}")
+    if (sf_upload := _ask_yes_no_quit("Upload to SourceForge?", sf_default)) is None:
+        return None
+    if (gofile_upload := _ask_yes_no_quit("Upload to Gofile.io?", gofile_default)) is None:
+        return None
+    if not sf_upload and not gofile_upload:
+        print(f"\n{YELLOW}>>> No upload targets selected. Aborting.{NC}")
+        return None
+    if (auto_shutdown := prompt_auto_shutdown("upload ends")) is None:
+        return None
+    return {
+        "sf_upload": sf_upload,
+        "gofile_upload": gofile_upload,
+        "auto_shutdown": auto_shutdown,
+    }
+
+
+def prompt_build_options(default_shutdown: bool | None = None) -> dict | None:
+    sf_default = env_truthy("DEFAULT_SF_UPLOAD", False)
+    gofile_default = env_truthy("DEFAULT_GOFILE_UPLOAD", True)
 
     print(f"\n{BOLD}Build options (or 'q' to quit):{NC}")
-    if (sf_upload := _ask("Upload to SourceForge?", sf_default)) is None:
+    if (sf_upload := _ask_yes_no_quit("Upload to SourceForge?", sf_default)) is None:
         return None
-    if (gofile_upload := _ask("Upload to Gofile.io?", gofile_default)) is None:
+    if (gofile_upload := _ask_yes_no_quit("Upload to Gofile.io?", gofile_default)) is None:
         return None
-    if (auto_shutdown := _ask("Power off immediately when build ends?", shut_default)) is None:
+    if (auto_shutdown := prompt_auto_shutdown("build ends", default_shutdown)) is None:
         return None
     return {
         "sf_upload": sf_upload,

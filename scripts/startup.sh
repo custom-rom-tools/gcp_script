@@ -307,7 +307,7 @@ EOF_NETSPEED
 chmod +x /usr/local/bin/vm_net_speed.sh
 
 TMUX_ASSET_PATH="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/host/tmux.conf"
-if [ -f "$TMUX_ASSET_PATH" ] && ! grep -q "GCP-TMUX-STYLE-V21" /etc/tmux.conf 2>/dev/null; then
+if [ -f "$TMUX_ASSET_PATH" ] && ! grep -q "GCP-TMUX-STYLE-V23" /etc/tmux.conf 2>/dev/null; then
   sed -i '/# GCP Build Farm:/,$d;/# GCP-TMUX-STYLE-V/,$d' /etc/tmux.conf 2>/dev/null || true
   { printf '\n'; cat "$TMUX_ASSET_PATH"; } >> /etc/tmux.conf 2>/dev/null || true
   tmux source-file /etc/tmux.conf 2>/dev/null || true

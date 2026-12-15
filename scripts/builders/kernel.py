@@ -198,7 +198,8 @@ def build_standalone_kernel(
         f" Target    : {device}\n"
         f" Kernel    : {kernel_url} [{kernel_branch}]\n"
         f" Defconfig : {defconfig}\n"
-        f" Workspace : {work_dir}"
+        f" Workspace : {work_dir}",
+        show_options=True,
     )
 
     announce_stage("init", "Prepare Kernel Workspace")

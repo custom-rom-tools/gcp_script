@@ -50,9 +50,35 @@ def load_env() -> None:
     load_env_files((Path.home() / ".build_env", REPO_ROOT / ".env", Path.cwd() / ".env"))
 
 
-def banner(title: str, char: str = "=") -> None:
+def format_build_options_lines() -> list[str]:
+    """Return aligned option summary lines for build startup banners."""
+    try:
+        from shared.notify import resolve_build_option_rows
+
+        rows = dict(resolve_build_option_rows())
+    except Exception:
+        return []
+    lines: list[str] = []
+    upload_parts = [f"{k}={rows[k]}" for k in ("SourceForge", "Gofile.io") if k in rows]
+    if upload_parts:
+        lines.append(f" Upload    : {' | '.join(upload_parts)}")
+    if "Auto-Shutdown" in rows:
+        lines.append(f" PowerOff  : {rows['Auto-Shutdown']}")
+    if "Clean Disk" in rows:
+        lines.append(f" CleanDisk : {rows['Clean Disk']}")
+    if "Kernel Only" in rows:
+        lines.append(f" KernelOnly: {rows['Kernel Only']}")
+    return lines
+
+
+def banner(title: str, char: str = "=", *, show_options: bool = False) -> None:
     line = char * 60
-    print(f"\n{line}\n {title}\n{line}", flush=True)
+    body = title
+    if show_options:
+        opt_lines = format_build_options_lines()
+        if opt_lines:
+            body = f"{body.rstrip()}\n" + "\n".join(opt_lines)
+    print(f"\n{line}\n {body}\n{line}", flush=True)
 
 
 def step(number: int, total: int, title: str) -> None:
@@ -107,6 +133,13 @@ def build_target_session(
     os.environ["GCP_FARM_BATCH_TOTAL"] = str(max(1, batch_total))
     batch_info = f"[{batch_index}/{batch_total}]" if batch_total > 1 else ""
     auto_shut = env_truthy("GCP_BUILD_AUTO_SHUTDOWN", False)
+    sf_up = env_truthy("GCP_BUILD_SF_UPLOAD", env_truthy("DEFAULT_SF_UPLOAD", False))
+    gofile_up = env_truthy("GCP_BUILD_GOFILE_UPLOAD", env_truthy("DEFAULT_GOFILE_UPLOAD", True))
+    clean_ws = (
+        env_truthy("GCP_BUILD_CLEAN_WORKSPACE", False)
+        if "GCP_BUILD_CLEAN_WORKSPACE" in os.environ
+        else None
+    )
     initial_links = get_recorded_upload_links()
     start_ts = time.monotonic()
     label = display_label or target_desc
@@ -127,6 +160,9 @@ def build_target_session(
         variant=variant,
         work_dir=str(work_dir),
         auto_shutdown=auto_shut,
+        sf_upload=sf_up,
+        gofile_upload=gofile_up,
+        clean_workspace=clean_ws,
         batch_info=batch_info,
         batch_items=batch_items,
     )
