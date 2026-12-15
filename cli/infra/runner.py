@@ -7,6 +7,7 @@ import io
 import json
 import re
 import shlex
+import subprocess
 import sys
 import tarfile
 import threading
@@ -542,28 +543,34 @@ fi
 
 if [ "$_BUILD_STATE" = 'succeeded' ] && [ "$WRAPPER_SHUTDOWN" = 'true' ]; then
     sudo rm -f /run/gcp-build-shutdown-pending 2>/dev/null || true
-    echo -e '\\n\\033[1;33m>>> Build succeeded. Auto-shutdown requested in 30 seconds.\\033[0m'
+    while IFS= read -r -t 0; do
+        IFS= read -r -n 1 -s -t 0.02 _ || break
+    done
+    echo -e '\\n\\033[1;33m>>> Build succeeded. Auto-shutdown requested in 10 seconds.\\033[0m'
     echo -e '\\033[1;33m>>> Press any key to cancel shutdown and keep the VM online for inspection...\\033[0m'
-    if read -t 30 -n 1 -s -r; then
+    if read -t 10 -n 1 -s -r; then
         echo -e '\\n\\033[1;32m>>> Auto-shutdown cancelled by user. Session will remain open.\\033[0m'
         sudo rm -f /run/gcp-build-poweroff 2>/dev/null || true
         date +%s | sudo tee /run/gcp-build-shutdown-pending >/dev/null 2>&1 || true
         _vm_notify ONLINE "Auto-shutdown cancelled by user after: Build succeeded. VM stays online (30-min idle watchdog active)."
-    elif [ "$GCP_LINKS_PENDING" = 'true' ] && [ -s "$GCP_BUILD_UPLOAD_LOG" ] && [ ! -e "$GCP_BUILD_UPLOAD_LOG.synced" ]; then
-        echo ">>> Upload links are saved on the VM. Cloud sync could not be confirmed, so the idle shutdown timer will take over."
-        date +%s | sudo tee /run/gcp-build-shutdown-pending >/dev/null 2>&1 || true
-        _vm_notify ONLINE "Upload links saved on VM; keeping VM online until cloud sync completes (30-min idle watchdog active)."
-        rm -f "$GCP_BUILD_UPLOAD_LOG" "$GCP_BUILD_UPLOAD_LOG.synced"
-        exit 0
     else
+        if [ "$GCP_LINKS_PENDING" = 'true' ] && [ -s "$GCP_BUILD_UPLOAD_LOG" ] && [ ! -e "$GCP_BUILD_UPLOAD_LOG.synced" ]; then
+            echo ">>> Waiting briefly for upload link sync before powering off..."
+            _wait_i=0
+            while [ "$_wait_i" -lt 6 ] && [ ! -e "$GCP_BUILD_UPLOAD_LOG.synced" ]; do
+                sleep 1
+                _wait_i=$((_wait_i + 1))
+            done
+        fi
         rm -f "$GCP_BUILD_UPLOAD_LOG" "$GCP_BUILD_UPLOAD_LOG.synced"
         echo -e '\\n\\033[1;32m>>> Powering off VM and closing live session...\\033[0m'
         _vm_notify POWERING_OFF "Build finished; powering off VM."
         date +%s | sudo tee /run/gcp-build-poweroff >/dev/null 2>&1 || true
+        _POWEROFF_CMD='sleep 1; PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin; systemctl poweroff --no-block || systemctl poweroff || /sbin/poweroff || /sbin/shutdown -h now || systemctl poweroff --force'
         if command -v systemd-run >/dev/null 2>&1; then
-            sudo systemd-run --no-block --on-active=2s /bin/sh -c 'systemctl poweroff --force || poweroff -f || shutdown -h now' >/dev/null 2>&1 || (nohup setsid sh -c 'sleep 2; sudo poweroff || sudo systemctl poweroff --force || true' >/dev/null 2>&1 </dev/null &)
+            sudo systemd-run --no-block /bin/sh -c "$_POWEROFF_CMD" >/dev/null 2>&1 || sudo nohup setsid /bin/sh -c "$_POWEROFF_CMD" >/dev/null 2>&1 </dev/null &
         else
-            nohup setsid sh -c 'sleep 2; sudo poweroff || sudo systemctl poweroff --force || true' >/dev/null 2>&1 </dev/null &
+            sudo nohup setsid /bin/sh -c "$_POWEROFF_CMD" >/dev/null 2>&1 </dev/null &
         fi
         sleep 0.2
         exit 0
@@ -951,14 +958,14 @@ def dispatch_build(
                         links_synced = True
                         if auto_shutdown:
                             try:
-                                vm_exec(vm, f"touch /tmp/gcp-build-uploads-{run_id}.log.synced", check=False, timeout=3)
-                            except OSError:
+                                vm_exec(vm, f"touch /tmp/gcp-build-uploads-{run_id}.log.synced", check=False, timeout=15)
+                            except (OSError, subprocess.SubprocessError):
                                 pass
                 return links_synced
 
         def _capture_build_result():
             nonlocal build_result
-            while not stop_watcher.wait(5):
+            while not stop_watcher.wait(2):
                 if result := read_build_result(vm, run_id):
                     build_result = result
                     _save_build_links(result)

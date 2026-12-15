@@ -138,7 +138,7 @@ def maybe_shutdown(
     cancelled: bool = False,
 ) -> None:
     # When launched inside runner_script, WRAPPER_SHUTDOWN controls poweroff + VM status alert
-    # after metadata & upload logs finish and the 30-second cancel window expires.
+    # after metadata & upload logs finish and the 10-second cancel window expires.
     if "WRAPPER_SHUTDOWN" in os.environ:
         return
     is_cancelled = cancelled or Path("/run/gcp-build-cancel-requested").exists()
