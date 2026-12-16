@@ -282,21 +282,25 @@ def submenu_disk_manager(vm: dict) -> None:
         print_disk_tables(vm, refresh=False)
         refresh = False
         print()
-        rom_p, gen_p, rec_p, kern_p = DISK_PRESETS["rom"], DISK_PRESETS["general"], DISK_PRESETS["recovery"], DISK_PRESETS["kernel"]
+        rom_p, gen_p = DISK_PRESETS["rom"], DISK_PRESETS["general"]
+        rec_p, kern_p = DISK_PRESETS["recovery"], DISK_PRESETS["kernel"]
+        lin_p, port_p = DISK_PRESETS["linux"], DISK_PRESETS["port_rom"]
         print(f" {GREEN} 1){NC} Create ROM Build Disk       ({rom_p['name']}, {rom_p['size_gb']}GB -> {rom_p['default_mount']})")
         print(f" {GREEN} 2){NC} Create Shared General Disk  ({gen_p['name']}, {gen_p['size_gb']}GB -> {gen_p['default_mount']})")
         print(f" {GREEN} 3){NC} Create Recovery Build Disk  ({rec_p['name']}, {rec_p['size_gb']}GB -> {rec_p['default_mount']})")
         print(f" {GREEN} 4){NC} Create Kernel Build Disk    ({kern_p['name']}, {kern_p['size_gb']}GB -> {kern_p['default_mount']})")
-        print(f" {GREEN} 5){NC} Create Custom Disk (choose name & size)")
-        print(f" {GREEN} 6){NC} Attach Unattached Disk")
-        print(f" {GREEN} 7){NC} Detach Attached Disk")
-        print(f" {GREEN} 8){NC} Mount Attached Disk")
-        print(f" {GREEN} 9){NC} Format Secondary Disk (ext4)")
-        print(f" {RED}10){NC} Delete Data Disk Permanently")
+        print(f" {GREEN} 5){NC} Create Linux OS Build Disk  ({lin_p['name']}, {lin_p['size_gb']}GB -> {lin_p['default_mount']})")
+        print(f" {GREEN} 6){NC} Create Port ROM Build Disk  ({port_p['name']}, {port_p['size_gb']}GB -> {port_p['default_mount']})")
+        print(f" {GREEN} 7){NC} Create Custom Disk (choose name & size)")
+        print(f" {GREEN} 8){NC} Attach Unattached Disk")
+        print(f" {GREEN} 9){NC} Detach Attached Disk")
+        print(f" {GREEN}10){NC} Mount Attached Disk")
+        print(f" {GREEN}11){NC} Format Secondary Disk (ext4)")
+        print(f" {RED}12){NC} Delete Data Disk Permanently")
         print_menu_footer(show_reload=True)
         print_divider()
 
-        choice = read_input(" Select option [0-10, r, q, default: 0]: ").strip().lower() or "0"
+        choice = read_input(" Select option [0-12, r, q, default: 0]: ").strip().lower() or "0"
         if choice == "0":
             return
         if choice in ("r", "reload", "refresh"):
@@ -311,21 +315,25 @@ def submenu_disk_manager(vm: dict) -> None:
         elif choice == "4":
             create_disk_action(vm, kern_p["name"], kern_p["size_gb"], kern_p["role"])
         elif choice == "5":
+            create_disk_action(vm, lin_p["name"], lin_p["size_gb"], lin_p["role"])
+        elif choice == "6":
+            create_disk_action(vm, port_p["name"], port_p["size_gb"], port_p["role"])
+        elif choice == "7":
             d_name = read_input("\nEnter new disk name [q=quit]: ").strip()
             if d_name:
                 def_sz = gen_p["size_gb"]
                 sz_in = read_input(f"Enter disk size in GB [default: {def_sz}, q=quit]: ").strip()
                 sz = int(sz_in) if sz_in.isdigit() and int(sz_in) > 0 else def_sz
                 create_disk_action(vm, d_name, sz, f"Custom disk {d_name}")
-        elif choice == "6":
-            attach_disk_action(vm)
-        elif choice == "7":
-            detach_disk_action(vm)
         elif choice == "8":
-            mount_disk_action(vm)
+            attach_disk_action(vm)
         elif choice == "9":
-            format_disk_action(vm)
+            detach_disk_action(vm)
         elif choice == "10":
+            mount_disk_action(vm)
+        elif choice == "11":
+            format_disk_action(vm)
+        elif choice == "12":
             delete_disk_action(vm)
         else:
             print(f"{RED}Invalid choice.{NC}")

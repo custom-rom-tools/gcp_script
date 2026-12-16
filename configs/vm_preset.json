@@ -233,7 +233,20 @@
       "device_name": "rom-kernel",
       "role": "Dedicated Standalone Kernel Storage"
     },
+    "linux": {
+      "size_gb": 250,
+      "type": "pd-balanced",
+      "device_name": "rom-linux",
+      "role": "Dedicated Linux Mobile OS Storage"
+    },
+    "port_rom": {
+      "size_gb": 300,
+      "type": "pd-balanced",
+      "device_name": "rom-port-rom",
+      "role": "Dedicated Port ROM Storage"
+    },
     "boot": {
+      "name": "gcp-boot-disk",
       "size_gb": 30,
       "type": "pd-standard",
       "role": "OS Boot Disk"

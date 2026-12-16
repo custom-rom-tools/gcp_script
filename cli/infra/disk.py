@@ -14,7 +14,7 @@ from cli.infra.ssh import is_vm_running, vm_exec, vm_exec_stream
 from cli.infra.vm import ensure_vm_online, get_vm_info, start_vm_with_failover
 from shared.config import get_build_defaults, load_config, load_config_tokens
 
-BOOT_DISK_MARKERS = ("gcp-boot-ccache-disk",)
+BOOT_DISK_MARKERS = ("gcp-boot-disk", "gcp-boot-ccache-disk")
 
 BUILD_STORAGE = {
     category: get_build_defaults(category)
@@ -38,6 +38,8 @@ def load_disk_presets() -> dict:
         ("rom", "rom", "rom"),
         ("recovery", "recovery", "recovery"),
         ("kernel", "kernel", "kernel"),
+        ("linux", "linux", "linux"),
+        ("port_rom", "port_rom", "port_rom"),
     )
     presets = {}
     for preset_key, json_key, target in key_map:
@@ -76,9 +78,9 @@ def normalize_disk_name(target_disk: str, vm: dict | None = None) -> str:
     if lower in ({"kernel", "kern"} | KERNEL_CONFIG_TOKENS):
         return DISK_PRESETS["kernel"]["name"]
     if lower in ({"linux"} | LINUX_CONFIG_TOKENS):
-        return (vm or {}).get("general_disk") or BUILD_STORAGE["linux"]["disk_name"]
+        return DISK_PRESETS["linux"]["name"]
     if lower in ({"port_rom", "port-rom"} | set(load_config_tokens("port_rom"))):
-        return (vm or {}).get("general_disk") or BUILD_STORAGE["port_rom"]["disk_name"]
+        return DISK_PRESETS["port_rom"]["name"]
     if lower in {"general", "shared", "gcp-general"}:
         return (vm or {}).get("general_disk") or GENERAL_DISK
     return target
@@ -115,15 +117,21 @@ def get_disk_meta(target_disk: str, vm: dict | None = None) -> dict:
     if lower == rom_preset["name"].lower() or lower == "rom":
         return _from_preset("rom", "rom")
 
-    gen_preset = DISK_PRESETS["general"]
-    configured_shared_names = {
-        BUILD_STORAGE["linux"]["disk_name"].lower(),
-        BUILD_STORAGE["port_rom"]["disk_name"].lower(),
-    }
+    linux_preset = DISK_PRESETS["linux"]
+    if lower == linux_preset["name"].lower() or "linux" in tokens or lower in LINUX_CONFIG_TOKENS:
+        return _from_preset("linux", "linux")
+
+    port_preset = DISK_PRESETS["port_rom"]
     if (
-        lower in ({gen_preset["name"].lower(), general_name.lower(), "general", "shared"} | configured_shared_names)
-        or "rom" in tokens
+        lower == port_preset["name"].lower()
+        or "port-rom" in lower
+        or "port_rom" in lower
+        or lower in set(load_config_tokens("port_rom"))
     ):
+        return _from_preset("port_rom", "port_rom")
+
+    gen_preset = DISK_PRESETS["general"]
+    if lower in {gen_preset["name"].lower(), general_name.lower(), "general", "shared"} or "rom" in tokens:
         return _from_preset("general", "rom", is_general=True)
 
     device_name = re.sub(r"[^a-z0-9-]+", "-", disk_name.lower()).strip("-") or disk_name
@@ -142,6 +150,10 @@ def get_disk_role_label(target_disk: str, vm: dict | None = None) -> str:
         return f"Kernel Storage -> {MOUNT_POINTS['kernel']}"
     if role == "recovery" or mp == MOUNT_POINTS["recovery"]:
         return f"Recovery Storage -> {MOUNT_POINTS['recovery']}"
+    if role == "linux" or mp == MOUNT_POINTS["linux"]:
+        return f"Linux OS Storage -> {MOUNT_POINTS['linux']}"
+    if role == "port_rom" or mp == MOUNT_POINTS["port_rom"]:
+        return f"Port ROM Storage -> {MOUNT_POINTS['port_rom']}"
     if role == "rom" or mp == MOUNT_POINTS["rom"]:
         return f"ROM & Shared Storage -> {MOUNT_POINTS['rom']}"
     return "Custom Secondary Disk"
@@ -223,19 +235,28 @@ def get_attached_device_name(vm: dict, target_disk: str, fallback_dev: str = "")
     return fallback_dev or get_disk_meta(target_disk, vm)["device_name"]
 
 
+def _boot_disk_names(vm: dict) -> set[str]:
+    names = {n for n in (vm.get("instance", ""), *BOOT_DISK_MARKERS) if n}
+    for d in get_attached_disks(vm):
+        if d.get("boot") and d.get("name"):
+            names.add(d["name"])
+    return names
+
+
 def secondary_disks(vm: dict) -> list[dict]:
-    boot = {vm["instance"], *BOOT_DISK_MARKERS}
+    boot = _boot_disk_names(vm)
     return [d for d in get_attached_disks(vm) if d["name"] not in boot]
 
 
 def non_boot_disk_names(vm: dict) -> list[str]:
-    boot = {vm["instance"], *BOOT_DISK_MARKERS}
+    boot = _boot_disk_names(vm)
     return [d["name"] for d in list_disks(vm) if d.get("name") and d["name"] not in boot]
 
 
-def resolve_build_disk(vm: dict, target_category: str) -> dict:
-    """Resolve which of the 4 configured disks a target build should use."""
+def _target_storage_spec(vm: dict, target_category: str) -> tuple[str, str, str, str | None]:
+    """Return ``(specific_disk, mount_point, primary_mode, shared_mode)`` for a build category."""
     from shared.config import load_port_rom_names
+
     cat = (target_category or "").lower()
     rom_disk = BUILD_STORAGE["rom"]["disk_name"]
     general = vm.get("general_disk") or GENERAL_DISK
@@ -243,14 +264,58 @@ def resolve_build_disk(vm: dict, target_category: str) -> dict:
     category_map = (
         (("kernel", "kern", "standalone-kernel", *KERNEL_CONFIG_TOKENS), BUILD_STORAGE["kernel"]["disk_name"], MOUNT_POINTS["kernel"], "specific", "shared-kernel"),
         (("recovery", "rec", *RECOVERY_CONFIG_TOKENS), BUILD_STORAGE["recovery"]["disk_name"], MOUNT_POINTS["recovery"], "specific", "shared-recovery"),
-        (("port_rom", "port-rom", *load_port_rom_names()), vm.get("general_disk") or BUILD_STORAGE["port_rom"]["disk_name"], MOUNT_POINTS["port_rom"], "general", "shared-port-rom"),
-        (("linux", *LINUX_CONFIG_TOKENS), vm.get("general_disk") or BUILD_STORAGE["linux"]["disk_name"], MOUNT_POINTS["linux"], "general", "shared-linux"),
+        (("port_rom", "port-rom", *load_config_tokens("port_rom")), BUILD_STORAGE["port_rom"]["disk_name"], MOUNT_POINTS["port_rom"], "specific", "shared-port-rom"),
+        (("linux", *LINUX_CONFIG_TOKENS), BUILD_STORAGE["linux"]["disk_name"], MOUNT_POINTS["linux"], "specific", "shared-linux"),
     )
-    specific, mount_point, mode, shared_mode = rom_disk, MOUNT_POINTS["rom"], "rom", None
     for keys, preset_disk, mp, primary_mode, fallback_mode in category_map:
         if cat in keys:
-            specific, mount_point, mode, shared_mode = preset_disk, mp, primary_mode, fallback_mode
-            break
+            return preset_disk, mp, primary_mode, fallback_mode
+    return rom_disk, MOUNT_POINTS["rom"], "rom", None
+
+
+def candidate_build_disks(vm: dict, target_category: str, *, include_rom_fallback: bool = False) -> dict:
+    """Return existing GCP candidate disks, preferred order, and mode map for a build category."""
+    specific, mount_point, mode, shared_mode = _target_storage_spec(vm, target_category)
+    rom_disk = BUILD_STORAGE["rom"]["disk_name"]
+    general = vm.get("general_disk") or GENERAL_DISK
+
+    raw_order = [specific, general]
+    if include_rom_fallback:
+        raw_order.append(rom_disk)
+
+    ordered: list[str] = []
+    for name in raw_order:
+        if name and name not in ordered:
+            ordered.append(name)
+
+    existing_info = {d.get("name"): d for d in list_disks(vm, refresh=True) if d.get("name")}
+    existing_candidates = [name for name in ordered if name in existing_info]
+
+    modes: dict[str, str] = {}
+    for name in ordered:
+        if name == specific:
+            modes[name] = mode
+        elif name == general:
+            modes[name] = "general"
+        elif shared_mode:
+            modes[name] = shared_mode
+        else:
+            modes[name] = "rom"
+
+    return {
+        "mount_point": mount_point,
+        "primary": existing_candidates[0] if existing_candidates else (specific or general),
+        "disks": existing_candidates,
+        "modes": modes,
+        "sizes_gb": {n: int(existing_info[n].get("sizeGb") or 0) for n in existing_candidates},
+    }
+
+
+def resolve_build_disk(vm: dict, target_category: str) -> dict:
+    """Resolve which of the 4 configured disks a target build should use."""
+    specific, mount_point, mode, shared_mode = _target_storage_spec(vm, target_category)
+    rom_disk = BUILD_STORAGE["rom"]["disk_name"]
+    general = vm.get("general_disk") or GENERAL_DISK
 
     existing = {d.get("name") for d in list_disks(vm)}
     if specific and specific in existing:
@@ -267,6 +332,126 @@ def resolve_build_disk(vm: dict, target_category: str) -> dict:
                 return {"disk": r_name, "mount_point": mount_point, "mode": shared_mode}
 
     return {"disk": general, "mount_point": mount_point, "mode": "general"}
+
+
+def inspect_disks_on_vm(vm: dict, disk_names: list[str], *, check_rel_path: str = "") -> list[dict]:
+    """Attach (without wiping) and inspect contents/usage of existing GCP disks on a running VM."""
+    specs = []
+    for disk_name in disk_names:
+        norm = normalize_disk_name(disk_name, vm)
+        if not ensure_disk_attached(vm, norm):
+            continue
+        meta = get_disk_meta(norm, vm)
+        actual_dev = get_attached_device_name(vm, norm, meta["device_name"])
+        specs.append({
+            "disk": norm,
+            "candidates": [
+                f"/dev/disk/by-id/google-{actual_dev}",
+                f"/dev/disk/by-id/google-{meta['device_name']}",
+                f"/dev/disk/by-id/google-{norm}",
+            ],
+        })
+    if not specs:
+        return []
+
+    import base64 as _b64
+
+    py_probe = f"""
+import json, os, shutil, subprocess, tempfile
+
+SPECS = {json.dumps(specs)}
+REL_PATH = {json.dumps(check_rel_path.lstrip("/"))}
+IGNORED = {{'lost+found', '.gcp_build_target', 'swapfile', 'build.log', 'build.log.prev', 'build.log.failed', 'build.status', '.last_mount', '.upload_links.log'}}
+
+def _run(cmd):
+    return subprocess.run(cmd, capture_output=True, text=True, check=False)
+
+results = []
+for sp in SPECS:
+    disk = sp['disk']
+    blk = ''
+    for c in sp['candidates']:
+        if os.path.exists(c):
+            blk = os.path.realpath(c)
+            break
+    info = {{
+        'disk': disk, 'mounted_at': '', 'has_fs': False, 'has_swap': False,
+        'used_str': '', 'free_gb': 0.0, 'total_gb': 0.0,
+        'prev': '', 'dirs': [], 'work_dirs': {{}}, 'has_rel_path': False,
+    }}
+    if not blk:
+        results.append(info)
+        continue
+    blkid_out = _run(['sudo', '-n', 'blkid', blk]).stdout
+    info['has_fs'] = 'TYPE="ext4"' in blkid_out
+    mp = ''
+    mnt_out = _run(['findmnt', '-rn', '-S', blk, '-o', 'TARGET']).stdout.strip()
+    if mnt_out:
+        mp = mnt_out.splitlines()[0].strip()
+        info['mounted_at'] = mp
+    temp_mp = ''
+    try:
+        target_mp = mp
+        if not target_mp and info['has_fs']:
+            temp_mp = tempfile.mkdtemp(prefix='gcp_probe_')
+            r = _run(['sudo', '-n', 'mount', '-o', 'ro', blk, temp_mp])
+            if r.returncode != 0:
+                r = _run(['sudo', '-n', 'mount', '-o', 'ro,noload', blk, temp_mp])
+            if r.returncode == 0:
+                target_mp = temp_mp
+        if target_mp and os.path.isdir(target_mp):
+            try:
+                u = shutil.disk_usage(target_mp)
+                info['free_gb'] = round(u.free / (1024 ** 3), 1)
+                info['total_gb'] = round(u.total / (1024 ** 3), 1)
+                info['used_str'] = f"{{u.used / (1024 ** 3):.1f}}G / {{u.total / (1024 ** 3):.1f}}G (Free: {{u.free / (1024 ** 3):.1f}}G)"
+            except Exception:
+                pass
+            tf = os.path.join(target_mp, '.gcp_build_target')
+            if os.path.isfile(tf):
+                try:
+                    info['prev'] = open(tf, encoding='utf-8', errors='ignore').read().strip()
+                except Exception:
+                    pass
+            try:
+                entries = [e for e in sorted(os.listdir(target_mp)) if e not in IGNORED]
+            except Exception:
+                entries = []
+            info['has_swap'] = os.path.isfile(os.path.join(target_mp, 'swapfile'))
+            info['dirs'] = entries
+            wdirs = {{}}
+            for e in entries:
+                ep = os.path.join(target_mp, e)
+                if os.path.isdir(ep):
+                    try:
+                        sub = os.listdir(ep)
+                    except Exception:
+                        sub = []
+                    wdirs[e] = {{
+                        'has_repo': '.repo' in sub or '.git' in sub or os.path.isdir(os.path.join(ep, 'src', '.git')),
+                        'entries': len(sub),
+                    }}
+            info['work_dirs'] = wdirs
+            if REL_PATH:
+                info['has_rel_path'] = os.path.exists(os.path.join(target_mp, REL_PATH))
+    finally:
+        if temp_mp:
+            _run(['sudo', '-n', 'umount', temp_mp])
+            try:
+                os.rmdir(temp_mp)
+            except OSError:
+                pass
+    results.append(info)
+
+print(json.dumps(results))
+"""
+    b64 = _b64.b64encode(py_probe.encode()).decode()
+    out = (vm_exec(vm, f"printf '%s' '{b64}' | base64 -d | python3 -", check=False, timeout=90).stdout or "").strip()
+    try:
+        parsed = json.loads(out) if out else []
+        return parsed if isinstance(parsed, list) else []
+    except (json.JSONDecodeError, ValueError):
+        return []
 
 
 def mount_all_build_disks(vm: dict) -> list[dict]:
@@ -288,6 +473,8 @@ def mount_all_build_disks(vm: dict) -> list[dict]:
     candidates = [
         (DISK_PRESETS["kernel"]["name"], MOUNT_POINTS["kernel"], "kernel"),
         (DISK_PRESETS["recovery"]["name"], MOUNT_POINTS["recovery"], "recovery"),
+        (DISK_PRESETS["linux"]["name"], MOUNT_POINTS["linux"], "linux"),
+        (DISK_PRESETS["port_rom"]["name"], MOUNT_POINTS["port_rom"], "port_rom"),
         (DISK_PRESETS["rom"]["name"], MOUNT_POINTS["rom"], "rom"),
         (general, MOUNT_POINTS["rom"], "general"),
     ]
@@ -402,7 +589,7 @@ done
 if [ -L {mp} ]; then sudo rm -f {mp}; fi
 sudo mkdir -p {mp}
 if mountpoint -q {mp}; then
-    CUR_SRC=$(findmnt -rn -T {mp} -o SOURCE 2>/dev/null || true)
+    CUR_SRC=$(findmnt -rn -M {mp} -o SOURCE 2>/dev/null || findmnt -rn -T {mp} -o SOURCE 2>/dev/null || true)
     CUR_REAL=$(readlink -f "$CUR_SRC" 2>/dev/null || echo "$CUR_SRC")
     if [ "$CUR_REAL" != "$REAL_DEV" ]; then
         sudo swapoff {mp}/swapfile 2>/dev/null || true
@@ -544,7 +731,7 @@ fi
 
 def delete_disk_gcp(vm: dict, disk_name: str) -> bool:
     disk_name = normalize_disk_name(disk_name, vm)
-    if disk_name in (vm["instance"], *BOOT_DISK_MARKERS):
+    if disk_name in _boot_disk_names(vm):
         print(f">>> Error: '{disk_name}' is the VM boot disk and cannot be deleted.")
         return False
     if is_vm_running(vm):

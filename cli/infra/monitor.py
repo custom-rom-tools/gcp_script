@@ -34,7 +34,19 @@ _newest_file() {
   ls -t "$@" 2>/dev/null | head -n 1
 }
 
-STATUS_FILE=$(_newest_file """ + STATUS_PATHS + r""")
+ACTIVE_DIR=""
+[ -f "$HOME/build/.active_dir" ] && ACTIVE_DIR=$(cat "$HOME/build/.active_dir" 2>/dev/null || true)
+
+STATUS_FILE=""
+if [ -n "$ACTIVE_DIR" ] && [ -f "$ACTIVE_DIR/build.status" ]; then
+  STATUS_FILE="$ACTIVE_DIR/build.status"
+else
+  STATUS_FILE=$(find "$HOME/build" -maxdepth 4 -type f -name 'build.status' -printf '%T@ %p\n' 2>/dev/null | sort -rn | head -n 1 | cut -d' ' -f2-)
+fi
+if [ -z "$STATUS_FILE" ]; then
+  STATUS_FILE=$(_newest_file """ + STATUS_PATHS + r""")
+fi
+
 ST="NO ACTIVE BUILD (Wait or Launch)"
 BUILD_DIR=""
 if [ -n "$STATUS_FILE" ] && [ -f "$STATUS_FILE" ]; then
@@ -45,7 +57,8 @@ fi
 if [ -n "$BUILD_DIR" ] && [ -f "$BUILD_DIR/build.log" ]; then
   LOG="$BUILD_DIR/build.log"
 else
-  LOG=$(_newest_file """ + LOG_PATHS + r""")
+  LOG=$(find "$HOME/build" -maxdepth 4 -type f -name 'build.log' -printf '%T@ %p\n' 2>/dev/null | sort -rn | head -n 1 | cut -d' ' -f2-)
+  [ -z "$LOG" ] && LOG=$(_newest_file """ + LOG_PATHS + r""")
 fi
 
 PROCS_COUNT=$(pgrep -fa '[s]oong_ui|[s]oong_build|[n]inja|[c]kati|[r]epo/main\.py|[m]kfs\.|[c]lang|[c]cache|[r]sync|[c]url|[a]ria2c|[p]ayload-dumper-go|[m]ke2fs|[b]rotli' 2>/dev/null | grep -vE 'bash -c|pgrep' | wc -l)
@@ -177,12 +190,16 @@ def collect_build_status(vm: dict) -> dict:
 
 def get_active_log_path(vm: dict) -> str:
     script = (
+        'ACTIVE_DIR=""; [ -f "$HOME/build/.active_dir" ] && ACTIVE_DIR=$(cat "$HOME/build/.active_dir" 2>/dev/null || true); '
+        'if [ -n "$ACTIVE_DIR" ] && [ -f "$ACTIVE_DIR/build.log" ]; then echo "$ACTIVE_DIR/build.log"; exit 0; fi; '
+        'HOME_LOG=$(find "$HOME/build" -maxdepth 4 -type f \\( -name "build.log" -o -name "build.log.failed" \\) -printf "%T@ %p\\n" 2>/dev/null | sort -rn | head -n 1 | cut -d" " -f2-); '
+        'if [ -n "$HOME_LOG" ] && [ -f "$HOME_LOG" ]; then echo "$HOME_LOG"; exit 0; fi; '
+        f"S=$(ls -t {STATUS_PATHS} 2>/dev/null | head -n 1); "
+        '[ -n "$S" ] && [ -f "$(dirname "$S")/build.log" ] && { echo "$(dirname "$S")/build.log"; exit 0; }; '
         f"if {_MOUNT_CHECKS}; then "
         f"for d in {_ROM_DISK_DEVICES} /dev/sdb; do "
         f'if [ -b "$d" ]; then mkdir -p {_ROM_MOUNT}; sudo mount -o discard,defaults,noatime,nofail "$d" {_ROM_MOUNT} 2>/dev/null || true; '
         'break; fi; done; fi; '
-        f"S=$(ls -t {STATUS_PATHS} 2>/dev/null | head -n 1); "
-        '[ -n "$S" ] && [ -f "$(dirname "$S")/build.log" ] && { echo "$(dirname "$S")/build.log"; exit 0; }; '
         f"ls -t {LOG_PATHS} /mnt/*/build.log* /mnt/*/logs/*.log /mnt/*/*/logs/*.log /tmp/build_failed_*.log 2>/dev/null | head -n 1"
     )
     res = vm_exec(vm, script, check=False, timeout=25)
@@ -200,14 +217,13 @@ def list_available_build_logs(vm: dict) -> list[dict]:
     )
     previous_rom_log = shlex.quote(f"{BUILD_MOUNTS['rom']}/build.log.prev")
     script = (
-        f"if {_MOUNT_CHECKS}; then "
-        f"for d in {_ROM_DISK_DEVICES} /dev/sdb; do "
-        f'if [ -b "$d" ]; then mkdir -p {_ROM_MOUNT}; sudo mount -o discard,defaults,noatime,nofail "$d" {_ROM_MOUNT} 2>/dev/null || true; '
-        'break; fi; done; fi; '
+        '{ '
+        'find "$HOME/build" -maxdepth 4 -type f \\( -name "build.log" -o -name "build.log.failed" -o -name "build.log.prev" -o -name "*.log" \\) -printf "%T@|%s|%p\\n" 2>/dev/null; '
         f"for p in {build_log_paths} {previous_rom_log} "
-        '/tmp/build.log /mnt/*/logs/*.log /mnt/*/*/logs/*.log /tmp/build_failed_*.log; do '
+        '/tmp/build.log /mnt/*/build.log* /mnt/*/logs/*.log /mnt/*/*/logs/*.log /tmp/build_failed_*.log; do '
         '[ -f "$p" ] && stat -c "%Y|%s|%n" "$p" 2>/dev/null; '
-        'done | sort -rn -t"|" -k1,1 | awk -F"|" \'!seen[$3]++ {printf "%s|%s|%s\\n", $1, $2, $3}\' | head -n 25'
+        'done; '
+        '} | sort -rn -t"|" -k1,1 | awk -F"|" \'!seen[$3]++ {printf "%d|%s|%s\\n", int($1), $2, $3}\' | head -n 25'
     )
     res = vm_exec(vm, script, check=False, timeout=25)
     logs: list[dict] = []
@@ -357,11 +373,13 @@ def stop_active_build(vm: dict) -> bool:
         return False
     cmd = f"""
 status_file=""
-for st in {STATUS_PATHS}; do
-    if [ -f "$st" ] && grep -q '^BUILD_STATUS: RUNNING' "$st" 2>/dev/null; then
+active_dir=""
+[ -f "$HOME/build/.active_dir" ] && active_dir=$(cat "$HOME/build/.active_dir" 2>/dev/null || true)
+for st in "$active_dir/build.status" "$HOME"/build/*/*/build.status "$HOME"/build/*/build.status {STATUS_PATHS}; do
+    [ -n "$st" ] && [ -f "$st" ] && grep -q '^BUILD_STATUS: RUNNING' "$st" 2>/dev/null && {{
         status_file="$st"
         break
-    fi
+    }}
 done
 if [ -z "$status_file" ]; then
     echo BUILD_NOT_RUNNING

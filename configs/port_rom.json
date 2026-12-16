@@ -2,7 +2,7 @@
   "_defaults": {
     "default_variant": "userdebug",
     "disk_mount": "/mnt/port_rom",
-    "disk_name": "gcp-general-disk"
+    "disk_name": "gcp-port-rom-disk"
   },
   "oxygenos": {
     "name": "OxygenOS (OOS A16)",

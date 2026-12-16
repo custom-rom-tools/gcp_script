@@ -84,13 +84,24 @@ def pull_one_artifact(vm: dict, remote_path: str, local_dir: Path, label: str = 
     return False
 
 
+def _local_log_filename(remote_path: str) -> str:
+    """Derive a clean, collision-free local filename from a VM log path under ~/build."""
+    p = Path(remote_path)
+    name = p.name
+    if "/build/" in remote_path:
+        tail = remote_path.split("/build/", 1)[1].strip("/")
+        parts = [seg for seg in tail.split("/") if seg and seg != "archive"]
+        if len(parts) >= 2:
+            prefix = "_".join(parts[:-1])
+            return f"{prefix}_{parts[-1]}"
+    parent_tag = p.parent.name or "vm"
+    return name if name.startswith("build_") else f"{parent_tag}_{name}"
+
+
 def download_single_log(vm: dict, remote_path: str, local_dir: Path | None = None) -> bool:
     local_dir = local_dir or REPO_ROOT / "downloads" / "logs"
     local_dir.mkdir(parents=True, exist_ok=True)
-    name = Path(remote_path).name
-    parent_tag = Path(remote_path).parent.name or "vm"
-    local_name = name if name.startswith("build_") else f"{parent_tag}_{name}"
-    local_dest = local_dir / local_name
+    local_dest = local_dir / _local_log_filename(remote_path)
     print(f">>> Downloading {remote_path} -> {local_dest}...")
     res = vm_pull(vm, [remote_path], str(local_dest))
     if res.returncode == 0 and local_dest.is_file():
@@ -113,7 +124,13 @@ def download_log_smart(vm: dict, remote_path: str = "", local_dir: Path | None =
         )
         res = vm_exec(
             vm,
-            f"ls -t {log_paths} /tmp/build.log 2>/dev/null | head -n 1",
+            (
+                'ACTIVE_DIR=""; [ -f "$HOME/build/.active_dir" ] && ACTIVE_DIR=$(cat "$HOME/build/.active_dir" 2>/dev/null || true); '
+                'for p in "$ACTIVE_DIR/build.log.failed" "$ACTIVE_DIR/build.log"; do [ -s "$p" ] && echo "$p" && exit 0; done; '
+                'HOME_LOG=$(find "$HOME/build" -maxdepth 4 -type f \\( -name "build.log.failed" -o -name "build.log" \\) -printf "%T@ %p\\n" 2>/dev/null | sort -rn | head -n 1 | cut -d" " -f2-); '
+                '[ -n "$HOME_LOG" ] && echo "$HOME_LOG" && exit 0; '
+                f"ls -t {log_paths} /tmp/build.log 2>/dev/null | head -n 1"
+            ),
             check=False, timeout=15,
         )
         target_remote = (res.stdout or "").strip()
@@ -137,15 +154,15 @@ def download_log_smart(vm: dict, remote_path: str = "", local_dir: Path | None =
     return False
 
 
-def auto_download_failed_log(vm: dict, mount_point: str) -> Path | None:
+def auto_download_failed_log(vm: dict, log_dir_or_mount: str) -> Path | None:
     """Pull a failed build log locally in the background."""
     if not is_vm_running(vm):
         return None
     local_dir = REPO_ROOT / "downloads" / "logs"
     local_dir.mkdir(parents=True, exist_ok=True)
     remote_check = (
-        f"for p in {shlex.quote(mount_point + '/build.log.failed')} "
-        f"{shlex.quote(mount_point + '/build.log')}; do "
+        f"for p in {shlex.quote(log_dir_or_mount.rstrip('/') + '/build.log.failed')} "
+        f"{shlex.quote(log_dir_or_mount.rstrip('/') + '/build.log')}; do "
         '[ -s "$p" ] && echo "$p" && break; done'
     )
     res = vm_exec(vm, remote_check, check=False, timeout=15)

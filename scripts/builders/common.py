@@ -470,14 +470,22 @@ def archive_failure_log(
     version: str,
     work_dir: Path | None = None,
 ) -> Path | None:
-    """Preserve failure logs before disk wipe."""
+    """Preserve failure logs on the boot disk under ~/build/... before disk wipe."""
     ts = time.strftime("%Y%m%d_%H%M%S")
     mount_path = Path(disk_mount)
-    logs_dir = mount_path / "logs" if mount_path.is_dir() else Path("/tmp/logs")
+    env_dir = os.environ.get("GCP_BUILD_LOG_DIR", "").strip()
+    if env_dir:
+        logs_dir = Path(env_dir) / "archive"
+    else:
+        logs_dir = Path.home() / "build" / "rom" / f"{rom_key}_a{version}" / "archive"
     logs_dir.mkdir(parents=True, exist_ok=True)
     dest_log = logs_dir / f"build_failed_{rom_key}_a{version}_{ts}.log"
 
-    candidate_logs = [mount_path / "build.log", Path("/tmp/build.log")]
+    candidate_logs: list[Path] = []
+    env_log = os.environ.get("GCP_BUILD_LOG", "").strip()
+    if env_log:
+        candidate_logs.append(Path(env_log))
+    candidate_logs.extend([mount_path / "build.log", Path("/tmp/build.log")])
     if work_dir:
         candidate_logs.extend([work_dir / "out" / "error.log", work_dir / "build.log"])
 

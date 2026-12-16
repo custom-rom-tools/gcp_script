@@ -438,8 +438,8 @@ def start_vm(vm: dict) -> bool:
             return False
 
     print("\n>>> Step 2/3: Inspecting Attached Secondary Disks...")
-    attached = get_attached_disk_names(vm)
-    secondary = [d for d in attached if d not in (vm["instance"], "gcp-boot-ccache-disk")]
+    from cli.infra.disk import secondary_disks
+    secondary = [d["name"] for d in secondary_disks(vm)]
     if secondary:
         print(f" ✔ Attached secondary disk(s): {', '.join(secondary)}")
     else:
@@ -774,10 +774,16 @@ def create_new_vm(
     img_project = image_project or os_default["project"]
     boot_size = int(boot_cfg["size_gb"])
     boot_type = boot_cfg["type"]
+    desired_boot_name = boot_cfg.get("name") or "gcp-boot-disk"
     gen_size = data_disk_size_gb or int(gen_cfg["size_gb"])
     gen_type = data_disk_type or gen_cfg["type"]
     gen_dev = gen_cfg["device_name"]
     proj_args = [f"--project={target_project}"] if target_project else []
+
+    boot_disk_name = desired_boot_name
+    boot_exists = run_gcloud(["compute", "disks", "describe", boot_disk_name, f"--zone={zone}", *proj_args], check=False)
+    if boot_exists.returncode == 0:
+        boot_disk_name = f"{name}-boot-disk"
 
     if data_disk:
         existing = run_gcloud(["compute", "disks", "describe", data_disk, f"--zone={zone}", *proj_args], check=False)
@@ -791,11 +797,14 @@ def create_new_vm(
                 print(f"\n>>> [ERROR] Failed to create data disk '{data_disk}': {parse_gcloud_error((created.stderr or created.stdout).strip(), zone)}")
                 return None
 
-    print(f"\n>>> Creating VM '{name}' ({img_family}) in {zone} with {boot_size}GB {boot_type} boot disk...")
+    print(f"\n>>> Creating VM '{name}' ({img_family}) in {zone} with {boot_size}GB {boot_type} boot disk '{boot_disk_name}'...")
+    boot_disk_spec = (
+        f"name={boot_disk_name},device-name={boot_disk_name},boot=yes,auto-delete=yes,"
+        f"size={boot_size}GB,type={boot_type},image-family={img_family},image-project={img_project}"
+    )
     create_args = [
         "compute", "instances", "create", name, f"--zone={zone}", f"--machine-type={machine_type}",
-        f"--boot-disk-size={boot_size}GB", f"--boot-disk-type={boot_type}",
-        f"--image-family={img_family}", f"--image-project={img_project}",
+        f"--create-disk={boot_disk_spec}",
         "--metadata=enable-oslogin=TRUE", "--scopes=cloud-platform", "--tags=rom-builder", "--quiet", *proj_args,
     ]
     if data_disk:

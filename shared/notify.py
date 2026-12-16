@@ -1140,16 +1140,47 @@ def _clean_links(raw_links: list[str] | None) -> list[str]:
     return [_LINK_PREFIX_RE.sub("", line.strip()) for line in raw_links if line and line.strip()]
 
 
-def _find_latest_build_log(work_dir: str = "") -> Path | None:
-    """Return most recently modified non-empty build log across workspace and mount candidates."""
-    candidates: list[Path] = []
+def _discover_log_paths(*, include_failed: bool = False, work_dir: str = "") -> list[Path]:
+    """Return existing build log paths ordered cleanly from env / ~/build / legacy mounts."""
+    raw_candidates: list[Path] = []
+    env_log = os.environ.get("GCP_BUILD_LOG", "").strip()
+    if env_log:
+        raw_candidates.append(Path(env_log))
+    env_dir = os.environ.get("GCP_BUILD_LOG_DIR", "").strip()
+    if env_dir:
+        ed = Path(env_dir)
+        if include_failed:
+            raw_candidates.append(ed / "build.log.failed")
+        raw_candidates.append(ed / "build.log")
+
+    build_root = Path.home() / "build"
+    if build_root.is_dir():
+        active_file = build_root / ".active_dir"
+        if active_file.is_file():
+            try:
+                ad = Path(active_file.read_text(encoding="utf-8", errors="ignore").strip())
+                if include_failed:
+                    raw_candidates.append(ad / "build.log.failed")
+                raw_candidates.append(ad / "build.log")
+            except OSError:
+                pass
+        patterns = ("build.log.failed", "build.log") if include_failed else ("build.log",)
+        for pat in patterns:
+            try:
+                raw_candidates.extend(build_root.rglob(pat))
+            except OSError:
+                pass
+
     if work_dir:
         wp = Path(work_dir)
-        candidates.extend((wp / "build.log", wp.parent / "build.log"))
-    candidates.extend(Path(p) for p in _LOG_CANDIDATES)
+        raw_candidates.extend((wp / "build.log", wp.parent / "build.log"))
+
+    legacy = _LOG_CANDIDATES if include_failed else _ACTIVE_LOG_CANDIDATES
+    raw_candidates.extend(Path(p) for p in legacy)
+
     seen: set[Path] = set()
     existing: list[Path] = []
-    for p in candidates:
+    for p in raw_candidates:
         try:
             rp = p.resolve() if p.exists() else p
         except OSError:
@@ -1158,11 +1189,16 @@ def _find_latest_build_log(work_dir: str = "") -> Path | None:
             continue
         seen.add(rp)
         if p.is_file():
-            try:
-                if p.stat().st_size > 0:
-                    existing.append(p)
-            except OSError:
-                pass
+            existing.append(p)
+    return existing
+
+
+def _find_latest_build_log(work_dir: str = "") -> Path | None:
+    """Return most recently modified non-empty build log across ~/build, workspace, and mounts."""
+    existing = [
+        p for p in _discover_log_paths(include_failed=True, work_dir=work_dir)
+        if p.stat().st_size > 0
+    ]
     return max(existing, key=lambda p: p.stat().st_mtime) if existing else None
 
 
@@ -1227,7 +1263,7 @@ def _parse_log_snapshot(log_path: Path | None = None) -> dict:
     """Extract latest stage key, label, subphase, percent, and task count from build log."""
     path = log_path
     if path is None:
-        existing = [Path(p) for p in _ACTIVE_LOG_CANDIDATES if Path(p).is_file() and Path(p).stat().st_size > 0]
+        existing = [p for p in _discover_log_paths(include_failed=False) if p.stat().st_size > 0]
         if not existing:
             return {"stage_key": "init", "stage": "Preparing Build", "subphase": "", "pct": None, "tasks": ""}
         path = max(existing, key=lambda p: p.stat().st_mtime)
@@ -1813,13 +1849,11 @@ class BuildProgressReporter:
         self._pipeline_keys = [k for k, _ in _stage_pipeline_for(self._build_type, target_desc)]
         self._event_cursor: int = 0
         self._initial_offsets: dict[str, int] = {}
-        for p in _ACTIVE_LOG_CANDIDATES:
-            pp = Path(p)
-            if pp.is_file():
-                try:
-                    self._initial_offsets[str(pp)] = pp.stat().st_size
-                except OSError:
-                    pass
+        for pp in _discover_log_paths(include_failed=False):
+            try:
+                self._initial_offsets[str(pp)] = pp.stat().st_size
+            except OSError:
+                pass
         self._log_path: Path | None = None
         self._log_offset: int = 0
         self._cur_pct: float | int | None = None
@@ -1886,10 +1920,14 @@ class BuildProgressReporter:
             self._record_stage_transition(mapped_key, ev_ts, ev_label)
 
     def _poll_log_incremental(self, now: float) -> None:
-        existing = [Path(p) for p in _ACTIVE_LOG_CANDIDATES if Path(p).is_file() and Path(p).stat().st_size > 0]
-        if not existing:
-            return
-        newest = max(existing, key=lambda p: p.stat().st_mtime)
+        env_log = os.environ.get("GCP_BUILD_LOG", "").strip()
+        if env_log and Path(env_log).is_file() and Path(env_log).stat().st_size > 0:
+            newest = Path(env_log)
+        else:
+            existing = [p for p in _discover_log_paths(include_failed=False) if p.stat().st_size > 0]
+            if not existing:
+                return
+            newest = max(existing, key=lambda p: p.stat().st_mtime)
         try:
             size = newest.stat().st_size
             if self._log_path != newest:

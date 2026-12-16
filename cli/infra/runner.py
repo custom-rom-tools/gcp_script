@@ -16,7 +16,14 @@ from pathlib import Path
 from typing import Callable
 from uuid import uuid4
 
-from cli.infra.disk import MOUNT_POINTS, ensure_disk_attached, resolve_build_disk
+from cli.infra.disk import (
+    MOUNT_POINTS,
+    candidate_build_disks,
+    ensure_disk_attached,
+    format_disk_gcp,
+    inspect_disks_on_vm,
+    resolve_build_disk,
+)
 from cli.infra.gcloud import REPO_ROOT
 from cli.infra.link import BUILD_RESULT_FILE, cache_upload_links, publish_upload_links, read_build_result
 from cli.infra.ssh import VM_SHUTDOWN_STATES, get_vm_state, is_mac_screen_locked, reset_ssh_control_sockets, vm_exec, vm_exec_tty, vm_push, wait_for_ssh_reconnect, wait_while_mac_locked
@@ -191,17 +198,26 @@ if [ -z "$active" ] && ! tmux has-session -t rom-build 2>/dev/null; then
 fi
 if [ -n "$active" ] || [ -e /run/gcp-build-active ] || tmux has-session -t rom-build 2>/dev/null; then
     echo BUILD_ALREADY_RUNNING
-    for tf in __TARGET_FILES__; do
-        [ -f "$tf" ] && echo "TARGET:$(cat "$tf" 2>/dev/null)" && break
-    done
+    ACTIVE_LOG_DIR=$(cat "$HOME/build/.active_dir" 2>/dev/null || true)
+    if [ -n "$ACTIVE_LOG_DIR" ] && [ -f "$ACTIVE_LOG_DIR/.gcp_build_target" ]; then
+        echo "TARGET:$(cat "$ACTIVE_LOG_DIR/.gcp_build_target" 2>/dev/null)"
+    else
+        for tf in "$HOME"/build/*/*/.gcp_build_target "$HOME"/build/*/.gcp_build_target __TARGET_FILES__; do
+            [ -f "$tf" ] && echo "TARGET:$(cat "$tf" 2>/dev/null)" && break
+        done
+    fi
     [ -e /run/gcp-build-active ] && echo "MARKER:/run/gcp-build-active"
     tmux has-session -t rom-build 2>/dev/null && echo "TMUX:rom-build"
     printf '%s\n' "$active" | while IFS= read -r line; do
         [ -n "${line// }" ] && echo "PROC:$line"
     done
-    for f in __STATUS_FILES__; do
-        [ -f "$f" ] && echo "STATUS:$f: $(cat "$f" 2>/dev/null)"
-    done
+    if [ -n "$ACTIVE_LOG_DIR" ] && [ -f "$ACTIVE_LOG_DIR/build.status" ]; then
+        echo "STATUS:$ACTIVE_LOG_DIR/build.status: $(cat "$ACTIVE_LOG_DIR/build.status" 2>/dev/null)"
+    else
+        for f in "$HOME"/build/*/*/build.status "$HOME"/build/*/build.status __STATUS_FILES__; do
+            [ -f "$f" ] && echo "STATUS:$f: $(cat "$f" 2>/dev/null)"
+        done
+    fi
 else
     echo BUILD_SLOT_FREE
 fi
@@ -405,16 +421,44 @@ def _clean_workspace_shell(mount_point: str) -> str:
     )
 
 
+def _build_log_subpath(
+    target_type: str,
+    name: str = "",
+    version: str = "",
+    *,
+    is_reupload: bool = False,
+) -> str:
+    """Return safe relative subfolder under ~/build for logs & build status."""
+    def _clean_part(raw: str) -> str:
+        return re.sub(r"[^a-zA-Z0-9._-]+", "_", (raw or "").strip()).strip("_") or "default"
+
+    if is_reupload:
+        return "reupload"
+    t_part = _clean_part((target_type or "rom").lower().replace("-", "_"))
+    n_low = (name or "").strip().lower()
+    if n_low == "all" or "," in n_low:
+        base = "batch"
+    else:
+        base = _clean_part(n_low)
+    v_part = _clean_part(str(version)) if version else ""
+    folder = f"{base}_a{v_part}" if v_part else base
+    return f"{t_part}/{folder}"
+
+
 def _runner_script(command: str, branch: str, mount_point: str, variant: str,
                    sf_upload: bool, gofile_upload: bool, auto_shutdown: bool,
                    build_label: str, win_label: str, device: str,
                    target_label: str = "", detail_label: str = "", target_id: str = "", run_id: str = "",
+                   log_subpath: str = "misc",
                    *, is_reupload: bool = False, clean_workspace: bool = False) -> str:
     net_setup = net_speed_setup_cmd()
     q_mp = shlex.quote(mount_point)
-    q_status = shlex.quote(f"{mount_point}/build.status")
-    q_log = shlex.quote(f"{mount_point}/build.log")
     q_target = shlex.quote(f"{mount_point}/.gcp_build_target")
+    safe_log_sub = "/".join(p for p in log_subpath.strip("/").split("/") if p and p not in (".", "..")) or "misc"
+    log_dir_expr = f"$HOME/build/{safe_log_sub}"
+    q_status_expr = f'"{log_dir_expr}/build.status"'
+    q_log_expr = f'"{log_dir_expr}/build.log"'
+    q_log_target_expr = f'"{log_dir_expr}/.gcp_build_target"'
     marker = f"{target_id}|{target_label}" if target_id else (target_label or branch)
     op_lower = "re-upload" if is_reupload else "build"
     op_cap = "Re-upload" if is_reupload else "Build"
@@ -436,6 +480,7 @@ fi"""
     )
 
     target_marker_block = "" if is_reupload else (
+        f"echo {shlex.quote(marker)} > {q_log_target_expr} 2>/dev/null || true\n"
         f"echo {shlex.quote(marker)} | sudo tee {q_target} >/dev/null 2>&1 || true\n"
         f"sudo chown $(id -u):$(id -g) {q_target} 2>/dev/null || true"
     )
@@ -459,6 +504,12 @@ export DEVICE={shlex.quote(device)}
 export PYTHONPATH="$HOME/.gcp_farm:$HOME/.gcp_farm/scripts:/tmp:/tmp/scripts:${{PYTHONPATH:-}}"
 export GCP_BUILD_RUN_ID={shlex.quote(run_id)}
 export GCP_BUILD_UPLOAD_LOG="/tmp/gcp-build-uploads-$GCP_BUILD_RUN_ID.log"
+export GCP_BUILD_LOG_DIR="{log_dir_expr}"
+export GCP_BUILD_LOG={q_log_expr}
+mkdir -p "$HOME/build" "$GCP_BUILD_LOG_DIR/archive"
+echo "$GCP_BUILD_LOG_DIR" > "$HOME/build/.active_dir"
+# Keep the 15 most recent archived logs under ~/build so boot disk stays healthy.
+ls -t "$HOME"/build/*/*/archive/*.log "$HOME"/build/*/archive/*.log 2>/dev/null | tail -n +16 | xargs -r rm -f 2>/dev/null || true
 rm -f "$GCP_BUILD_UPLOAD_LOG" "$GCP_BUILD_UPLOAD_LOG.synced" {BUILD_RESULT_FILE}
 {net_setup}
 {ccache_block}
@@ -482,8 +533,8 @@ for _b in recovery kernel linux port_rom; do
         sudo mkdir -p {q_mp}/$_b && sudo ln -sfn {q_mp}/$_b "/mnt/$_b"
     fi
 done
-echo "BUILD_STATUS: RUNNING ($BUILD_VARIANT) - $(date)" | sudo tee {q_status} >/dev/null 2>&1 || true
-sudo chown $(id -u):$(id -g) {q_status} {q_mp}/.last_mount 2>/dev/null || true
+echo "BUILD_STATUS: RUNNING ($BUILD_VARIANT) - $(date)" > {q_status_expr}
+sudo chown $(id -u):$(id -g) {q_mp}/.last_mount 2>/dev/null || true
 
 {swap_block}
 
@@ -501,22 +552,21 @@ if [ -s ~/.gcp_farm/scripts/build.py ]; then
     cp -r ~/.gcp_farm/shared/* /tmp/shared/ 2>/dev/null || true
     BUILD_EXIT=0
 else
-    echo ">>> [ERROR] Remote build engine ~/.gcp_farm/scripts/build.py is missing" | tee {q_log}
+    echo ">>> [ERROR] Remote build engine ~/.gcp_farm/scripts/build.py is missing" | tee {q_log_expr}
     BUILD_EXIT=1
 fi
 
 if [ "$BUILD_EXIT" -eq 0 ]; then
-    if [ -f {q_log} ]; then
-        mkdir -p {q_mp}/logs 2>/dev/null || true
-        cp -f {q_log} {q_mp}/build.log.prev 2>/dev/null || true
-        cp -f {q_log} "{q_mp}/logs/build_$(date +%Y%m%d_%H%M%S).log" 2>/dev/null || true
+    if [ -f {q_log_expr} ]; then
+        cp -f {q_log_expr} "$GCP_BUILD_LOG_DIR/build.log.prev" 2>/dev/null || true
+        cp -f {q_log_expr} "$GCP_BUILD_LOG_DIR/archive/build_$(date +%Y%m%d_%H%M%S).log" 2>/dev/null || true
     fi
     if command -v script >/dev/null 2>&1; then
-        script -qefc "stdbuf -oL -eL python3 $BUILD_SCRIPT_TMP {command}" {q_log}
+        script -qefc "stdbuf -oL -eL python3 $BUILD_SCRIPT_TMP {command}" {q_log_expr}
         BUILD_EXIT=$?
     else
         set -o pipefail
-        stdbuf -oL -eL python3 "$BUILD_SCRIPT_TMP" {command} 2>&1 | tee {q_log}
+        stdbuf -oL -eL python3 "$BUILD_SCRIPT_TMP" {command} 2>&1 | tee {q_log_expr}
         BUILD_EXIT=$?
     fi
 fi
@@ -525,8 +575,7 @@ if [ "$BUILD_EXIT" -eq 130 ] || [ "$BUILD_EXIT" -eq 143 ] || [ -e /run/gcp-build
     tmux set-option -t rom-build @build_icon "⏹" 2>/dev/null || true
     tmux set-option -t rom-build status-left "#[bg=colour214,fg=colour232,bold] ⏹ {build_label} #[bg=colour238,fg=colour255,bold] {detail_label} #{{?pane_in_mode,#[bg=colour214#,fg=colour232#,bold] ⏸ PAUSED (Enter/q=Live) ,}}#[bg=colour235] " 2>/dev/null || true
     GCP_META_STATUS="CANCELLED ($BUILD_VARIANT) - $(date '+%Y-%m-%d %I:%M:%S %p %Z')"
-    echo "BUILD_STATUS: $GCP_META_STATUS" | sudo tee {q_status} >/dev/null 2>&1 || true
-    [ -f "$HOME/.upload_links.log" ] && sudo cp -f "$HOME/.upload_links.log" "{mount_point}/.upload_links.log" 2>/dev/null || true
+    echo "BUILD_STATUS: $GCP_META_STATUS" > {q_status_expr}
     echo -e '\\n\\033[1;33m============================================================\\033[0m'
     echo -e '\\033[1;33m [CANCELLED] {op_cap} was stopped before completion.\\033[0m'
     echo -e '\\033[1;33m============================================================\\033[0m'
@@ -534,8 +583,7 @@ elif [ "$BUILD_EXIT" -eq 0 ]; then
     tmux set-option -t rom-build @build_icon "✓" 2>/dev/null || true
     tmux set-option -t rom-build status-left "#[bg=colour82,fg=colour232,bold] ✓ {build_label} #[bg=colour238,fg=colour255,bold] {detail_label} #{{?pane_in_mode,#[bg=colour214#,fg=colour232#,bold] ⏸ PAUSED (Enter/q=Live) ,}}#[bg=colour235] " 2>/dev/null || true
     GCP_META_STATUS="SUCCESS ($BUILD_VARIANT) - $(date '+%Y-%m-%d %I:%M:%S %p %Z')"
-    echo "BUILD_STATUS: $GCP_META_STATUS" | sudo tee {q_status} >/dev/null 2>&1 || true
-    [ -f "$HOME/.upload_links.log" ] && sudo cp -f "$HOME/.upload_links.log" "{mount_point}/.upload_links.log" 2>/dev/null || true
+    echo "BUILD_STATUS: $GCP_META_STATUS" > {q_status_expr}
     echo -e '\\n\\033[1;32m============================================================\\033[0m'
     echo -e '\\033[1;32m [SUCCESS] {op_cap} completed successfully!\\033[0m'
     echo -e '\\033[1;32m============================================================\\033[0m'
@@ -543,24 +591,22 @@ else
     tmux set-option -t rom-build @build_icon "✗" 2>/dev/null || true
     tmux set-option -t rom-build status-left "#[bg=colour196,fg=colour255,bold] ✗ {build_label} #[bg=colour238,fg=colour255,bold] {detail_label} #{{?pane_in_mode,#[bg=colour214#,fg=colour232#,bold] ⏸ PAUSED (Enter/q=Live) ,}}#[bg=colour235] " 2>/dev/null || true
     GCP_META_STATUS="FAILED (Exit Code $BUILD_EXIT) - $(date '+%Y-%m-%d %I:%M:%S %p %Z')"
-    echo "BUILD_STATUS: $GCP_META_STATUS" | sudo tee {q_status} >/dev/null 2>&1 || true
-    mkdir -p {q_mp}/logs 2>/dev/null || true
-    FAIL_LOG="{q_mp}/logs/build_failed_$(date +%Y%m%d_%H%M%S).log"
-    cp -f {q_log} "{q_mp}/build.log.failed" 2>/dev/null || true
-    cp -f {q_log} "$FAIL_LOG" 2>/dev/null || true
-    echo "FAILED_LOG: {mount_point}/build.log.failed" | sudo tee -a {q_status} >/dev/null 2>&1 || true
-    echo "FAILED_ARCHIVE: $FAIL_LOG" | sudo tee -a {q_status} >/dev/null 2>&1 || true
-    [ -f "$HOME/.upload_links.log" ] && sudo cp -f "$HOME/.upload_links.log" "{mount_point}/.upload_links.log" 2>/dev/null || true
+    echo "BUILD_STATUS: $GCP_META_STATUS" > {q_status_expr}
+    FAIL_LOG="$GCP_BUILD_LOG_DIR/archive/build_failed_$(date +%Y%m%d_%H%M%S).log"
+    cp -f {q_log_expr} "$GCP_BUILD_LOG_DIR/build.log.failed" 2>/dev/null || true
+    cp -f {q_log_expr} "$FAIL_LOG" 2>/dev/null || true
+    echo "FAILED_LOG: $GCP_BUILD_LOG_DIR/build.log.failed" >> {q_status_expr}
+    echo "FAILED_ARCHIVE: $FAIL_LOG" >> {q_status_expr}
     echo -e '\\n\\033[1;31m============================================================\\033[0m'
     echo -e "\\033[1;31m [ERROR] {op_cap} stopped or failed with exit code $BUILD_EXIT!\\033[0m"
     echo -e '\\033[1;31m============================================================\\033[0m'
-    echo "Full {op_lower} output is saved at: {mount_point}/build.log"
-    echo "A permanent failure copy is saved at: {mount_point}/build.log.failed"
+    echo "Full {op_lower} output is saved at: $GCP_BUILD_LOG_DIR/build.log"
+    echo "A permanent failure copy is saved at: $GCP_BUILD_LOG_DIR/build.log.failed"
     echo "Historical failure archive is saved at: $FAIL_LOG"
 fi
 
 GCP_LINKS_PENDING=false
-BUILD_EXIT="$BUILD_EXIT" GCP_META_STATUS="$GCP_META_STATUS" GCP_BUILD_LOG={q_log} python3 - <<'EOF_META' 2>/dev/null || GCP_LINKS_PENDING=true
+BUILD_EXIT="$BUILD_EXIT" GCP_META_STATUS="$GCP_META_STATUS" python3 - <<'EOF_META' 2>/dev/null || GCP_LINKS_PENDING=true
 import json
 import os
 from collections import deque
@@ -673,8 +719,10 @@ exec bash
 """
 
 
-def _watch_failed_build_log(vm: dict, mount_point: str) -> None:
-    status_file = shlex.quote(f"{mount_point}/build.status")
+def _watch_failed_build_log(vm: dict, log_dir: str) -> None:
+    safe_dir = "/".join(p for p in log_dir.strip("/").split("/") if p and p not in (".", "..")) or "misc"
+    status_expr = f'"$HOME/build/{safe_dir}/build.status"'
+    log_dir_expr = f'"$HOME/build/{safe_dir}"'
     deadline = time.monotonic() + 36 * 60 * 60
     saw_running = False
     while time.monotonic() < deadline:
@@ -683,12 +731,13 @@ def _watch_failed_build_log(vm: dict, mount_point: str) -> None:
             state, _ = get_vm_state(vm)
             if state in VM_SHUTDOWN_STATES:
                 return
-            status = (vm_exec(vm, f"cat {status_file} 2>/dev/null || true", check=False, timeout=10).stdout or "").upper()
+            status = (vm_exec(vm, f"cat {status_expr} 2>/dev/null || true", check=False, timeout=10).stdout or "").upper()
             if "BUILD_STATUS: RUNNING" in status:
                 saw_running = True
             elif saw_running and "BUILD_STATUS: FAILED" in status:
                 from cli.infra.download import auto_download_failed_log
-                auto_download_failed_log(vm, mount_point)
+                resolved_dir = (vm_exec(vm, f"printf '%s' {log_dir_expr}", check=False, timeout=10).stdout or "").strip()
+                auto_download_failed_log(vm, resolved_dir or f"build/{safe_dir}")
                 return
             elif saw_running and ("BUILD_STATUS: SUCCESS" in status or "CANCELLED" in status):
                 return
@@ -763,6 +812,8 @@ def _is_same_build_source(
         return True
     if t_name and t_name in p_clean and (not t_ver or t_ver in p_clean or t_type in ("recovery", "linux", "port_rom", "port-rom")):
         return True
+    if p_type and t_type and p_type == t_type == "rom" and p_name and t_name and t_name not in ("all",) and "," not in t_name and p_name != t_name:
+        return False
     if disk_mode not in ("general", "shared-recovery"):
         if not p_id or any(k in p_clean for k in (t_type, t_name, f"aosp-{t_ver}", f"rom a{t_ver}")):
             return True
@@ -787,10 +838,10 @@ def _check_existing_disk_data(
     target_name: str,
     version: str,
     disk_mode: str,
-) -> tuple[bool, bool]:
-    """Check if disk has data from another target; returns (proceed, clean_requested)."""
+) -> tuple[bool, bool, bool]:
+    """Check if disk has data from another target; returns (proceed, clean_requested, full_format)."""
     if not sys.stdin.isatty():
-        return True, False
+        return True, False, False
     py_code = (
         f"import os, json, shutil\nmp = {repr(mount_point)}\nprev = ''\n"
         "tf = os.path.join(mp, '.gcp_build_target')\n"
@@ -799,7 +850,8 @@ def _check_existing_disk_data(
         "try:\n  u = shutil.disk_usage(mp); used = f'{u.used/(1024**3):.1f}G / {u.total/(1024**3):.1f}G (Free: {u.free/(1024**3):.1f}G)'\nexcept Exception: pass\n"
         "ign = {'lost+found', '.gcp_build_target', 'swapfile', 'build.log', 'build.status', '.last_mount', '.upload_links.log'}\n"
         "try: dirs = [e for e in sorted(os.listdir(mp)) if e not in ign]\nexcept Exception: dirs = []\n"
-        "print(json.dumps({'prev': prev, 'used': used, 'dirs': dirs}))\n"
+        "has_swap = os.path.isfile(os.path.join(mp, 'swapfile'))\n"
+        "print(json.dumps({'prev': prev, 'used': used, 'dirs': dirs, 'has_swap': has_swap}))\n"
     )
     b64 = base64.b64encode(py_code.encode()).decode()
     out = (vm_exec(vm, f"printf '%s' '{b64}' | base64 -d | python3 -", check=False, timeout=30).stdout or "").strip()
@@ -810,7 +862,7 @@ def _check_existing_disk_data(
 
     dir_list: list[str] = data.get("dirs", [])
     if not dir_list:
-        return True, False
+        return True, False, False
     prev_clean = str(data.get("prev", "")).strip()
     prev_id = prev_clean.split("|")[0].strip().lower() if "|" in prev_clean else prev_clean.lower()
     if _is_same_build_source(
@@ -818,7 +870,7 @@ def _check_existing_disk_data(
         version=version, target_work_folder=_target_work_folder(target_type, target_name, version),
         dir_list=dir_list, mount_point=mount_point, disk_mode=disk_mode,
     ):
-        return True, False
+        return True, False, False
 
     display = target_label or branch
     prev_display = prev_clean.split("|")[1].strip() if "|" in prev_clean else prev_clean
@@ -831,14 +883,22 @@ def _check_existing_disk_data(
         print(f"    Disk Usage      : {data['used']}")
     print(f"    Top Entries     : {' '.join(dir_list[:6])}")
 
+    has_swap = bool(data.get("has_swap"))
+    prompt_msg = (
+        f" Clean previous build folders on '{target_disk}' (keeps swapfile) before starting '{display}'? [y/N, default: N, e=abort]: "
+        if has_swap else
+        f" Format '{target_disk}' cleanly as ext4 (no swapfile found) before starting '{display}'? [y/N, default: N, e=abort]: "
+    )
     try:
-        answer = input(f" Clean previous build folders on '{target_disk}' (keeps swapfile) before starting '{display}'? [y/N, default: N, e=abort]: ").strip().lower()
+        answer = input(prompt_msg).strip().lower()
     except (EOFError, KeyboardInterrupt):
-        return False, False
+        return False, False, False
     if answer in ("e", "q", "quit", "exit"):
         print(">>> Build cancelled; existing workspace contents were kept.")
-        return False, False
-    return True, answer in ("y", "yes")
+        return False, False, False
+    if answer in ("y", "yes"):
+        return (True, True, False) if has_swap else (True, False, True)
+    return True, False, False
 
 
 def _resolve_reupload_disk(vm: dict, artifact_path: str) -> tuple[str, dict]:
@@ -857,6 +917,233 @@ def _resolve_reupload_disk(vm: dict, artifact_path: str) -> tuple[str, dict]:
             target_type = kind
             break
     return target_type, resolve_build_disk(vm, target_type)
+
+
+def _snap_has_target_source(
+    snap: dict,
+    *,
+    target_type: str,
+    target_name: str,
+    version: str,
+    target_work_folder: str,
+    mount_point: str,
+    disk_mode: str,
+) -> bool:
+    t_type = (target_type or "").lower()
+    t_low = (target_name or "").lower()
+    t_ver = str(version or "").lower()
+    if t_low == "all" or "," in t_low:
+        return False
+    dirs = snap.get("dirs") or []
+    work_dirs = snap.get("work_dirs") or {}
+    if target_work_folder:
+        wf_info = work_dirs.get(target_work_folder)
+        if wf_info and (wf_info.get("has_repo") or int(wf_info.get("entries") or 0) > 0):
+            return True
+    prev_clean = str(snap.get("prev") or "").strip()
+    prev_id = prev_clean.split("|")[0].strip().lower() if "|" in prev_clean else prev_clean.lower()
+    tid_prefix = f"{t_type}:{t_low}" if t_low else t_type
+    if prev_id and (prev_id == tid_prefix or prev_id.startswith(f"{tid_prefix}:")):
+        return True
+    if t_type == "kernel" and "src" in dirs and work_dirs.get("src", {}).get("entries", 0) > 0:
+        return True
+    if t_type == "recovery" and ".repo" in dirs and (not prev_id or prev_id.startswith(f"{t_type}:{t_low}")):
+        return True
+    return False
+
+
+def _format_disk_summary_line(idx: int, snap: dict, sizes_gb: dict[str, int]) -> str:
+    disk = snap["disk"]
+    usage = snap.get("used_str") or (
+        f"unformatted ({sizes_gb.get(disk, 0)}G)" if not snap.get("has_fs") else f"{sizes_gb.get(disk, 0)}G"
+    )
+    dirs = snap.get("dirs") or []
+    if not dirs:
+        action_note = "empty"
+        contents = "(empty)"
+    else:
+        has_swap = bool(snap.get("has_swap"))
+        action_note = "swap: yes -> clean folders" if has_swap else "swap: no -> full format"
+        prev = str(snap.get("prev") or "").strip()
+        prev_disp = prev.split("|")[1].strip() if "|" in prev else ""
+        top = " ".join(dirs[:5])
+        contents = f"{top} [{prev_disp}]" if prev_disp else top
+    mnt_note = f" [mounted: {snap['mounted_at']}]" if snap.get("mounted_at") else ""
+    return f"   {idx}) {disk:<17} | {usage} | {action_note} | {contents}{mnt_note}"
+
+
+def _prepare_result_for_disk(
+    cdisk: str,
+    mount_point: str,
+    cmode: str,
+    snap: dict,
+    *,
+    force_prepare: bool = False,
+    keep_existing: bool = False,
+) -> dict:
+    has_data = bool(snap.get("dirs") or [])
+    has_swap = bool(snap.get("has_swap"))
+    if keep_existing or (not has_data and not force_prepare):
+        return {
+            "disk": cdisk, "mount_point": mount_point, "mode": cmode,
+            "clean_workspace": False, "full_format": False, "checked": True,
+        }
+    if has_swap:
+        return {
+            "disk": cdisk, "mount_point": mount_point, "mode": cmode,
+            "clean_workspace": True, "full_format": False, "checked": True,
+        }
+    return {
+        "disk": cdisk, "mount_point": mount_point, "mode": cmode,
+        "clean_workspace": False, "full_format": True, "checked": True,
+    }
+
+
+def _choose_disk_from_candidates(
+    vm: dict,
+    *,
+    cand_info: dict,
+    target_type: str,
+    target_name: str,
+    version: str,
+    target_label: str,
+    branch: str,
+    format_disk: bool,
+    is_reupload: bool,
+    reupload_path: str | None = None,
+) -> dict | None:
+    """Inspect multiple existing disks (e.g. gcp-rom-disk & gcp-general-disk) and pick/prepare one."""
+    mount_point = cand_info["mount_point"]
+    disks = cand_info["disks"]
+    modes = cand_info["modes"]
+    sizes_gb = cand_info.get("sizes_gb") or {}
+
+    rel_path = ""
+    if is_reupload and reupload_path:
+        norm = str(reupload_path).replace("\\", "/")
+        prefix = mount_point.rstrip("/") + "/"
+        rel_path = norm[len(prefix):] if norm.startswith(prefix) else ""
+
+    inspected = inspect_disks_on_vm(vm, disks, check_rel_path=rel_path)
+    if not inspected:
+        return None
+
+    if is_reupload:
+        for snap in inspected:
+            if snap.get("has_rel_path"):
+                return {
+                    "disk": snap["disk"], "mount_point": mount_point,
+                    "mode": modes.get(snap["disk"], "general"),
+                    "clean_workspace": False, "full_format": False, "checked": True,
+                }
+        return None
+
+    wf = _target_work_folder(target_type, target_name, version)
+    display = target_label or branch
+    matching = [
+        snap for snap in inspected
+        if _snap_has_target_source(
+            snap, target_type=target_type, target_name=target_name, version=version,
+            target_work_folder=wf, mount_point=mount_point,
+            disk_mode=modes.get(snap["disk"], "general"),
+        )
+    ]
+
+    if len(matching) == 1:
+        chosen = matching[0]
+        cdisk = chosen["disk"]
+        print(f">>> Found existing '{display}' source ({wf or target_name}/) on '{cdisk}' ({chosen.get('used_str') or 'ready'}).")
+        print(f">>> Selecting '{cdisk}' -> {mount_point} (other disk mounts will be updated if needed).")
+        return _prepare_result_for_disk(
+            cdisk, mount_point, modes.get(cdisk, "general"), chosen,
+            force_prepare=bool(format_disk), keep_existing=not bool(format_disk),
+        )
+
+    if len(matching) >= 2:
+        default_snap = next((s for s in matching if s.get("mounted_at") == mount_point), matching[0])
+        if not sys.stdin.isatty():
+            return _prepare_result_for_disk(
+                default_snap["disk"], mount_point, modes.get(default_snap["disk"], "general"),
+                default_snap, force_prepare=bool(format_disk), keep_existing=not bool(format_disk),
+            )
+        print(f"\n>>> Found existing '{display}' source on multiple disks:")
+        for idx, snap in enumerate(matching, 1):
+            print(_format_disk_summary_line(idx, snap, sizes_gb))
+        def_idx = matching.index(default_snap) + 1
+        try:
+            ans = input(f" Select disk to use [1-{len(matching)}, q=abort, default: {def_idx}]: ").strip().lower() or str(def_idx)
+        except (EOFError, KeyboardInterrupt):
+            return {"cancelled": True}
+        if ans in ("q", "quit", "e", "exit"):
+            return {"cancelled": True}
+        if not ans.isdigit() or not (1 <= int(ans) <= len(matching)):
+            print(">>> Invalid disk selection; cancelling.")
+            return {"cancelled": True}
+        chosen = matching[int(ans) - 1]
+        return _prepare_result_for_disk(
+            chosen["disk"], mount_point, modes.get(chosen["disk"], "general"), chosen,
+            force_prepare=bool(format_disk), keep_existing=not bool(format_disk),
+        )
+
+    # Source was not found on any candidate disk.
+    empty_snaps = [s for s in inspected if not (s.get("dirs") or [])]
+    if not sys.stdin.isatty():
+        chosen = empty_snaps[0] if empty_snaps else inspected[0]
+        return _prepare_result_for_disk(
+            chosen["disk"], mount_point, modes.get(chosen["disk"], "general"),
+            chosen, force_prepare=bool(format_disk), keep_existing=False,
+        )
+
+    src_note = f" ('{wf}/')" if wf else ""
+    print(f"\n>>> Existing source for '{display}'{src_note} was not found on any storage disk:")
+    for idx, snap in enumerate(inspected, 1):
+        print(_format_disk_summary_line(idx, snap, sizes_gb))
+
+    if empty_snaps and not format_disk:
+        def_idx = inspected.index(empty_snaps[0]) + 1
+        prompt_str = (
+            f" Choose disk to use / format [1-{len(inspected)}, 1k-{len(inspected)}k=keep & share, q=abort, default: {def_idx}]: "
+        )
+    else:
+        def_idx = None
+        prompt_str = (
+            f" Choose disk to format [1-{len(inspected)}, 1k-{len(inspected)}k=keep & share, q=abort]: "
+        )
+    try:
+        raw_ans = input(prompt_str).strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        print(">>> Build cancelled.")
+        return {"cancelled": True}
+
+    if not raw_ans and def_idx is not None:
+        raw_ans = str(def_idx)
+    if raw_ans in ("q", "quit", "e", "exit", ""):
+        print(">>> Build cancelled; existing disk contents were kept.")
+        return {"cancelled": True}
+
+    keep_existing = raw_ans.endswith("k")
+    num_part = raw_ans[:-1] if keep_existing else raw_ans
+    if not num_part.isdigit() or not (1 <= int(num_part) <= len(inspected)):
+        print(">>> Invalid selection; build cancelled.")
+        return {"cancelled": True}
+
+    chosen = inspected[int(num_part) - 1]
+    cdisk = chosen["disk"]
+    cmode = modes.get(cdisk, "general")
+    res = _prepare_result_for_disk(
+        cdisk, mount_point, cmode, chosen,
+        force_prepare=bool(format_disk) or not keep_existing,
+        keep_existing=keep_existing,
+    )
+    if res["clean_workspace"]:
+        print(f">>> '{cdisk}' has swapfile: old folders will be cleaned (keeping swapfile).")
+    elif res["full_format"]:
+        print(f">>> '{cdisk}' has no swapfile: disk will be fully formatted (ext4) before building.")
+    elif keep_existing and (chosen.get("dirs") or []):
+        print(f">>> Keeping existing data on '{cdisk}' and sharing storage.")
+    else:
+        print(f">>> Selected empty disk '{cdisk}' -> {mount_point}.")
+    return res
 
 
 def dispatch_build(
@@ -924,7 +1211,7 @@ def dispatch_build(
 
     target_disk, mount_point, disk_mode = resolved["disk"], resolved["mount_point"], resolved["mode"]
 
-    print(f"\n>>> Initializing VM and storage ({target_disk} -> {mount_point})...")
+    print(f"\n>>> Initializing VM and storage ({mount_point})...")
     if not ensure_vm_online(vm):
         print(">>> Error: Could not prepare the VM.")
         return False
@@ -934,6 +1221,44 @@ def dispatch_build(
     if not sync_env_to_vm(vm):
         print(">>> Error: Could not sync the local environment to the VM; refusing to start.")
         return False
+
+    multi_disk_checked = False
+    clean_workspace = False
+    full_format_disk = False
+    target_cat = str(version or "rom") if target_type == "rom" else target_type
+    cand_info = candidate_build_disks(vm, target_cat, include_rom_fallback=is_reupload)
+    if len(cand_info.get("disks", [])) >= 2:
+        if is_reupload and reupload_path and vm_exec(vm, f"test -e {shlex.quote(reupload_path)}", check=False, timeout=15).returncode == 0:
+            # Artifact is already mounted and readable at reupload_path; don't remount under it.
+            multi_disk_checked = True
+        else:
+            choice = _choose_disk_from_candidates(
+                vm,
+                cand_info=cand_info,
+                target_type=target_type,
+                target_name=name,
+                version=str(version),
+                target_label=target_label,
+                branch=branch,
+                format_disk=format_disk,
+                is_reupload=is_reupload,
+                reupload_path=reupload_path,
+            )
+            if choice:
+                if choice.get("cancelled"):
+                    return False
+                target_disk = choice["disk"]
+                mount_point = choice["mount_point"]
+                disk_mode = choice["mode"]
+                clean_workspace = bool(choice.get("clean_workspace"))
+                full_format_disk = bool(choice.get("full_format"))
+                multi_disk_checked = bool(choice.get("checked"))
+
+    if full_format_disk and not is_reupload:
+        if not format_disk_gcp(vm, target_disk):
+            print(f">>> Error: Could not format '{target_disk}'.")
+            return False
+
     if not ensure_running(vm, target_disk, mount_point):
         print(">>> Error: Could not prepare the VM or build disk.")
         return False
@@ -944,24 +1269,41 @@ def dispatch_build(
 
     sync_build_tools_to_vm(vm, label="upload tools and configs" if is_reupload else "build tools and configs")
 
-    clean_workspace = False
-    if format_disk:
-        if is_reupload:
-            print(">>> [REUPLOAD] Ignoring format request; the source artifact must be preserved.")
-        else:
-            clean_workspace = True
-    elif not is_reupload:
-        proceed, clean_workspace = _check_existing_disk_data(
-            vm, target_disk=target_disk, mount_point=mount_point, branch=branch,
-            target_label=target_label, target_type=target_type, target_name=name,
-            version=str(version), disk_mode=disk_mode,
-        )
-        if not proceed:
-            return False
+    if not multi_disk_checked:
+        if format_disk:
+            if is_reupload:
+                print(">>> [REUPLOAD] Ignoring format request; the source artifact must be preserved.")
+            else:
+                has_swap = vm_exec(vm, f"test -f {shlex.quote(mount_point + '/swapfile')}", check=False, timeout=15).returncode == 0
+                if has_swap:
+                    clean_workspace = True
+                else:
+                    if not format_disk_gcp(vm, target_disk):
+                        print(f">>> Error: Could not format '{target_disk}'.")
+                        return False
+                    if not ensure_running(vm, target_disk, mount_point):
+                        print(">>> Error: Could not remount formatted build disk.")
+                        return False
+        elif not is_reupload:
+            proceed, clean_workspace, single_full_format = _check_existing_disk_data(
+                vm, target_disk=target_disk, mount_point=mount_point, branch=branch,
+                target_label=target_label, target_type=target_type, target_name=name,
+                version=str(version), disk_mode=disk_mode,
+            )
+            if not proceed:
+                return False
+            if single_full_format:
+                if not format_disk_gcp(vm, target_disk):
+                    print(f">>> Error: Could not format '{target_disk}'.")
+                    return False
+                if not ensure_running(vm, target_disk, mount_point):
+                    print(">>> Error: Could not remount formatted build disk.")
+                    return False
 
     args.append("--sf" if sf_upload else "--no-sf")
     args.append("--gofile" if gofile_upload else "--no-gofile")
 
+    log_subpath = _build_log_subpath(target_type, name, str(version), is_reupload=is_reupload)
     run_id = uuid4().hex
     runner = _runner_script(
         command=" ".join(shlex.quote(a) for a in args), branch=branch, mount_point=mount_point,
@@ -969,7 +1311,7 @@ def dispatch_build(
         auto_shutdown=auto_shutdown, build_label=build_label,
         win_label=win_label, device=device, target_label=target_label,
         detail_label=detail_label, target_id=target_id, run_id=run_id,
-        is_reupload=is_reupload, clean_workspace=clean_workspace,
+        log_subpath=log_subpath, is_reupload=is_reupload, clean_workspace=clean_workspace,
     )
     runner_b64 = base64.b64encode(runner.encode()).decode()
 
@@ -995,7 +1337,7 @@ def dispatch_build(
 
     if not is_reupload:
         threading.Thread(
-            target=_watch_failed_build_log, args=(vm, mount_point),
+            target=_watch_failed_build_log, args=(vm, log_subpath),
             name="failed-build-log-download", daemon=True,
         ).start()
 
