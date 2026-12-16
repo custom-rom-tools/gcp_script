@@ -274,6 +274,11 @@ def _format_duration(seconds: float | None) -> str:
     return f"{secs}s"
 
 
+def _format_timestamp() -> str:
+    """Return full local date and 12-hour time with timezone (`DD-MM-YYYY HH:MM:SS AM/PM TZ`)."""
+    return time.strftime("%d-%m-%Y %I:%M:%S %p %Z")
+
+
 def _format_pct(pct: float | int, *, decimals: int | None = None) -> str:
     """Format percentage as integer (`45%`) or fixed decimal (`4.6%`) cleanly."""
     pct_f = max(0.0, min(100.0, float(pct)))
@@ -1469,6 +1474,7 @@ def _send_download_links_card(
         if dur_str:
             link_lines.append(f"⏰ <b>Elapsed:</b> <code>{html.escape(dur_str)}</code>")
         link_lines.extend(["", *_format_links_tg(links)])
+        link_lines.append(f"\n🕒 <i>Completed {_format_timestamp()}</i>")
         tg_ok = _deliver_final_telegram_card("\n".join(link_lines), tracked_tg)
     if has_dc:
         dc_fields: list[dict] = [{"name": "Links", "value": "\n".join(f"- {l}" for l in links)[:1000], "inline": False}]
@@ -1685,7 +1691,7 @@ def notify_build_start(
     if res_lines:
         tg_lines.append("📊 <b>Resources:</b>")
         tg_lines.extend(f"<code>{html.escape(rl)}</code>" for rl in res_lines)
-    tg_lines.append(f"🕒 <b>Started:</b> {time.strftime('%d-%m-%Y %I:%M %p %Z')}")
+    tg_lines.append(f"🕒 <b>Started:</b> {_format_timestamp()}")
 
     dc_fields = [{"name": "VM", "value": f"`{host}`", "inline": True}]
     if parsed["target"]:
@@ -1780,7 +1786,7 @@ def notify_build_progress(
     if res_lines:
         tg_lines.append("\n📊 <b>Resources:</b>")
         tg_lines.extend(f"<code>{html.escape(rl)}</code>" for rl in res_lines)
-    tg_lines.append(f"🕒 <i>Updated {time.strftime('%I:%M:%S %p %Z')}</i>")
+    tg_lines.append(f"🕒 <i>Updated {_format_timestamp()}</i>")
     msg_html = "\n".join(tg_lines)
 
     result_map = dict(tracked_tg or {})
@@ -2302,7 +2308,7 @@ def notify_build_result(
     if res_lines:
         tg_lines.append("\n📊 <b>Resources:</b>")
         tg_lines.extend(f"<code>{html.escape(rl)}</code>" for rl in res_lines)
-    tg_lines.append(f"🕒 <i>{time_word} {time.strftime('%I:%M:%S %p %Z')}</i>")
+    tg_lines.append(f"🕒 <i>{time_word} {_format_timestamp()}</i>")
 
     dc_fields: list[dict] = []
     if variant:
@@ -2485,7 +2491,7 @@ def notify_vm_status(
         tg_lines.append(f"💰 <b>Billing:</b> {html.escape(billing_note)}")
     if dur_str:
         tg_lines.append(f"⏰ <b>Elapsed:</b> <code>{html.escape(dur_str)}</code>")
-    tg_lines.append(f"🕒 {time.strftime('%Y-%m-%d %I:%M %p %Z')}")
+    tg_lines.append(f"🕒 {_format_timestamp()}")
 
     dc_desc = "\n".join(p for p in (f"**Reason:** {reason}" if reason else "", billing_note) if p)
     return {
@@ -2537,7 +2543,7 @@ def notify_upload_result(
         if dur_str:
             tg_lines.append(f"⏰ <b>Elapsed:</b> <code>{html.escape(dur_str)}</code>")
         tg_lines.append("\nUpload was stopped before completion.")
-        tg_lines.append(f"🕒 <i>Cancelled {time.strftime('%I:%M:%S %p %Z')}</i>")
+        tg_lines.append(f"🕒 <i>Cancelled {_format_timestamp()}</i>")
         dc_fields = [{"name": "Folder", "value": f"`{remote_subdir}`", "inline": True}] if remote_subdir else []
         if dur_str:
             dc_fields.append({"name": "Elapsed", "value": f"`{dur_str}`", "inline": True})
@@ -2565,7 +2571,7 @@ def notify_upload_result(
         if dur_str:
             tg_lines.append(f"⏰ <b>Elapsed:</b> <code>{html.escape(dur_str)}</code>")
         tg_lines.append("\nNo upload provider returned a download link.")
-        tg_lines.append(f"🕒 <i>Failed {time.strftime('%I:%M:%S %p %Z')}</i>")
+        tg_lines.append(f"🕒 <i>Failed {_format_timestamp()}</i>")
         dc_fields = [{"name": "Folder", "value": f"`{remote_subdir}`", "inline": True}] if remote_subdir else []
         if dur_str:
             dc_fields.append({"name": "Elapsed", "value": f"`{dur_str}`", "inline": True})
@@ -2634,7 +2640,7 @@ def main(argv: list[str] | None = None) -> int:
         if res_lines:
             preview_lines.append("\n📊 <b>Resources:</b>")
             preview_lines.extend(f"<code>{html.escape(rl)}</code>" for rl in res_lines)
-        preview_lines.append(f"🕒 <i>Tested {time.strftime('%Y-%m-%d %I:%M:%S %p %Z')}</i>")
+        preview_lines.append(f"🕒 <i>Tested {_format_timestamp()}</i>")
         tg_ok = send_telegram("\n".join(preview_lines)) if has_tg else False
         dc_ok = send_discord("🧪 Notification Test", "\n".join(stage_rows), color=0x5865F2, footer=f"{host_key}: {host}") if has_dc else False
         print(f">>> Notification test results: Telegram={tg_ok}, Discord={dc_ok}")
