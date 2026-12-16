@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import os
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 _SCRIPT_DIR = Path(__file__).resolve().parent
@@ -29,7 +30,7 @@ for _p in (
         sys.path.append(_p)
 
 from shared.config import env_truthy, find_repo_root, load_config_tokens, load_env_files  # noqa: E402
-from shared.notify import notify_upload_result  # noqa: E402
+from shared.notify import clear_upload_progress, notify_upload_result, record_upload_progress  # noqa: E402
 from uploader.discover import (  # noqa: E402
     find_companions,
     normalize_recovery_artifact,
@@ -142,25 +143,45 @@ def main() -> None:
     if do_gofile is None:
         do_gofile = env_truthy("DEFAULT_GOFILE_UPLOAD", True)
 
+    total_bytes = sum(f.stat().st_size for f in files if f.is_file())
+    clear_upload_progress()
+    if do_sf:
+        record_upload_progress("SourceForge", done_bytes=0, total_bytes=total_bytes, done_files=0, total_files=len(files), status="pending")
+    if do_gofile:
+        record_upload_progress("Gofile", done_bytes=0, total_bytes=total_bytes, done_files=0, total_files=len(files), status="pending")
+
     uploaded_links: list[tuple[str, str, str]] = []
     sf_ok = False
-    if do_sf:
-        key_file = get_sf_key()
-        if key_file:
+    key_file = get_sf_key() if do_sf else None
+    run_sf = bool(do_sf and key_file)
+
+    if run_sf and do_gofile:
+        print("\n>>> [UPLOAD] Uploading to SourceForge and Gofile.io in parallel...", flush=True)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            sf_fut = pool.submit(upload_sf, files, remote_subdir, key_file, quiet_console=True)
+            gf_fut = pool.submit(upload_fallback, files, remote_subdir)
+            sf_url = sf_fut.result()
+            gf_links = gf_fut.result()
+        if sf_url:
+            uploaded_links.append(("SourceForge", remote_subdir, sf_url))
+            sf_ok = True
+        uploaded_links.extend(gf_links)
+    else:
+        if run_sf:
             sf_url = upload_sf(files, remote_subdir, key_file)
             if sf_url:
                 uploaded_links.append(("SourceForge", remote_subdir, sf_url))
                 sf_ok = True
-    else:
-        print("\n>>> [SOURCEFORGE] Skipped (not enabled for this build).")
+        elif not do_sf:
+            print("\n>>> [SOURCEFORGE] Skipped (not enabled for this build).")
 
-    fallback_to_gofile = gofile_fallback and do_sf and not sf_ok and not do_gofile
-    if fallback_to_gofile:
-        print("\n>>> [FALLBACK] SourceForge upload failed; falling back to Gofile.io...")
-    if do_gofile or fallback_to_gofile:
-        uploaded_links.extend(upload_fallback(files, remote_subdir=remote_subdir))
-    else:
-        print("\n>>> [GOFILE] Skipped (not enabled for this build).")
+        fallback_to_gofile = gofile_fallback and do_sf and not sf_ok and not do_gofile
+        if fallback_to_gofile:
+            print("\n>>> [FALLBACK] SourceForge upload failed; falling back to Gofile.io...")
+        if do_gofile or fallback_to_gofile:
+            uploaded_links.extend(upload_fallback(files, remote_subdir=remote_subdir))
+        else:
+            print("\n>>> [GOFILE] Skipped (not enabled for this build).")
 
     record_links(uploaded_links, remote_subdir)
     if uploaded_links and not env_truthy("GCP_FARM_NOTIFY_HANDLED", False):

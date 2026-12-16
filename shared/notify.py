@@ -49,9 +49,15 @@ _NEXT_ALLOWED_AT: dict[str, float] = {}
 _LINK_PREFIX_RE = re.compile(r"^\[\d{4}-\d{2}-\d{2}[^\]]+\]\s*")
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 _NINJA_PROGRESS_RE = re.compile(r"^\[\s*(\d+)%\s+(\d+)/(\d+)[^\]]*\]\s*(.*)$")
-_REPO_SYNC_PCT_RE = re.compile(r"(Fetching|Checking out)(?:\s+(?:projects|files))?:\s*(\d+)%\s*\((\d+)/(\d+)\)", re.IGNORECASE)
+_REPO_SYNC_PCT_RE = re.compile(r"(Fetching|Checking out|Syncing)(?:\s+(?:projects|files))?:\s*(\d+)%\s*\((\d+)/(\d+)\)", re.IGNORECASE)
 _GIT_PROGRESS_RE = re.compile(r"(Receiving objects|Resolving deltas|Compressing objects):\s*(\d+)%\s*\((\d+)/(\d+)\)", re.IGNORECASE)
 _STAGE_KEY_RE = re.compile(r">>>\s*\[STAGE:([a-z0-9_-]+)\]\s*(.*)$", re.IGNORECASE)
+_CLEAN_PROGRESS_RE = re.compile(r">>>\s*\[CLEAN\]\s*Checked\s+(\d+)/(\d+)\s+repositories", re.IGNORECASE)
+_PATCH_PROGRESS_RE = re.compile(r">>>\s*\[PATCH\]\s*Applying\s+\(?(\d+)/(\d+)\)?", re.IGNORECASE)
+_KERNEL_CFG_RE = re.compile(r"^>>>\s*Configuring\s+(.+)$", re.IGNORECASE)
+_KERNEL_COMPILE_RE = re.compile(r"^>>>\s*Compiling\s+kernel\b", re.IGNORECASE)
+_AK3_PKG_RE = re.compile(r"^>>>\s*\[PACKAGE\]\s*(.+)$", re.IGNORECASE)
+_LINUX_PKG_RE = re.compile(r"^>>>\s*Packaging\s+\d+\s+Linux\s+OS\s+image", re.IGNORECASE)
 _SOONG_FINAL_BUILD_MARKER = ">>> [SOONG_FINAL_BUILD]"
 _STARTING_NINJA_RE = re.compile(r"^starting ninja(?:\.\.\.)?$", re.IGNORECASE)
 
@@ -107,6 +113,9 @@ _BUILD_STAGE_PIPELINES = {
         ("package", "Package Archive"),
         ("upload", "Upload Release"),
     ),
+    "upload": (
+        ("upload", "Upload Release"),
+    ),
 }
 
 _BUILD_MOUNTS = tuple(
@@ -127,6 +136,9 @@ _ACTIVE_LOG_CANDIDATES = (
 _STAGE_EVENT_LOCK = threading.Lock()
 _STAGE_EVENTS: list[tuple[float, str, str]] = []
 _STAGE_WAKE_EVENT = threading.Event()
+_UPLOAD_PROGRESS_LOCK = threading.Lock()
+_UPLOAD_PROGRESS_MEM: dict[str, dict] = {}
+_DEFAULT_UPLOAD_PROGRESS_PATH = Path("/tmp/.gcp_upload_progress.json")
 
 _TELEMETRY_LOCK = threading.Lock()
 _PREV_CPU_SAMPLE: tuple[int, int] | None = None
@@ -153,6 +165,75 @@ def clear_stage_events() -> None:
 def _pop_stage_events(cursor: int) -> tuple[list[tuple[float, str, str]], int]:
     with _STAGE_EVENT_LOCK:
         return list(_STAGE_EVENTS[cursor:]), len(_STAGE_EVENTS)
+
+
+def _upload_progress_file() -> Path:
+    raw = os.environ.get("GCP_UPLOAD_PROGRESS_FILE", "").strip()
+    return Path(raw) if raw else _DEFAULT_UPLOAD_PROGRESS_PATH
+
+
+def clear_upload_progress() -> None:
+    """Clear per-provider upload byte/file progress state."""
+    with _UPLOAD_PROGRESS_LOCK:
+        _UPLOAD_PROGRESS_MEM.clear()
+        path = _upload_progress_file()
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            pass
+    _STAGE_WAKE_EVENT.set()
+
+
+def record_upload_progress(
+    provider: str,
+    *,
+    done_bytes: int,
+    total_bytes: int,
+    done_files: int,
+    total_files: int,
+    status: str = "uploading",
+) -> None:
+    """Update live upload progress for a provider and sync it for parent BuildProgressReporter."""
+    entry = {
+        "provider": provider,
+        "done_bytes": max(0, int(done_bytes)),
+        "total_bytes": max(0, int(total_bytes)),
+        "done_files": max(0, int(done_files)),
+        "total_files": max(0, int(total_files)),
+        "status": status,
+    }
+    path = _upload_progress_file()
+    with _UPLOAD_PROGRESS_LOCK:
+        if not _UPLOAD_PROGRESS_MEM and path.is_file():
+            try:
+                loaded = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    _UPLOAD_PROGRESS_MEM.update(loaded)
+            except Exception:
+                pass
+        _UPLOAD_PROGRESS_MEM[provider] = entry
+        payload = json.dumps(_UPLOAD_PROGRESS_MEM)
+        try:
+            tmp = path.with_suffix(".tmp")
+            tmp.write_text(payload, encoding="utf-8")
+            os.replace(tmp, path)
+        except OSError:
+            pass
+    _STAGE_WAKE_EVENT.set()
+
+
+def read_upload_progress() -> list[dict]:
+    """Return ordered provider upload progress snapshots."""
+    path = _upload_progress_file()
+    with _UPLOAD_PROGRESS_LOCK:
+        if path.is_file():
+            try:
+                loaded = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    return [dict(v) for v in loaded.values() if isinstance(v, dict)]
+            except Exception:
+                pass
+        return [dict(v) for v in _UPLOAD_PROGRESS_MEM.values() if isinstance(v, dict)]
 
 
 def _load_runtime_env() -> None:
@@ -193,11 +274,21 @@ def _format_duration(seconds: float | None) -> str:
     return f"{secs}s"
 
 
-def _progress_bar(pct: int, width: int = 12) -> str:
+def _format_pct(pct: float | int, *, decimals: int | None = None) -> str:
+    """Format percentage as integer (`45%`) or fixed decimal (`4.6%`) cleanly."""
+    pct_f = max(0.0, min(100.0, float(pct)))
+    if decimals is not None:
+        return f"{pct_f:.{decimals}f}%"
+    if isinstance(pct, float) and not pct.is_integer():
+        return f"{pct_f:.1f}%"
+    return f"{int(round(pct_f))}%"
+
+
+def _progress_bar(pct: float | int, width: int = 12, *, decimals: int | None = None) -> str:
     """Render a smooth 8-substep fractional Unicode progress bar."""
-    pct = max(0, min(100, int(pct)))
+    pct_f = max(0.0, min(100.0, float(pct)))
     partials = " ▏▎▍▌▋▊▉█"
-    exact = (pct / 100.0) * width
+    exact = (pct_f / 100.0) * width
     full = int(exact)
     rem_idx = round((exact - full) * 8)
     if rem_idx >= 8:
@@ -208,7 +299,51 @@ def _progress_bar(pct: int, width: int = 12) -> str:
         if rem_idx > 0:
             bar += partials[rem_idx]
         bar += "░" * (width - len(bar))
-    return f"[{bar}] {pct}%"
+    return f"[{bar}] {_format_pct(pct_f, decimals=decimals)}"
+
+
+def _render_progress_lines(
+    *,
+    stage_key: str = "",
+    subphase: str = "",
+    pct: float | int | None = None,
+    tasks: str = "",
+    upload_rows: list[dict] | None = None,
+) -> list[str]:
+    """Render detailed progress line(s) for active stage (`📈 ...`)."""
+    if stage_key == "upload" and upload_rows:
+        lines: list[str] = []
+        for row in upload_rows:
+            prov = str(row.get("provider") or "Upload")
+            done_b = int(row.get("done_bytes") or 0)
+            tot_b = int(row.get("total_bytes") or 0)
+            done_f = int(row.get("done_files") or 0)
+            tot_f = int(row.get("total_files") or 0)
+            status = str(row.get("status") or "")
+            if tot_b > 0:
+                u_pct = min(100.0, (done_b / tot_b) * 100.0)
+            else:
+                u_pct = 100.0 if (tot_f > 0 and done_f >= tot_f) else 0.0
+            done_mb = done_b / (1024 * 1024)
+            tot_mb = tot_b / (1024 * 1024)
+            fail_note = " (failed)" if status == "failed" and done_f < tot_f else ""
+            lines.append(
+                f"{prov}: {_progress_bar(u_pct, decimals=1)} "
+                f"({done_mb:.2f} MB/{tot_mb:.2f} MB) ({done_f}/{tot_f}){fail_note}"
+            )
+        return lines
+
+    if pct is not None:
+        prefix = f"{subphase}: " if subphase else ""
+        task_suffix = f" ({tasks})" if tasks else ""
+        return [f"{prefix}{_progress_bar(pct)}{task_suffix}"]
+
+    if subphase:
+        task_suffix = f" ({tasks})" if tasks else ""
+        return [f"{subphase}{task_suffix}"]
+    if tasks:
+        return [tasks]
+    return []
 
 
 def _stage_pipeline_for(build_type: str, target_desc: str = "") -> tuple[tuple[str, str], ...]:
@@ -255,17 +390,54 @@ def _classify_soong_phase(line_low: str) -> str | None:
     """Identify Soong/Kati internal configure phase from a log line, or None if actual compile target."""
     if "installclean" in line_low:
         return "Installclean"
+    if any(k in line_low for k in ("analyzing android.bp", "soong_build", "generating ninja file")):
+        return "Soong Analysis"
     if any(k in line_low for k in ("/go/soong-", "out/soong/.bootstrap", "bootstrap blueprint", "bpglob", "microfactory", "minibp")):
         return "Bootstrap"
-    if any(k in line_low for k in ("analyzing android.bp", "soong_build", "generating ninja file")):
-        return "Soong Bp"
     if any(k in line_low for k in ("packaging system", "packaging rules", "writing packaging", "distdir.mk")):
-        return "Packaging"
+        return "Packaging Rules"
     if any(k in line_low for k in ("running kati", "including ", "legacy make", "ckati", "initializing build system", "installs-", ".mk:", "overriding commands for target")):
-        return "Kati .mk"
+        return "Kati Makefiles"
     if "/out/soong/" in line_low or "out/soong/" in line_low or ".mk" in line_low:
         return "Soong Setup"
     return None
+
+
+def _default_stage_subphase(stage_key: str, label: str = "", *, build_type: str = "") -> str:
+    """Return initial human-readable subphase label when entering a build stage."""
+    low = (label or "").lower()
+    if stage_key == "config":
+        return "Installclean" if "installclean" in low else "Bootstrap"
+    if stage_key == "package":
+        if "anykernel" in low:
+            return "AnyKernel3 ZIP"
+        if "recovery zip" in low:
+            return "Recovery ZIP"
+        if "linux archive" in low:
+            return "Archive ZIP"
+        return ""
+    if stage_key == "patch" and (build_type == "port_rom" or "repack oem" in low):
+        return "Repacking OEM"
+    defaults = {
+        "init": "Initializing",
+        "clean": "Scanning",
+        "patch": "Checking",
+        "donor": "Fetching Donor",
+        "compile": "Compiling",
+    }
+    return defaults.get(stage_key, "")
+
+
+def _format_kernel_cfg_subphase(raw_cfg: str) -> str:
+    name = Path(raw_cfg.strip()).name
+    return f"Defconfig ({name})" if name else "Defconfig"
+
+
+def _format_package_subphase(raw_pkg: str) -> str:
+    text = raw_pkg.strip()
+    if "anykernel" in text.lower():
+        return "AnyKernel3 ZIP"
+    return text
 
 
 def _render_stage_pipeline(
@@ -273,15 +445,13 @@ def _render_stage_pipeline(
     stage_key: str,
     *,
     target_desc: str = "",
-    subphase: str = "",
-    pct: int | None = None,
-    tasks: str = "",
+    pct: float | int | None = None,
     stage_durations: dict[str, float] | None = None,
     preset_stages: dict[str, str] | None = None,
     failed: bool = False,
     succeeded: bool = False,
 ) -> list[str]:
-    """Render build stages with `[✓]` / `[▶]` / `[✗]` / `[ ]`, Soong sub-stage, and timings."""
+    """Render build stages with `[✓]` / `[▶]` / `[✗]` / `[ ]`, percentage, and elapsed timer."""
     pipeline = _stage_pipeline_for(build_type, target_desc)
     keys = [k for k, _ in pipeline]
     active_idx = keys.index(stage_key) if stage_key in keys else -1
@@ -307,12 +477,8 @@ def _render_stage_pipeline(
                 lines.append(f"  [✓] {label}")
         elif idx == active_idx:
             parts: list[str] = []
-            if subphase:
-                parts.append(subphase)
             if pct is not None:
-                parts.append(f"{pct}%")
-            if tasks and stage_key == "sync":
-                parts.append(tasks)
+                parts.append(_format_pct(pct))
             if dur_txt:
                 parts.append(dur_txt)
             suffix = f" ({', '.join(parts)})" if parts else ""
@@ -1091,13 +1257,14 @@ def _parse_log_snapshot(log_path: Path | None = None) -> dict:
         if m_stage:
             raw_k = m_stage.group(1).lower()
             raw_lbl = m_stage.group(2).strip() or raw_k
-            if raw_k == "compile":
+            if raw_k == "compile" and "kernel" not in raw_lbl.lower():
                 stage_key, stage, subphase = "config", "Configure Soong", "Lunch"
                 soong_build_entered = False
                 compile_locked = False
                 package_locked = False
             else:
-                stage_key, stage, subphase = raw_k, raw_lbl, ("Installclean" if "installclean" in raw_lbl.lower() else "")
+                stage_key, stage = raw_k, raw_lbl
+                subphase = _default_stage_subphase(raw_k, raw_lbl)
                 package_locked = raw_k == "package"
                 if raw_k == "config":
                     soong_build_entered = False
@@ -1115,7 +1282,7 @@ def _parse_log_snapshot(log_path: Path | None = None) -> dict:
         if stage_key == "config" and not compile_locked and _STARTING_NINJA_RE.match(low):
             if soong_build_entered or subphase not in ("Lunch", "Installclean"):
                 compile_locked = True
-                stage_key, stage, subphase, pct, tasks = "compile", "Compile", "", None, ""
+                stage_key, stage, subphase, pct, tasks = "compile", "Compile", "Compiling", None, ""
             continue
         m_ninja = _NINJA_PROGRESS_RE.match(ln)
         if m_ninja:
@@ -1139,11 +1306,13 @@ def _parse_log_snapshot(log_path: Path | None = None) -> dict:
                 elif ota_hit:
                     stage_key, stage, subphase = "compile", "Compile", ota_hit[1]
                 else:
-                    stage_key, stage, subphase = "compile", "Compile", ""
+                    stage_key, stage, subphase = "compile", "Compile", "Compiling"
             continue
         if stage_key == "config" and not compile_locked:
             detected_phase = _classify_soong_phase(low)
             if detected_phase:
+                if detected_phase != subphase:
+                    pct, tasks = None, ""
                 subphase = detected_phase
             continue
         if (compile_locked or stage_key in ("compile", "package")) and not package_locked:
@@ -1155,6 +1324,13 @@ def _parse_log_snapshot(log_path: Path | None = None) -> dict:
             if ota_hit:
                 subphase = ota_hit[1]
                 continue
+        m_ak3 = _AK3_PKG_RE.search(ln)
+        if m_ak3 and stage_key == "package":
+            subphase = _format_package_subphase(m_ak3.group(1))
+            continue
+        if stage_key == "package" and _LINUX_PKG_RE.search(ln):
+            subphase = "Archive ZIP"
+            continue
         if package_locked:
             ota_hit = _classify_ota_line(low)
             if ota_hit and ota_hit[0] == "package":
@@ -1166,13 +1342,38 @@ def _parse_log_snapshot(log_path: Path | None = None) -> dict:
                 stage_key, stage = "sync", "Sync Sources"
             subphase = m_sync.group(1).capitalize()
             pct = int(m_sync.group(2))
-            tasks = f"{m_sync.group(3)}/{m_sync.group(4)} repos"
+            tasks = f"{m_sync.group(3)}/{m_sync.group(4)}"
+            continue
+        m_clean = _CLEAN_PROGRESS_RE.search(ln)
+        if m_clean and stage_key in ("", "clean"):
+            stage_key, stage, subphase = "clean", "Clean Sources", "Checking"
+            done_n, tot_n = int(m_clean.group(1)), int(m_clean.group(2))
+            pct = (done_n * 100) // tot_n if tot_n > 0 else None
+            tasks = f"{done_n}/{tot_n}"
+            continue
+        m_patch = _PATCH_PROGRESS_RE.search(ln)
+        if m_patch and stage_key in ("", "patch"):
+            stage_key, stage, subphase = "patch", "Apply Patches", "Applying"
+            done_n, tot_n = int(m_patch.group(1)), int(m_patch.group(2))
+            pct = (done_n * 100) // tot_n if tot_n > 0 else None
+            tasks = f"{done_n}/{tot_n}"
             continue
         m_git = _GIT_PROGRESS_RE.search(ln)
         if m_git and stage_key in ("", "init", "sync", "donor", "base"):
             subphase = m_git.group(1).split()[0].capitalize()
             pct = int(m_git.group(2))
             tasks = f"{m_git.group(3)}/{m_git.group(4)}"
+            continue
+        m_kcfg = _KERNEL_CFG_RE.search(ln)
+        if m_kcfg and stage_key == "compile":
+            subphase = _format_kernel_cfg_subphase(m_kcfg.group(1))
+            continue
+        if _KERNEL_COMPILE_RE.search(ln) and stage_key == "compile":
+            subphase = "Compiling"
+            continue
+        m_ak3 = _AK3_PKG_RE.search(ln)
+        if m_ak3 and stage_key == "package":
+            subphase = _format_package_subphase(m_ak3.group(1))
 
     if not stage_key:
         stage_key, stage = "init", stage or "Preparing Build"
@@ -1217,6 +1418,7 @@ def _send_download_links_card(
     duration_secs: float | None = None,
     has_tg: bool = True,
     has_dc: bool = True,
+    tracked_tg: dict[str, int] | None = None,
 ) -> dict[str, bool]:
     """Send standalone Download Links card to Telegram and Discord."""
     dur_str = _format_duration(duration_secs)
@@ -1231,7 +1433,7 @@ def _send_download_links_card(
         if dur_str:
             link_lines.append(f"⏰ <b>Elapsed:</b> <code>{html.escape(dur_str)}</code>")
         link_lines.extend(["", *_format_links_tg(links)])
-        tg_ok = send_telegram("\n".join(link_lines))
+        tg_ok = _deliver_final_telegram_card("\n".join(link_lines), tracked_tg)
     if has_dc:
         dc_fields: list[dict] = [{"name": "Links", "value": "\n".join(f"- {l}" for l in links)[:1000], "inline": False}]
         if dur_str:
@@ -1475,8 +1677,9 @@ def notify_build_progress(
     stage: str,
     stage_key: str = "",
     subphase: str = "",
-    pct: int | None = None,
+    pct: float | int | None = None,
     tasks: str = "",
+    upload_rows: list[dict] | None = None,
     elapsed_secs: float | None = None,
     stage_elapsed_secs: float | None = None,
     stage_durations: dict[str, float] | None = None,
@@ -1486,7 +1689,7 @@ def notify_build_progress(
     tracked_tg: dict[str, int] | None = None,
     send_discord_milestone: bool = False,
 ) -> dict[str, int]:
-    """Create or in-place edit a Telegram live progress card (stages + Soong subphase + elapsed + Linux disks)."""
+    """Create or in-place edit a Telegram live progress card (progress details, stage timers, resources)."""
     _load_runtime_env()
     has_tg, has_dc = _has_telegram(), _has_discord()
     if not has_tg and not has_dc:
@@ -1496,18 +1699,26 @@ def notify_build_progress(
     parsed = _parse_target_details(target_desc)
     dur_str = _format_duration(elapsed_secs) or "0s"
     batch_suffix = f" {batch_info}" if batch_info else ""
+    in_progress_title = "UPLOAD IN PROGRESS" if parsed["build_type"] == "upload" else "BUILD IN PROGRESS"
 
     tg_lines = [
-        f"⏳ <b>BUILD IN PROGRESS{html.escape(batch_suffix)}</b>",
+        f"⏳ <b>{in_progress_title}{html.escape(batch_suffix)}</b>",
         "━━━━━━━━━━━━━━━━",
         f"🖥 <b>{host_key}:</b> <code>{html.escape(host)}</code>",
     ]
     label = _target_display_label(target_desc, parsed=parsed)
     tg_lines.append(f"📦 <b>Target:</b> <code>{html.escape(label)}</code>")
 
-    if pct is not None:
-        task_suffix = f" ({tasks})" if tasks else ""
-        tg_lines.append(f"\n📈 <code>{_progress_bar(pct)}{html.escape(task_suffix)}</code>")
+    progress_lines = _render_progress_lines(
+        stage_key=stage_key,
+        subphase=subphase,
+        pct=pct,
+        tasks=tasks,
+        upload_rows=upload_rows,
+    )
+    if progress_lines:
+        tg_lines.append("")
+        tg_lines.extend(f"📈 <code>{html.escape(pl)}</code>" for pl in progress_lines)
     else:
         tg_lines.append("")
 
@@ -1520,9 +1731,7 @@ def notify_build_progress(
         parsed["build_type"],
         stage_key,
         target_desc=target_desc,
-        subphase=subphase,
         pct=pct,
-        tasks=tasks,
         stage_durations=live_durs,
         preset_stages=preset_stages,
     )
@@ -1559,11 +1768,12 @@ def notify_build_progress(
             {"name": "Stage", "value": f"{stage}" + (f" ({subphase})" if subphase else ""), "inline": True},
             {"name": "Elapsed", "value": f"`{dur_str}`", "inline": True},
         ]
-        if pct is not None:
-            dc_fields.append({"name": "Progress", "value": f"`{_progress_bar(pct)}` {tasks}".strip(), "inline": True})
+        if progress_lines:
+            dc_fields.append({"name": "Progress", "value": "\n".join(f"`{pl}`" for pl in progress_lines), "inline": False})
         if stage_rows:
             dc_fields.append({"name": "Build Stages", "value": "```\n" + "\n".join(stage_rows) + "\n```", "inline": False})
-        send_discord(f"⏳ Build Progress{batch_suffix}: {label}", telem or host, color=0x3498DB, fields=dc_fields, footer=f"VM: {host}")
+        dc_title = "⏳ Upload Progress" if parsed["build_type"] == "upload" else "⏳ Build Progress"
+        send_discord(f"{dc_title}{batch_suffix}: {label}", telem or host, color=0x3498DB, fields=dc_fields, footer=f"VM: {host}")
 
     return result_map
 
@@ -1612,13 +1822,14 @@ class BuildProgressReporter:
                     pass
         self._log_path: Path | None = None
         self._log_offset: int = 0
-        self._cur_pct: int | None = None
+        self._cur_pct: float | int | None = None
         self._cur_tasks: str = ""
         self._compile_locked: bool = False
         self._package_locked: bool = False
         self._soong_build_entered: bool = False
         self.last_stage_key: str = ""
         clear_stage_events()
+        clear_upload_progress()
 
     def _record_stage_transition(self, stage_key: str, now: float, label: str = "") -> None:
         self.last_stage_key = stage_key
@@ -1655,17 +1866,17 @@ class BuildProgressReporter:
                 self._compile_locked = False
                 self._package_locked = False
                 self._soong_build_entered = False
-            elif ev_key == "config":
-                new_subphase = "Installclean" if "installclean" in (ev_label or "").lower() else "Bootstrap"
-                self._compile_locked = False
-                self._package_locked = False
-                self._soong_build_entered = False
-            elif ev_key == "package":
-                self._package_locked = True
-            elif ev_key != "compile":
-                self._compile_locked = False
-                self._package_locked = False
-                self._soong_build_entered = False
+            else:
+                if ev_key in ("config", "package"):
+                    self._package_locked = ev_key == "package"
+                    if ev_key == "config":
+                        self._compile_locked = False
+                        self._soong_build_entered = False
+                elif ev_key != "compile":
+                    self._compile_locked = False
+                    self._package_locked = False
+                    self._soong_build_entered = False
+                new_subphase = _default_stage_subphase(ev_key, ev_label, build_type=self._build_type)
             if mapped_key != self._active_stage_key:
                 self._cur_pct = None
                 self._cur_tasks = ""
@@ -1725,7 +1936,7 @@ class BuildProgressReporter:
                 if self._soong_build_entered or self._subphase not in ("Lunch", "Installclean"):
                     self._compile_locked = True
                     self._record_stage_transition("compile", now, "Compile ROM")
-                    self._subphase = ""
+                    self._subphase = "Compiling"
                     self._cur_pct = None
                     self._cur_tasks = ""
                 continue
@@ -1746,7 +1957,7 @@ class BuildProgressReporter:
                     if ota_hit and ota_hit[0] == "package":
                         self._subphase = ota_hit[1]
                 elif self._active_stage_key == "base":
-                    self._subphase = soong_phase or ""
+                    self._subphase = soong_phase or "Compiling"
                     self._cur_pct = pct_val
                 elif not self._compile_locked and soong_phase and self._active_stage_key in ("", "init", "sync", "patch"):
                     self._record_stage_transition("config", now, "Configure Soong")
@@ -1761,16 +1972,22 @@ class BuildProgressReporter:
                         self._subphase = ota_hit[1]
                     else:
                         self._record_stage_transition("compile", now, "Compile ROM")
-                        self._subphase = ota_hit[1] if ota_hit else ""
+                        self._subphase = ota_hit[1] if ota_hit else "Compiling"
                     self._cur_pct = pct_val
                 continue
 
             if self._active_stage_key in ("config",) and not self._compile_locked:
                 if "installclean" in low:
+                    if self._subphase != "Installclean":
+                        self._cur_pct = None
+                        self._cur_tasks = ""
                     self._subphase = "Installclean"
                     continue
                 soong_phase = _classify_soong_phase(low)
                 if soong_phase:
+                    if soong_phase != self._subphase:
+                        self._cur_pct = None
+                        self._cur_tasks = ""
                     self._subphase = soong_phase
                     continue
 
@@ -1791,7 +2008,25 @@ class BuildProgressReporter:
                     self._record_stage_transition("sync", now, "Sync Sources")
                 self._subphase = m_sync.group(1).capitalize()
                 self._cur_pct = int(m_sync.group(2))
-                self._cur_tasks = f"{m_sync.group(3)}/{m_sync.group(4)} repos"
+                self._cur_tasks = f"{m_sync.group(3)}/{m_sync.group(4)}"
+                continue
+
+            m_clean = _CLEAN_PROGRESS_RE.search(ln)
+            if m_clean and self._active_stage_key in ("", "clean"):
+                self._record_stage_transition("clean", now, "Clean Sources")
+                done_n, tot_n = int(m_clean.group(1)), int(m_clean.group(2))
+                self._subphase = "Checking"
+                self._cur_pct = (done_n * 100) // tot_n if tot_n > 0 else None
+                self._cur_tasks = f"{done_n}/{tot_n}"
+                continue
+
+            m_patch = _PATCH_PROGRESS_RE.search(ln)
+            if m_patch and self._active_stage_key in ("", "patch"):
+                self._record_stage_transition("patch", now, "Apply Patches")
+                done_n, tot_n = int(m_patch.group(1)), int(m_patch.group(2))
+                self._subphase = "Applying"
+                self._cur_pct = (done_n * 100) // tot_n if tot_n > 0 else None
+                self._cur_tasks = f"{done_n}/{tot_n}"
                 continue
 
             m_git = _GIT_PROGRESS_RE.search(ln)
@@ -1799,6 +2034,24 @@ class BuildProgressReporter:
                 self._subphase = m_git.group(1).split()[0].capitalize()
                 self._cur_pct = int(m_git.group(2))
                 self._cur_tasks = f"{m_git.group(3)}/{m_git.group(4)}"
+                continue
+
+            m_kcfg = _KERNEL_CFG_RE.search(ln)
+            if m_kcfg and self._active_stage_key == "compile":
+                self._subphase = _format_kernel_cfg_subphase(m_kcfg.group(1))
+                continue
+
+            if _KERNEL_COMPILE_RE.search(ln) and self._active_stage_key == "compile":
+                self._subphase = "Compiling"
+                continue
+
+            m_ak3 = _AK3_PKG_RE.search(ln)
+            if m_ak3 and self._active_stage_key == "package":
+                self._subphase = _format_package_subphase(m_ak3.group(1))
+                continue
+
+            if self._active_stage_key == "package" and _LINUX_PKG_RE.search(ln):
+                self._subphase = "Archive ZIP"
                 continue
 
     def start(self) -> None:
@@ -1838,6 +2091,7 @@ class BuildProgressReporter:
         last_pct_bucket = -1
         last_dc_quarter = 0
         last_sent_at = 0.0
+        last_upload_sig = ""
         has_group_chat = any(cid.startswith("-") for cid in _telegram_chat_ids())
         min_pct_gap = (
             TELEGRAM_PROGRESS_MIN_GAP_GROUP_SECS
@@ -1860,16 +2114,28 @@ class BuildProgressReporter:
             subphase = self._subphase
             stage = self._stage_label
             pct = self._cur_pct
+            upload_rows = read_upload_progress() if stage_key == "upload" else []
+            upload_sig = ""
+            if stage_key == "upload" and upload_rows:
+                tot_b = sum(int(r.get("total_bytes") or 0) for r in upload_rows)
+                done_b = sum(int(r.get("done_bytes") or 0) for r in upload_rows)
+                pct = round(min(100.0, (done_b / tot_b) * 100.0), 1) if tot_b > 0 else 0.0
+                upload_sig = "|".join(
+                    f"{r.get('provider')}:{int(r.get('done_bytes') or 0) // 1048576}:{r.get('done_files')}:{r.get('status')}"
+                    for r in upload_rows
+                )
 
             stage_elapsed = max(0.0, now - self._stage_started_at)
 
-            pct_bucket = (pct // self.pct_step) if pct is not None else -1
+            pct_bucket = int(float(pct) // self.pct_step) if pct is not None else -1
             stage_changed = stage_key != last_stage_key
             subphase_changed = subphase != last_subphase
+            upload_changed = stage_key == "upload" and bool(upload_sig) and upload_sig != last_upload_sig
             if stage_changed or subphase_changed:
                 last_pct_bucket = -1
             if stage_changed:
                 last_dc_quarter = 0
+                last_upload_sig = ""
             pct_jumped = pct is not None and (pct_bucket > last_pct_bucket or (pct > 0 and last_pct_bucket < 0))
             heartbeat_due = (now - last_sent_at) >= self.heartbeat_secs
             since_last = now - last_sent_at
@@ -1881,12 +2147,12 @@ class BuildProgressReporter:
                 need_update = True
             elif subphase_changed and since_last >= TELEGRAM_SUBPHASE_MIN_GAP_SECS:
                 need_update = True
-            elif pct_jumped and since_last >= min_pct_gap:
+            elif (pct_jumped or upload_changed) and since_last >= min_pct_gap:
                 need_update = True
             else:
                 need_update = False
             if need_update:
-                cur_dc_quarter = (pct // 25) if pct is not None else -1
+                cur_dc_quarter = int(float(pct) // 25) if pct is not None else -1
                 dc_milestone = stage_changed or (pct is not None and pct > 0 and cur_dc_quarter > last_dc_quarter)
                 tg_ids = {k: v for k, v in self._tracked_tg.items() if not str(k).startswith("_")} if isinstance(self._tracked_tg, dict) else {}
                 self._tracked_tg = notify_build_progress(
@@ -1896,6 +2162,7 @@ class BuildProgressReporter:
                     subphase=subphase,
                     pct=pct,
                     tasks=self._cur_tasks,
+                    upload_rows=upload_rows,
                     elapsed_secs=now - self.start_monotonic,
                     stage_elapsed_secs=stage_elapsed,
                     stage_durations=self.stage_durations,
@@ -1907,6 +2174,7 @@ class BuildProgressReporter:
                 )
                 last_stage_key = stage_key
                 last_subphase = subphase
+                last_upload_sig = upload_sig
                 if pct_bucket > last_pct_bucket:
                     last_pct_bucket = pct_bucket
                 if cur_dc_quarter > last_dc_quarter:
@@ -2198,6 +2466,7 @@ def notify_upload_result(
     target_desc: str = "",
     failed: bool = False,
     cancelled: bool = False,
+    tracked_tg: dict[str, int] | None = None,
 ) -> dict[str, bool]:
     """Dispatch standalone upload/re-upload result without emitting a BUILD SUCCEEDED card."""
     _load_runtime_env()
@@ -2235,7 +2504,7 @@ def notify_upload_result(
         if dur_str:
             dc_fields.append({"name": "Elapsed", "value": f"`{dur_str}`", "inline": True})
         return {
-            "telegram": send_telegram("\n".join(tg_lines)) if has_tg else False,
+            "telegram": _deliver_final_telegram_card("\n".join(tg_lines), tracked_tg) if has_tg else False,
             "discord": send_discord(
                 "⏹ UPLOAD CANCELLED",
                 f"**Target:** `{target_label}`\nUpload was stopped before completion.",
@@ -2263,7 +2532,7 @@ def notify_upload_result(
         if dur_str:
             dc_fields.append({"name": "Elapsed", "value": f"`{dur_str}`", "inline": True})
         return {
-            "telegram": send_telegram("\n".join(tg_lines)) if has_tg else False,
+            "telegram": _deliver_final_telegram_card("\n".join(tg_lines), tracked_tg) if has_tg else False,
             "discord": send_discord(
                 "❌ UPLOAD FAILED",
                 f"**Target:** `{target_label}`\nNo upload provider returned a download link.",
@@ -2280,6 +2549,7 @@ def notify_upload_result(
         duration_secs=duration_secs,
         has_tg=has_tg,
         has_dc=has_dc,
+        tracked_tg=tracked_tg,
     )
 
 
@@ -2308,7 +2578,8 @@ def main(argv: list[str] | None = None) -> int:
         host_key, host = _host_label()
         parsed = _parse_target_details(target_cmd)
         label = parsed["target"] + (f" (Android {parsed['version']})" if parsed["version"] else "") + (f" • {parsed['device']}" if parsed["device"] else "")
-        stage_rows = _render_stage_pipeline("rom", "config", subphase="Kati .mk", stage_durations={"init": 12.0, "sync": 320.0, "patch": 4.0, "config": 48.0})
+        stage_rows = _render_stage_pipeline("rom", "sync", pct=45, stage_durations={"init": 12.0, "sync": 200.0})
+        prog_lines = _render_progress_lines(stage_key="sync", subphase="Fetching", pct=45, tasks="551/1225")
         res_lines = _vm_telemetry_lines()
         preview_lines = [
             "🧪 <b>NOTIFICATION TEST (Progress Format Preview)</b>",
@@ -2316,8 +2587,8 @@ def main(argv: list[str] | None = None) -> int:
             f"🖥 <b>{host_key}:</b> <code>{html.escape(host)}</code>",
             f"📦 <b>Target:</b> <code>{html.escape(label)}</code>",
             "",
-            f"📈 <code>{_progress_bar(40)} (8000/20000)</code>",
-            "⏰ <b>Elapsed:</b> <code>6m 24s</code>",
+            *(f"📈 <code>{html.escape(pl)}</code>" for pl in prog_lines),
+            "⏰ <b>Elapsed:</b> <code>3m 32s</code>",
             "",
             "🧭 <b>Build Stages:</b>",
             *(f"<code>{html.escape(row)}</code>" for row in stage_rows),

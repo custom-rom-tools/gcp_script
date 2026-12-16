@@ -297,8 +297,10 @@ def main() -> int:
         print(">>> [PATCH] No matching .patch files found for target. Source tree ready.")
         return 0
 
-    print(f">>> [PATCH] Found {len(patch_files)} patch(es) to process from {patches_root.name}:")
-    for pf in patch_files:
+    total_patches = len(patch_files)
+    print(f">>> [PATCH] Found {total_patches} patch(es) to process from {patches_root.name}:")
+    for idx, pf in enumerate(patch_files, start=1):
+        print(f">>> [PATCH] Applying ({idx}/{total_patches}): {pf.name}", flush=True)
         apply_patch_file(work_dir, pf)
 
     print(">>> [PATCH] All patches processed. Source tree is ready for build.")

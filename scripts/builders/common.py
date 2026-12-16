@@ -410,6 +410,12 @@ def upload_artifacts(
         "DEFAULT_GOFILE_UPLOAD": "true" if gofile_upload else "false",
     }
     announce_stage("upload", f"Upload Release ({remote_subdir})")
+    try:
+        from shared.notify import clear_upload_progress
+
+        clear_upload_progress()
+    except Exception:
+        pass
     print(f"\n>>> Uploading artifacts to {remote_subdir}...", flush=True)
     rc = run_command(" ".join(uploader_cmd), cwd=work_dir, check=False, env=env)
     if rc != 0:

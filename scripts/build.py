@@ -43,7 +43,7 @@ from builders.common import (
     load_env,
     upload_artifacts,
 )  # noqa: E402
-from shared.notify import notify_build_result, notify_upload_result, notify_vm_status  # noqa: E402
+from shared.notify import BuildProgressReporter, notify_build_result, notify_upload_result, notify_vm_status  # noqa: E402
 from builders.kernel import run_cli as run_kernel_cli  # noqa: E402
 from builders.linux import run_cli as run_linux_cli  # noqa: E402
 from builders.port_rom import run_cli as run_port_rom_cli  # noqa: E402
@@ -271,6 +271,7 @@ def _handle_build_cancel(
     *,
     remote_subdir: str = "",
     upload_files: list[Path] | None = None,
+    tracked_tg: dict[str, int] | None = None,
 ) -> int:
     print(f"\n>>> [CANCELLED] {message}", flush=True)
     subprocess.run(
@@ -292,6 +293,7 @@ def _handle_build_cancel(
                 duration_secs=elapsed,
                 target_desc=target_desc,
                 cancelled=True,
+                tracked_tg=tracked_tg,
             )
         elif not env_truthy("GCP_FARM_PER_TARGET_NOTIFY", False):
             notify_build_result([], [], cancelled=True, duration_secs=elapsed, target_desc=target_desc)
@@ -341,6 +343,13 @@ def main(argv: list[str] | None = None) -> int:
             print(f"    Type     : {build_type}")
             return 0
 
+        reporter = BuildProgressReporter(
+            target_desc,
+            start_ts,
+            work_dir=str(artifact_path.parent),
+        )
+        reporter.start()
+        tracked_tg: dict[str, int] = {}
         try:
             ok = reupload_artifact(
                 artifact_path,
@@ -351,6 +360,8 @@ def main(argv: list[str] | None = None) -> int:
                 gofile_upload,
             )
         except KeyboardInterrupt:
+            reporter.stop()
+            tracked_tg = reporter.tracked_tg_ids
             return _handle_build_cancel(
                 args,
                 target_desc,
@@ -359,8 +370,11 @@ def main(argv: list[str] | None = None) -> int:
                 "Re-upload interrupted by user.",
                 remote_subdir=remote_subdir,
                 upload_files=[artifact_path],
+                tracked_tg=tracked_tg,
             )
         except subprocess.CalledProcessError as exc:
+            reporter.stop()
+            tracked_tg = reporter.tracked_tg_ids
             if exc.returncode in (130, 143):
                 return _handle_build_cancel(
                     args,
@@ -370,6 +384,7 @@ def main(argv: list[str] | None = None) -> int:
                     f"Re-upload stopped with signal exit {exc.returncode}.",
                     remote_subdir=remote_subdir,
                     upload_files=[artifact_path],
+                    tracked_tg=tracked_tg,
                 )
             elapsed = time.monotonic() - start_ts
             print(f"\n>>> [ERROR] Re-upload failed with exit code {exc.returncode}: {exc.cmd}")
@@ -379,10 +394,13 @@ def main(argv: list[str] | None = None) -> int:
                 duration_secs=elapsed,
                 target_desc=target_desc,
                 failed=True,
+                tracked_tg=tracked_tg,
             )
             maybe_shutdown(["reupload failed"], args, duration_secs=elapsed, label="Re-upload")
             return 1
         except Exception as exc:
+            reporter.stop()
+            tracked_tg = reporter.tracked_tg_ids
             elapsed = time.monotonic() - start_ts
             print(f"\n>>> [ERROR] {exc}")
             notify_upload_result(
@@ -391,9 +409,13 @@ def main(argv: list[str] | None = None) -> int:
                 duration_secs=elapsed,
                 target_desc=target_desc,
                 failed=True,
+                tracked_tg=tracked_tg,
             )
             maybe_shutdown(["reupload failed"], args, duration_secs=elapsed, label="Re-upload")
             return 1
+
+        reporter.stop()
+        tracked_tg = reporter.tracked_tg_ids
 
         if Path("/run/gcp-build-cancel-requested").exists():
             return _handle_build_cancel(
@@ -404,6 +426,7 @@ def main(argv: list[str] | None = None) -> int:
                 "Re-upload was cancelled.",
                 remote_subdir=remote_subdir,
                 upload_files=[artifact_path],
+                tracked_tg=tracked_tg,
             )
 
         new_links = get_new_upload_links(initial_links)
@@ -417,6 +440,7 @@ def main(argv: list[str] | None = None) -> int:
                 files=[artifact_path],
                 duration_secs=elapsed,
                 target_desc=target_desc,
+                tracked_tg=tracked_tg,
             )
             if not args.dry_run:
                 maybe_shutdown([], args, duration_secs=elapsed, label="Re-upload")
@@ -430,6 +454,7 @@ def main(argv: list[str] | None = None) -> int:
                 duration_secs=elapsed,
                 target_desc=target_desc,
                 failed=True,
+                tracked_tg=tracked_tg,
             )
             if not args.dry_run:
                 maybe_shutdown(["reupload failed"], args, duration_secs=elapsed, label="Re-upload")

@@ -438,6 +438,7 @@ def reset_all_dirty_repos(repo_root: Path) -> bool:
     normalized: list[str] = []
     failed: list[str] = []
     total = len(repos)
+    step = max(1, min(100, total // 20))
     is_tty = sys.stdout.isatty()
 
     with ThreadPoolExecutor(max_workers=workers) as executor:
@@ -456,7 +457,7 @@ def reset_all_dirty_repos(repo_root: Path) -> bool:
                 failed.append(rel)
             elif changed and rel:
                 normalized.append(rel)
-            if done % 250 == 0 or done == total:
+            if done % step == 0 or done == total:
                 if is_tty:
                     print(f"\r>>> [CLEAN] Checked {done}/{total} repositories...", end="", flush=True)
                 else:
