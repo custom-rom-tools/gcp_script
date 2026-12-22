@@ -25,6 +25,7 @@ if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 from shared.config import find_repo_root, get_build_defaults, get_display_name, load_config, load_env_files
+from shared.log_clean import clean_log_file, clean_log_text, strip_ansi
 
 TELEGRAM_MAX_LEN = 4096
 DISCORD_DESC_MAX_LEN = 3900
@@ -47,7 +48,6 @@ _RATE_LOCK = threading.Lock()
 _NEXT_ALLOWED_AT: dict[str, float] = {}
 
 _LINK_PREFIX_RE = re.compile(r"^\[\d{4}-\d{2}-\d{2}[^\]]+\]\s*")
-_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 _NINJA_PROGRESS_RE = re.compile(r"^\[\s*(\d+)%\s+(\d+)/(\d+)[^\]]*\]\s*(.*)$")
 _REPO_SYNC_PCT_RE = re.compile(r"(Fetching|Checking out|Syncing)(?:\s+(?:projects|files))?:\s*(\d+)%\s*\((\d+)/(\d+)\)", re.IGNORECASE)
 _GIT_PROGRESS_RE = re.compile(r"(Receiving objects|Resolving deltas|Compressing objects):\s*(\d+)%\s*\((\d+)/(\d+)\)", re.IGNORECASE)
@@ -139,6 +139,9 @@ _STAGE_WAKE_EVENT = threading.Event()
 _UPLOAD_PROGRESS_LOCK = threading.Lock()
 _UPLOAD_PROGRESS_MEM: dict[str, dict] = {}
 _DEFAULT_UPLOAD_PROGRESS_PATH = Path("/tmp/.gcp_upload_progress.json")
+_UPLOAD_FAILURE_LOCK = threading.Lock()
+_UPLOAD_FAILURES_MEM: list[dict] = []
+_DEFAULT_UPLOAD_FAILURES_PATH = Path("/tmp/.gcp_upload_failures.json")
 
 _TELEMETRY_LOCK = threading.Lock()
 _PREV_CPU_SAMPLE: tuple[int, int] | None = None
@@ -234,6 +237,68 @@ def read_upload_progress() -> list[dict]:
             except Exception:
                 pass
         return [dict(v) for v in _UPLOAD_PROGRESS_MEM.values() if isinstance(v, dict)]
+
+
+def _upload_failures_file() -> Path:
+    raw = os.environ.get("GCP_BUILD_UPLOAD_FAILURES", "").strip()
+    return Path(raw) if raw else _DEFAULT_UPLOAD_FAILURES_PATH
+
+
+def clear_upload_failures() -> None:
+    """Clear recorded upload provider failures for the current build/re-upload target."""
+    with _UPLOAD_FAILURE_LOCK:
+        _UPLOAD_FAILURES_MEM.clear()
+        path = _upload_failures_file()
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def record_upload_failure(provider: str, reason: str, target: str = "") -> None:
+    """Persist an upload provider failure and reason so final Telegram/Discord cards report it."""
+    prov = (provider or "Upload").strip()
+    msg = (reason or "Upload failed").strip()
+    tgt = (target or "").strip("/")
+    entry = {"provider": prov, "reason": msg, "target": tgt}
+    path = _upload_failures_file()
+    with _UPLOAD_FAILURE_LOCK:
+        if not _UPLOAD_FAILURES_MEM and path.is_file():
+            try:
+                loaded = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(loaded, list):
+                    _UPLOAD_FAILURES_MEM.extend(item for item in loaded if isinstance(item, dict))
+            except Exception:
+                pass
+        replaced = False
+        for idx, existing in enumerate(_UPLOAD_FAILURES_MEM):
+            if existing.get("provider") == prov and existing.get("target", "") == tgt:
+                _UPLOAD_FAILURES_MEM[idx] = entry
+                replaced = True
+                break
+        if not replaced:
+            _UPLOAD_FAILURES_MEM.append(entry)
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(_UPLOAD_FAILURES_MEM), encoding="utf-8")
+            os.replace(tmp, path)
+        except OSError:
+            pass
+
+
+def read_upload_failures() -> list[dict]:
+    """Return recorded upload provider failures for the active build/re-upload target."""
+    path = _upload_failures_file()
+    with _UPLOAD_FAILURE_LOCK:
+        if path.is_file():
+            try:
+                loaded = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(loaded, list):
+                    return [dict(item) for item in loaded if isinstance(item, dict)]
+            except Exception:
+                pass
+        return [dict(item) for item in _UPLOAD_FAILURES_MEM if isinstance(item, dict)]
 
 
 def _load_runtime_env() -> None:
@@ -800,7 +865,8 @@ def _request_json(
 ) -> tuple[bool, dict]:
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
     attempts = (1 + RATE_LIMIT_MAX_RETRIES) if retry_on_429 else 1
-    for attempt in range(1, attempts + 1):
+    network_attempts = max(attempts, 2)
+    for attempt in range(1, network_attempts + 1):
         _reserve_rate_slot(rate_key, min_gap)
         req = urllib.request.Request(
             url,
@@ -835,13 +901,16 @@ def _request_json(
                 cooldown = (retry_after + 0.5) if retry_after > 0 else (5.0 * attempt)
                 _record_rate_cooldown(rate_key, cooldown)
                 if retry_on_429 and attempt < attempts:
-                    print(f">>> [WARN] {service} HTTP 429: waiting {cooldown:.1f}s before retry ({attempt}/{attempts - 1})", flush=True)
+                    print(f"\n>>> [WARN] {service} HTTP 429: waiting {cooldown:.1f}s before retry ({attempt}/{attempts - 1})", flush=True)
                     time.sleep(min(cooldown, RATE_LIMIT_MAX_SLEEP_SECS))
                     continue
-            print(f">>> [WARN] {service} HTTP {exc.code}: {body or exc.reason}", flush=True)
+            print(f"\n>>> [WARN] {service} HTTP {exc.code}: {body or exc.reason}", flush=True)
             return False, {"http_code": exc.code, "body": body, **parsed_err}
         except Exception as exc:
-            print(f">>> [WARN] {service} request failed: {type(exc).__name__}", flush=True)
+            if attempt < network_attempts:
+                time.sleep(min(1.0 * attempt, 3.0))
+                continue
+            print(f"\n>>> [WARN] {service} request failed: {type(exc).__name__}", flush=True)
             return False, {}
     return False, {}
 
@@ -856,7 +925,8 @@ def _post_request(
     retry_on_429: bool = True,
 ) -> bool:
     attempts = (1 + RATE_LIMIT_MAX_RETRIES) if retry_on_429 else 1
-    for attempt in range(1, attempts + 1):
+    network_attempts = max(attempts, 2)
+    for attempt in range(1, network_attempts + 1):
         _reserve_rate_slot(rate_key, min_gap)
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
@@ -881,13 +951,16 @@ def _post_request(
                 cooldown = (retry_after + 0.5) if retry_after > 0 else (5.0 * attempt)
                 _record_rate_cooldown(rate_key, cooldown)
                 if retry_on_429 and attempt < attempts:
-                    print(f">>> [WARN] {service} HTTP 429: waiting {cooldown:.1f}s before retry ({attempt}/{attempts - 1})", flush=True)
+                    print(f"\n>>> [WARN] {service} HTTP 429: waiting {cooldown:.1f}s before retry ({attempt}/{attempts - 1})", flush=True)
                     time.sleep(min(cooldown, RATE_LIMIT_MAX_SLEEP_SECS))
                     continue
-            print(f">>> [WARN] {service} HTTP {exc.code}: {body or exc.reason}", flush=True)
+            print(f"\n>>> [WARN] {service} HTTP {exc.code}: {body or exc.reason}", flush=True)
             return False
         except Exception as exc:
-            print(f">>> [WARN] {service} request failed: {type(exc).__name__}", flush=True)
+            if attempt < network_attempts:
+                time.sleep(min(1.0 * attempt, 3.0))
+                continue
+            print(f"\n>>> [WARN] {service} request failed: {type(exc).__name__}", flush=True)
             return False
     return False
 
@@ -1217,12 +1290,15 @@ def _extract_failure_tail(max_lines: int = 25, log_path: Path | None = None) -> 
         with newest.open("rb") as fh:
             if size > 524288:
                 fh.seek(size - 524288)
-            raw = fh.read().decode("utf-8", errors="replace").replace("\r", "\n")
+            raw_bytes = fh.read()
+        raw = raw_bytes.decode("utf-8", errors="replace")
+        if size > 524288 and "\n" in raw:
+            raw = raw.split("\n", 1)[1]
     except OSError:
         return "", None
 
-    clean_lines = [_ANSI_ESCAPE_RE.sub("", ln).rstrip() for ln in raw.splitlines()]
-    clean_lines = [ln for ln in clean_lines if ln.strip()]
+    cleaned = clean_log_text(raw)
+    clean_lines = [ln for ln in cleaned.splitlines() if ln.strip()]
     if not clean_lines:
         return "", None
 
@@ -1282,7 +1358,7 @@ def _parse_log_snapshot(log_path: Path | None = None) -> dict:
     except OSError:
         return {"stage_key": "init", "stage": "Running", "subphase": "", "pct": None, "tasks": ""}
 
-    lines = [_ANSI_ESCAPE_RE.sub("", ln).strip() for ln in raw.splitlines() if ln.strip()]
+    lines = [strip_ansi(ln).strip() for ln in raw.splitlines() if ln.strip()]
     stage_key = ""
     stage = ""
     subphase = ""
@@ -1450,6 +1526,28 @@ def _format_links_tg(links: list[str]) -> list[str]:
     return rows
 
 
+def _format_upload_failures_tg(upload_failures: list[dict] | None) -> list[str]:
+    rows: list[str] = []
+    for item in upload_failures or ():
+        prov = str(item.get("provider") or "Upload").strip()
+        reason = str(item.get("reason") or "Upload failed").strip()
+        target = str(item.get("target") or "").strip("/")
+        tgt_prefix = f"[{html.escape(target)}] " if target else ""
+        rows.append(f"  • {tgt_prefix}<b>{html.escape(prov)}:</b> <code>{html.escape(reason)}</code>")
+    return rows
+
+
+def _format_upload_failures_dc(upload_failures: list[dict] | None) -> str:
+    rows: list[str] = []
+    for item in upload_failures or ():
+        prov = str(item.get("provider") or "Upload").strip()
+        reason = str(item.get("reason") or "Upload failed").strip()
+        target = str(item.get("target") or "").strip("/")
+        tgt_prefix = f"[{target}] " if target else ""
+        rows.append(f"- {tgt_prefix}**{prov}:** `{reason}`")
+    return "\n".join(rows)[:1000]
+
+
 def _send_download_links_card(
     target_label: str,
     links: list[str],
@@ -1457,33 +1555,44 @@ def _send_download_links_card(
     host: str,
     batch_suffix: str = "",
     duration_secs: float | None = None,
+    upload_failures: list[dict] | None = None,
     has_tg: bool = True,
     has_dc: bool = True,
     tracked_tg: dict[str, int] | None = None,
 ) -> dict[str, bool]:
-    """Send standalone Download Links card to Telegram and Discord."""
+    """Send standalone Download Links card to Telegram and Discord, highlighting any partial failures."""
     dur_str = _format_duration(duration_secs)
+    failed_uploads = list(upload_failures) if upload_failures is not None else read_upload_failures()
+    has_partial_fail = bool(failed_uploads)
     tg_ok = False
     dc_ok = False
     if has_tg:
+        title_text = f"DOWNLOAD LINKS (PARTIAL){batch_suffix}" if has_partial_fail else f"DOWNLOAD LINKS{batch_suffix}"
+        title_icon = "⚠️" if has_partial_fail else "🔗"
         link_lines = [
-            f"🔗 <b>DOWNLOAD LINKS{html.escape(batch_suffix)}</b>",
+            f"{title_icon} <b>{html.escape(title_text)}</b>",
             "━━━━━━━━━━━━━━━━",
             f"📦 <b>Target:</b> <code>{html.escape(target_label)}</code>",
         ]
         if dur_str:
             link_lines.append(f"⏰ <b>Elapsed:</b> <code>{html.escape(dur_str)}</code>")
         link_lines.extend(["", *_format_links_tg(links)])
+        if failed_uploads:
+            link_lines.extend(["", "❌ <b>Failed Uploads:</b>", *_format_upload_failures_tg(failed_uploads)])
         link_lines.append(f"\n🕒 <i>Completed {_format_timestamp()}</i>")
         tg_ok = _deliver_final_telegram_card("\n".join(link_lines), tracked_tg)
     if has_dc:
         dc_fields: list[dict] = [{"name": "Links", "value": "\n".join(f"- {l}" for l in links)[:1000], "inline": False}]
+        if failed_uploads:
+            dc_fields.append({"name": "❌ Failed Uploads", "value": _format_upload_failures_dc(failed_uploads), "inline": False})
         if dur_str:
             dc_fields.append({"name": "Elapsed", "value": f"`{dur_str}`", "inline": True})
+        dc_title = f"⚠️ Download Links (Partial){batch_suffix}" if has_partial_fail else f"🔗 Download Links{batch_suffix}"
+        dc_color = 0xFAA61A if has_partial_fail else 0x57F287
         dc_ok = send_discord(
-            f"🔗 Download Links{batch_suffix}",
+            dc_title,
             f"**Target:** `{target_label}`",
-            color=0x57F287,
+            color=dc_color,
             fields=dc_fields,
             footer=f"VM: {host}",
         )
@@ -1561,10 +1670,12 @@ def _host_label() -> tuple[str, str]:
     return key, host
 
 
-def _format_target_block_tg(target_desc: str, variant: str = "", work_dir: str = "") -> list[str]:
+def _format_target_block_tg(target_desc: str, variant: str = "", work_dir: str = "", disk: str = "") -> list[str]:
     parsed = _parse_target_details(target_desc)
     host_key, host = _host_label()
     rows = [f"🖥 <b>{host_key}:</b> <code>{html.escape(host)}</code>"]
+    if disk:
+        rows.append(f"💾 <b>Disk:</b> <code>{html.escape(disk)}</code>")
     if parsed["target"]:
         ver_str = f" (Android {parsed['version']})" if parsed["version"] else ""
         flav_str = f" [{parsed['flavor'].upper()}]" if parsed["flavor"] else ""
@@ -1639,9 +1750,11 @@ def notify_build_start(
     clean_workspace: bool | None = None,
     batch_info: str = "",
     batch_items: list[str] | None = None,
+    disk: str = "",
 ) -> dict[str, bool]:
     """Send formatted build-started (or batch-started) notification to Telegram and Discord."""
     _load_runtime_env()
+    disk_name = (disk or os.environ.get("GCP_BUILD_DISK", "")).strip()
     has_tg, has_dc = _has_telegram(), _has_discord()
     if not has_tg and not has_dc:
         print(
@@ -1673,7 +1786,7 @@ def notify_build_start(
     tg_lines = [
         header,
         "━━━━━━━━━━━━━━━━━━",
-        *_format_target_block_tg(target_desc, variant=variant, work_dir=work_dir),
+        *_format_target_block_tg(target_desc, variant=variant, work_dir=work_dir, disk=disk_name),
     ]
     if batch_items:
         tg_lines.append(f"📋 <b>Queue ({len(batch_items)}):</b>")
@@ -1694,6 +1807,8 @@ def notify_build_start(
     tg_lines.append(f"🕒 <b>Started:</b> {_format_timestamp()}")
 
     dc_fields = [{"name": "VM", "value": f"`{host}`", "inline": True}]
+    if disk_name:
+        dc_fields.append({"name": "Disk", "value": f"`{disk_name}`", "inline": True})
     if parsed["target"]:
         dc_fields.append({"name": "Target", "value": f"`{parsed['target']}`", "inline": True})
     if parsed["device"]:
@@ -1953,7 +2068,7 @@ class BuildProgressReporter:
 
         raw = chunk.decode("utf-8", errors="replace").replace("\r", "\n")
         for line in raw.splitlines():
-            ln = _ANSI_ESCAPE_RE.sub("", line).strip()
+            ln = strip_ansi(line).strip()
             if not ln:
                 continue
             low = ln.lower()
@@ -2233,6 +2348,7 @@ def notify_build_result(
     failures: list[str],
     upload_links: list[str] | None = None,
     *,
+    upload_failures: list[dict] | None = None,
     cancelled: bool = False,
     duration_secs: float | None = None,
     stage_durations: dict[str, float] | None = None,
@@ -2255,6 +2371,7 @@ def notify_build_result(
     target_label = _target_display_label(target_desc, parsed=parsed)
     dur_str = _format_duration(duration_secs)
     links = _clean_links(upload_links)
+    failed_uploads = list(upload_failures) if upload_failures is not None else read_upload_failures()
     batch_suffix = f" {batch_info}" if batch_info else ""
 
     if cancelled:
@@ -2331,69 +2448,89 @@ def notify_build_result(
         footer=f"VM: {host}",
     ) if has_dc else False
 
-    # Message 3: Separate Download Links (on success) or Error Log / File / Gofile Link (on failure)
+    # Message 3: Separate Download Links (or Upload Failed notice) / Error Log on build failure
     if links and (not failures or successes) and not cancelled:
         _send_download_links_card(
             target_label,
             links,
             host=host,
             batch_suffix=batch_suffix,
+            upload_failures=failed_uploads,
             has_tg=has_tg,
             has_dc=has_dc,
+        )
+    elif failed_uploads and not links and not cancelled:
+        notify_upload_result(
+            upload_failures=failed_uploads,
+            target_desc=target_desc,
+            failed=True,
         )
 
     if failures:
         full_log = _find_latest_build_log(work_dir=work_dir)
-        error_tail, snippet_file = _extract_failure_tail(max_lines=22, log_path=full_log)
-        gofile_url = ""
+        tmp_clean_dir: Path | None = None
+        send_log: Path | None = full_log
+        if full_log is not None and full_log.is_file():
+            try:
+                tmp_clean_dir = Path(tempfile.mkdtemp(prefix="gcp_clean_log_"))
+                send_log = clean_log_file(full_log, tmp_clean_dir / full_log.name)
+            except Exception:
+                send_log = full_log
 
-        if has_tg:
-            sent_log_doc = False
-            if full_log is not None and full_log.is_file():
-                try:
-                    log_size = full_log.stat().st_size
-                except OSError:
-                    log_size = 0
-                if 0 < log_size <= LOG_FILE_MAX_BYTES:
-                    caption = _build_error_log_caption(batch_suffix, target_label, error_tail)
-                    sent_log_doc = send_telegram_document(full_log, caption=caption)
-                if not sent_log_doc and log_size > 0:
-                    gofile_url = _upload_log_to_gofile(full_log)
+        try:
+            error_tail, snippet_file = _extract_failure_tail(max_lines=22, log_path=send_log)
+            gofile_url = ""
 
-            if not sent_log_doc:
-                err_lines = [
-                    f"📄 <b>ERROR LOG{html.escape(batch_suffix)}</b>",
-                    "━━━━━━━━━━━━━━━━",
-                    f"📦 <b>Target:</b> <code>{html.escape(target_label)}</code>",
-                ]
-                if gofile_url:
-                    err_lines.append(f"🔗 <b>Full Log (Gofile):</b> <a href=\"{html.escape(gofile_url)}\">{html.escape(gofile_url)}</a>")
-                if error_tail:
-                    err_lines.append(f"\n<pre>{html.escape(error_tail[-1800:])}</pre>")
-                elif failures:
-                    err_lines.append(f"\n❌ <code>{html.escape(failures[-1])}</code>")
-                send_telegram("\n".join(err_lines))
-                if not gofile_url and snippet_file and snippet_file.is_file():
-                    send_telegram_document(snippet_file, caption=f"📄 Error tail for <code>{html.escape(target_label or host)}</code>")
+            if has_tg:
+                sent_log_doc = False
+                if send_log is not None and send_log.is_file():
+                    try:
+                        log_size = send_log.stat().st_size
+                    except OSError:
+                        log_size = 0
+                    if 0 < log_size <= LOG_FILE_MAX_BYTES:
+                        caption = _build_error_log_caption(batch_suffix, target_label, error_tail)
+                        sent_log_doc = send_telegram_document(send_log, caption=caption)
+                    if not sent_log_doc and log_size > 0:
+                        gofile_url = _upload_log_to_gofile(send_log)
 
-        if has_dc:
-            sent_dc_doc = False
-            if full_log is not None and full_log.is_file():
-                try:
-                    dc_log_size = full_log.stat().st_size
-                except OSError:
-                    dc_log_size = 0
-                if 0 < dc_log_size <= DISCORD_FILE_MAX_BYTES:
-                    sent_dc_doc = send_discord_file(full_log, title=f"📄 Error Log{batch_suffix}", description=target_label or host, color=0xED4245)
-                elif not gofile_url and dc_log_size > 0:
-                    gofile_url = _upload_log_to_gofile(full_log)
-            if not sent_dc_doc:
-                dc_err_fields: list[dict] = []
-                if gofile_url:
-                    dc_err_fields.append({"name": "Full Log (Gofile)", "value": gofile_url, "inline": False})
-                if error_tail:
-                    dc_err_fields.append({"name": "Last Log Lines", "value": f"```\n{error_tail[-950:]}\n```", "inline": False})
-                send_discord(f"📄 Error Log{batch_suffix}", f"**Target:** `{target_label or host}`", color=0xED4245, fields=dc_err_fields, footer=f"VM: {host}")
+                if not sent_log_doc:
+                    err_lines = [
+                        f"📄 <b>ERROR LOG{html.escape(batch_suffix)}</b>",
+                        "━━━━━━━━━━━━━━━━",
+                        f"📦 <b>Target:</b> <code>{html.escape(target_label)}</code>",
+                    ]
+                    if gofile_url:
+                        err_lines.append(f"🔗 <b>Full Log (Gofile):</b> <a href=\"{html.escape(gofile_url)}\">{html.escape(gofile_url)}</a>")
+                    if error_tail:
+                        err_lines.append(f"\n<pre>{html.escape(error_tail[-1800:])}</pre>")
+                    elif failures:
+                        err_lines.append(f"\n❌ <code>{html.escape(failures[-1])}</code>")
+                    send_telegram("\n".join(err_lines))
+                    if not gofile_url and snippet_file and snippet_file.is_file():
+                        send_telegram_document(snippet_file, caption=f"📄 Error tail for <code>{html.escape(target_label or host)}</code>")
+
+            if has_dc:
+                sent_dc_doc = False
+                if send_log is not None and send_log.is_file():
+                    try:
+                        dc_log_size = send_log.stat().st_size
+                    except OSError:
+                        dc_log_size = 0
+                    if 0 < dc_log_size <= DISCORD_FILE_MAX_BYTES:
+                        sent_dc_doc = send_discord_file(send_log, title=f"📄 Error Log{batch_suffix}", description=target_label or host, color=0xED4245)
+                    elif not gofile_url and dc_log_size > 0:
+                        gofile_url = _upload_log_to_gofile(send_log)
+                if not sent_dc_doc:
+                    dc_err_fields: list[dict] = []
+                    if gofile_url:
+                        dc_err_fields.append({"name": "Full Log (Gofile)", "value": gofile_url, "inline": False})
+                    if error_tail:
+                        dc_err_fields.append({"name": "Last Log Lines", "value": f"```\n{error_tail[-950:]}\n```", "inline": False})
+                    send_discord(f"📄 Error Log{batch_suffix}", f"**Target:** `{target_label or host}`", color=0xED4245, fields=dc_err_fields, footer=f"VM: {host}")
+        finally:
+            if tmp_clean_dir is not None:
+                shutil.rmtree(tmp_clean_dir, ignore_errors=True)
 
     return {"telegram": tg_ok, "discord": dc_ok}
 
@@ -2506,6 +2643,7 @@ def notify_upload_result(
     files: list[Path] | None = None,
     *,
     raw_links: list[str] | None = None,
+    upload_failures: list[dict] | None = None,
     duration_secs: float | None = None,
     target_desc: str = "",
     failed: bool = False,
@@ -2520,6 +2658,7 @@ def notify_upload_result(
 
     host_key, host = _host_label()
     links = _clean_links(raw_links) if raw_links else []
+    failed_uploads = list(upload_failures) if upload_failures is not None else read_upload_failures()
     for provider, label, url in uploaded_links or ():
         prefix = f"[{remote_subdir}] " if remote_subdir else ""
         links.append(f"{prefix}[{provider}] {label} -> {url}")
@@ -2570,16 +2709,27 @@ def notify_upload_result(
             tg_lines.append(f"📁 <b>Folder:</b> <code>{html.escape(remote_subdir)}</code>")
         if dur_str:
             tg_lines.append(f"⏰ <b>Elapsed:</b> <code>{html.escape(dur_str)}</code>")
-        tg_lines.append("\nNo upload provider returned a download link.")
+        if failed_uploads:
+            tg_lines.append("\n<b>❌ Failed Uploads:</b>")
+            tg_lines.extend(_format_upload_failures_tg(failed_uploads))
+        else:
+            tg_lines.append("\nNo upload provider returned a download link.")
         tg_lines.append(f"🕒 <i>Failed {_format_timestamp()}</i>")
         dc_fields = [{"name": "Folder", "value": f"`{remote_subdir}`", "inline": True}] if remote_subdir else []
         if dur_str:
             dc_fields.append({"name": "Elapsed", "value": f"`{dur_str}`", "inline": True})
+        if failed_uploads:
+            dc_fields.append({"name": "❌ Failed Uploads", "value": _format_upload_failures_dc(failed_uploads), "inline": False})
+        dc_desc = (
+            f"**Target:** `{target_label}`\nSee failed upload provider details below."
+            if failed_uploads
+            else f"**Target:** `{target_label}`\nNo upload provider returned a download link."
+        )
         return {
             "telegram": _deliver_final_telegram_card("\n".join(tg_lines), tracked_tg) if has_tg else False,
             "discord": send_discord(
                 "❌ UPLOAD FAILED",
-                f"**Target:** `{target_label}`\nNo upload provider returned a download link.",
+                dc_desc,
                 color=0xED4245,
                 fields=dc_fields,
                 footer=f"VM: {host}",
@@ -2591,6 +2741,7 @@ def notify_upload_result(
         links,
         host=host,
         duration_secs=duration_secs,
+        upload_failures=failed_uploads,
         has_tg=has_tg,
         has_dc=has_dc,
         tracked_tg=tracked_tg,

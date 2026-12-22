@@ -101,6 +101,7 @@
   "machine_types": [
     {
       "type": "t2d-standard-8",
+      "default": true,
       "arch": "AMD Milan",
       "profile": "1:1 cores",
       "ram": "32GB",
@@ -128,6 +129,7 @@
     },
     {
       "type": "n2-custom-12-65536",
+      "default": true,
       "arch": "Intel IceLake",
       "profile": "custom",
       "ram": "64GB",
@@ -146,6 +148,7 @@
     },
     {
       "type": "t2d-standard-16",
+      "default": true,
       "arch": "AMD Milan",
       "profile": "1:1 cores",
       "ram": "64GB",
@@ -191,6 +194,7 @@
     },
     {
       "type": "c2d-standard-32",
+      "default": true,
       "arch": "AMD Milan",
       "profile": "compute",
       "ram": "128GB",

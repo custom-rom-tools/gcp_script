@@ -22,6 +22,17 @@ SF_HOST = "frs.sourceforge.net"
 
 _RSYNC_PROGRESS_RE = re.compile(r"^\s*([\d,]+)\s+(\d+)%\s+(\S+)")
 _RSYNC_XFR_RE = re.compile(r"\(xfr#(\d+),")
+_SF_SSH_OPTS = (
+    "-o", "BatchMode=yes",
+    "-o", "IdentitiesOnly=yes",
+    "-o", "StrictHostKeyChecking=no",
+    "-o", "UserKnownHostsFile=/dev/null",
+    "-o", "LogLevel=ERROR",
+    "-o", "ConnectTimeout=30",
+    "-o", "ServerAliveInterval=30",
+    "-o", "ServerAliveCountMax=6",
+)
+_SF_TRANSIENT_RCS = frozenset({10, 12, 30, 35, 255})
 
 
 def _emit_upload_progress(
@@ -137,7 +148,13 @@ def _run_curl_with_progress(
         raise
 
 
-def _run_rsync_with_progress(cmd: list[str], sizes: list[int], *, quiet_console: bool = False) -> int:
+def _run_rsync_with_progress(
+    cmd: list[str],
+    sizes: list[int],
+    *,
+    quiet_console: bool = False,
+    error_lines: list[str] | None = None,
+) -> int:
     """Run rsync attached to a PTY so stdout stays live while tracking byte progress."""
     total_bytes = sum(sizes)
     total_files = len(sizes)
@@ -204,6 +221,10 @@ def _run_rsync_with_progress(cmd: list[str], sizes: list[int], *, quiet_console:
                         status="uploading",
                     )
                     last_emit = now
+            elif error_lines is not None and not stripped.startswith(("sending incremental", "sent ", "total size")):
+                error_lines.append(stripped)
+                if len(error_lines) > 25:
+                    del error_lines[:-25]
 
     try:
         while True:
@@ -251,6 +272,8 @@ def _run_rsync_with_progress(cmd: list[str], sizes: list[int], *, quiet_console:
                 break
         rc = proc.wait()
     finally:
+        if buf.strip() and error_lines is not None:
+            error_lines.append(buf.strip())
         try:
             os.close(master_fd)
         except OSError:
@@ -282,26 +305,26 @@ def _sf_credentials() -> tuple[str, str]:
     return os.environ.get("SF_USER", "").strip(), os.environ.get("SF_PROJECT", "").strip()
 
 
-def get_sf_key() -> Path | None:
-    """Resolve SourceForge SSH private key from SF_KEY env, SF_KEY_PATH, or persistent files."""
+def resolve_sf_key() -> tuple[Path | None, str]:
+    """Resolve SourceForge SSH private key and return `(key_path, error_reason)`."""
     sf_key_b64 = os.environ.get("SF_KEY", "").strip()
     if sf_key_b64:
         key_file = Path("/tmp/sf_key")
         try:
             key_file.write_bytes(base64.b64decode(sf_key_b64))
             key_file.chmod(0o600)
-            return key_file
+            return key_file, ""
         except Exception as exc:
             print(f">>> [WARN] Could not decode SF_KEY base64: {exc}")
 
     env_path = os.environ.get("SF_KEY_PATH", "").strip()
-    candidates: list[Path] = []
+    candidates: list[Path] = [Path.home() / ".ssh" / "sf_key", Path.home() / ".ssh" / "sourceforge_key"]
     if env_path:
-        candidates.append(Path(env_path).expanduser())
+        candidates.insert(0, Path(env_path).expanduser())
     for target in ("rom", "port_rom", "recovery", "kernel", "linux"):
         disk_mnt = get_build_defaults(target)["disk_mount"].rstrip("/")
         candidates.append(Path(disk_mnt) / ".sf_key")
-    candidates.extend([Path.home() / "sf_key", Path.home() / ".ssh" / "sf_key", Path("/tmp/sf_key")])
+    candidates.extend([Path.home() / "sf_key", Path("/tmp/sf_key")])
 
     for c in candidates:
         if c.is_file() and c.stat().st_size > 0:
@@ -309,10 +332,79 @@ def get_sf_key() -> Path | None:
             if c.resolve() != key_file.resolve():
                 key_file.write_bytes(c.read_bytes())
             key_file.chmod(0o600)
-            return key_file
+            return key_file, ""
 
-    print(">>> [WARN] SourceForge upload enabled, but sf_key or SF_KEY was not found. Skipping SourceForge.")
-    return None
+    msg = "SourceForge SSH key missing (~/.ssh/sf_key or SF_KEY)"
+    print(f">>> [WARN] SourceForge upload enabled, but sf_key or SF_KEY was not found. Skipping SourceForge.")
+    return None, msg
+
+
+def get_sf_key() -> Path | None:
+    """Resolve SourceForge SSH private key from SF_KEY env, SF_KEY_PATH, or persistent files."""
+    key_file, _ = resolve_sf_key()
+    return key_file
+
+
+def _summarize_sf_error(lines: list[str], default_msg: str) -> str:
+    """Extract a concise single-line root cause from SF SSH/SFTP/rsync stderr/PTY output."""
+    clean = [re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", ln).strip() for ln in lines if ln and ln.strip()]
+    priority = (
+        "permission denied",
+        "kex_exchange_identification",
+        "connection reset",
+        "connection unexpectedly closed",
+        "connection refused",
+        "connection timed out",
+        "could not resolve hostname",
+        "no space left on device",
+        "couldn't create directory",
+        "rsync error:",
+    )
+    for key in priority:
+        for ln in clean:
+            if key in ln.lower():
+                return ln[:180]
+    for ln in reversed(clean):
+        if any(w in ln.lower() for w in ("error", "failed", "fatal", "closed", "denied", "timeout")):
+            return ln[:180]
+    return (clean[-1][:180] if clean else default_msg)
+
+
+def _sf_ssh_cmd(key_file: Path) -> str:
+    return "ssh " + " ".join([
+        "-i", shlex.quote(str(key_file)),
+        *_SF_SSH_OPTS,
+    ])
+
+
+def _ensure_sf_remote_dirs(sf_user: str, sf_project: str, clean_sub: str, key_file: Path) -> tuple[bool, str]:
+    """Ensure remote SourceForge FRS directory hierarchy exists using `-mkdir` with retries."""
+    dirs = [d for d in clean_sub.split("/") if d]
+    curr = f"/home/frs/project/{sf_project}"
+    # `-mkdir` tells sftp batch mode to continue if parent directories already exist.
+    sftp_cmds = "\n".join(f'-mkdir "{curr}/{"/".join(dirs[:i + 1])}"' for i in range(len(dirs))) + "\n"
+    last_err = ""
+    for attempt in range(1, 4):
+        sftp_res = subprocess.run(
+            ["sftp", "-b", "-", "-i", str(key_file), *_SF_SSH_OPTS, f"{sf_user}@{SF_HOST}"],
+            input=sftp_cmds,
+            text=True,
+            capture_output=True,
+            timeout=60,
+        )
+        if sftp_res.returncode in (-2, -15, 130, 143) or Path("/run/gcp-build-cancel-requested").exists():
+            raise KeyboardInterrupt
+        if sftp_res.returncode == 0:
+            return True, ""
+        raw_lines = (sftp_res.stderr or "").splitlines() + (sftp_res.stdout or "").splitlines()
+        last_err = _summarize_sf_error(raw_lines, f"sftp mkdir exited with code {sftp_res.returncode}")
+        if "permission denied" in last_err.lower():
+            return False, last_err
+        if attempt < 3:
+            wait_s = attempt * 2
+            print(f">>> [SF UPLOAD] SFTP dir check retry {attempt}/2 in {wait_s}s ({last_err})...", flush=True)
+            time.sleep(wait_s)
+    return False, last_err
 
 
 def upload_sf(
@@ -321,14 +413,22 @@ def upload_sf(
     key_file: Path | None,
     *,
     quiet_console: bool = False,
+    error_out: dict[str, str] | None = None,
 ) -> str | None:
     """Upload artifacts to SourceForge via rsync over SSH. Returns URL on success."""
+    def _fail(reason: str) -> None:
+        if error_out is not None:
+            error_out["SourceForge"] = reason
+
     if not key_file:
         print(">>> [INFO] SourceForge SSH key not available. Skipping SourceForge upload.")
+        _fail("SourceForge SSH key missing (~/.ssh/sf_key or SF_KEY)")
         return None
     sf_user, sf_project = _sf_credentials()
     if not sf_user or not sf_project:
-        print(">>> [WARN] SourceForge upload skipped: SF_USER and SF_PROJECT must be set in .env / environment.")
+        msg = "SF_USER or SF_PROJECT not set in .env / ~/.build_env"
+        print(f">>> [WARN] SourceForge upload skipped: {msg}.")
+        _fail(msg)
         return None
 
     clean_sub = remote_subdir.strip("/")
@@ -337,29 +437,38 @@ def upload_sf(
     sizes = _file_sizes(files)
 
     try:
-        dirs = clean_sub.split("/")
-        curr = f"/home/frs/project/{sf_project}"
-        sftp_cmds = "\n".join(f"mkdir {curr}/{'/'.join(dirs[:i + 1])}" for i in range(len(dirs))) + "\n"
-        sftp_res = subprocess.run(
-            ["sftp", "-i", str(key_file), "-o", "StrictHostKeyChecking=no", f"{sf_user}@{SF_HOST}"],
-            input=sftp_cmds,
-            text=True,
-            capture_output=True,
-            timeout=60,
-        )
-        if sftp_res.returncode in (-2, -15, 130, 143) or Path("/run/gcp-build-cancel-requested").exists():
-            raise KeyboardInterrupt
+        mkdir_ok, mkdir_err = _ensure_sf_remote_dirs(sf_user, sf_project, clean_sub, key_file)
+        if not mkdir_ok and "permission denied" in mkdir_err.lower():
+            _emit_upload_progress("SourceForge", done_bytes=0, total_bytes=sum(sizes), done_files=0, total_files=len(sizes), status="failed")
+            print(f">>> [WARN] SourceForge upload failed: {mkdir_err}")
+            _fail(mkdir_err)
+            return None
+        if mkdir_ok:
+            # Brief gap prevents frs.sourceforge.net from dropping rapid back-to-back SSH connections.
+            time.sleep(1.5)
 
-        ssh_cmd = f"ssh -q -i {shlex.quote(str(key_file))} -o StrictHostKeyChecking=no"
-        cmd = ["rsync", "-avz", "--partial", "--progress", "-e", ssh_cmd, *[str(f) for f in files], f"{sf_user}@{SF_HOST}:{dest}"]
-        rc = _run_rsync_with_progress(cmd, sizes, quiet_console=quiet_console)
-        if rc in (-2, -15, 130, 143) or Path("/run/gcp-build-cancel-requested").exists():
-            raise KeyboardInterrupt
-        if rc == 0:
-            url = f"https://sourceforge.net/projects/{sf_project}/files/{clean_sub}/"
-            print(f">>> [SF UPLOAD] Success! View at: {url}")
-            return url
-        print(f">>> [WARN] rsync exited with returncode {rc}")
+        ssh_cmd = _sf_ssh_cmd(key_file)
+        cmd = ["rsync", "-vz", "--partial", "--progress", "-e", ssh_cmd, *[str(f) for f in files], f"{sf_user}@{SF_HOST}:{dest}"]
+        last_reason = mkdir_err
+        for attempt in range(1, 4):
+            err_lines: list[str] = []
+            rc = _run_rsync_with_progress(cmd, sizes, quiet_console=quiet_console, error_lines=err_lines)
+            if rc in (-2, -15, 130, 143) or Path("/run/gcp-build-cancel-requested").exists():
+                raise KeyboardInterrupt
+            if rc == 0:
+                url = f"https://sourceforge.net/projects/{sf_project}/files/{clean_sub}/"
+                print(f">>> [SF UPLOAD] Success! View at: {url}")
+                return url
+            last_reason = _summarize_sf_error(err_lines, f"rsync exited with code {rc}")
+            print(f">>> [WARN] rsync attempt {attempt}/3 failed (exit {rc}): {last_reason}", flush=True)
+            if "permission denied" in last_reason.lower() or rc not in _SF_TRANSIENT_RCS or attempt >= 3:
+                break
+            wait_s = 2 if attempt == 1 else 5
+            print(f">>> [SF UPLOAD] Retrying SourceForge upload in {wait_s}s...", flush=True)
+            time.sleep(wait_s)
+
+        _emit_upload_progress("SourceForge", done_bytes=0, total_bytes=sum(sizes), done_files=0, total_files=len(sizes), status="failed")
+        _fail(last_reason or "SourceForge rsync failed")
         return None
     except Exception as exc:
         if isinstance(exc, KeyboardInterrupt):
@@ -373,6 +482,7 @@ def upload_sf(
             status="failed",
         )
         print(f">>> [WARN] SourceForge upload failed: {exc}")
+        _fail(str(exc))
         return None
 
 
@@ -390,7 +500,12 @@ def get_gofile_server() -> str:
     return "store3"
 
 
-def upload_fallback(files: list[Path], remote_subdir: str = "") -> list[tuple[str, str, str]]:
+def upload_fallback(
+    files: list[Path],
+    remote_subdir: str = "",
+    *,
+    errors_out: dict[str, str] | None = None,
+) -> list[tuple[str, str, str]]:
     """Upload artifacts to Gofile.io (single shared folder) with Filebin fallback."""
     if not files:
         return []
@@ -398,6 +513,7 @@ def upload_fallback(files: list[Path], remote_subdir: str = "") -> list[tuple[st
     print("\n>>> [GOFILE] Generating direct download links via Gofile.io (Single Folder Mode)...")
     gf_server = get_gofile_server()
     results: list[tuple[str, str, str]] = []
+    last_gf_err = ""
 
     main_art = next((f for f in files if f.suffix.lower() in {".zip", ".img"}), files[0])
     folder_name = main_art.stem
@@ -489,10 +605,14 @@ def upload_fallback(files: list[Path], remote_subdir: str = "") -> list[tuple[st
                         )
                         print(f"    ✔ Uploaded {f.name} into Gofile folder")
                         break
-                    print(f">>> [WARN] Gofile API returned status: {resp.get('status')}")
+                    last_gf_err = f"Gofile API returned status: {resp.get('status')}"
+                    print(f">>> [WARN] {last_gf_err}")
+                else:
+                    last_gf_err = f"curl exited with code {rc}"
             except KeyboardInterrupt:
                 raise
             except Exception as exc:
+                last_gf_err = str(exc)
                 if attempt == 2:
                     print(f">>> [WARN] Gofile upload exception for {f.name}: {exc}")
             finally:
@@ -510,6 +630,9 @@ def upload_fallback(files: list[Path], remote_subdir: str = "") -> list[tuple[st
             total_files=total_files,
             status="failed",
         )
+        if errors_out is not None:
+            detail = last_gf_err or "upload failed"
+            errors_out["Gofile"] = f"{len(failed_files)}/{total_files} file(s) failed ({detail})"
 
     if gofile_uploaded and gofile_folder_link:
         print("\n" + "=" * 64)
@@ -527,6 +650,7 @@ def upload_fallback(files: list[Path], remote_subdir: str = "") -> list[tuple[st
         bin_prefix = (os.environ.get("SF_PROJECT", "").strip() or "builds")[:20]
         bin_id = f"{bin_prefix}-{folder_name[:24]}-{int(time.time())}".lower().replace("_", "-").replace(" ", "-")
         fb_uploaded: list[Path] = []
+        last_fb_err = ""
         fb_sizes = _file_sizes(failed_files)
         fb_total = sum(fb_sizes)
         fb_done_b = 0
@@ -572,9 +696,14 @@ def upload_fallback(files: list[Path], remote_subdir: str = "") -> list[tuple[st
                             status="done" if fb_done_f == len(failed_files) else "uploading",
                         )
                         print(f"    ✔ Uploaded {f.name} to Filebin bin {bin_id}")
+                    else:
+                        last_fb_err = "unexpected Filebin response"
+                else:
+                    last_fb_err = f"curl exited with code {rc}"
             except KeyboardInterrupt:
                 raise
             except Exception as exc:
+                last_fb_err = str(exc)
                 print(f">>> [WARN] Filebin fallback exception for {f.name}: {exc}")
             finally:
                 tmp_fb.unlink(missing_ok=True)
@@ -583,7 +712,9 @@ def upload_fallback(files: list[Path], remote_subdir: str = "") -> list[tuple[st
             bin_link = f"https://filebin.net/{bin_id}"
             fb_label = f"{bin_id} ({len(fb_uploaded)} files)" if len(fb_uploaded) > 1 else bin_id
             results.append(("Filebin", fb_label, bin_link))
-        else:
+            if errors_out is not None and "Gofile" in errors_out:
+                errors_out["Gofile"] += " (Filebin fallback succeeded)"
+        if len(fb_uploaded) < len(failed_files):
             _emit_upload_progress(
                 "Filebin",
                 done_bytes=fb_done_b,
@@ -592,5 +723,8 @@ def upload_fallback(files: list[Path], remote_subdir: str = "") -> list[tuple[st
                 total_files=len(failed_files),
                 status="failed",
             )
+            if errors_out is not None:
+                miss_n = len(failed_files) - len(fb_uploaded)
+                errors_out["Filebin"] = f"{miss_n}/{len(failed_files)} file(s) failed ({last_fb_err or 'upload failed'})"
 
     return results

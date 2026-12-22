@@ -33,7 +33,7 @@ for _p in (
     if _p not in sys.path:
         sys.path.append(_p)
 
-from shared.config import get_build_defaults
+from shared.config import get_build_defaults, kernel_artifact_target
 
 from builders.common import (
     banner,
@@ -43,7 +43,14 @@ from builders.common import (
     load_env,
     upload_artifacts,
 )  # noqa: E402
-from shared.notify import BuildProgressReporter, notify_build_result, notify_upload_result, notify_vm_status  # noqa: E402
+from shared.notify import (  # noqa: E402
+    BuildProgressReporter,
+    clear_upload_failures,
+    notify_build_result,
+    notify_upload_result,
+    notify_vm_status,
+    read_upload_failures,
+)
 from builders.kernel import run_cli as run_kernel_cli  # noqa: E402
 from builders.linux import run_cli as run_linux_cli  # noqa: E402
 from builders.port_rom import run_cli as run_port_rom_cli  # noqa: E402
@@ -73,7 +80,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--enforcing", action="store_true", help="Keep SELinux enforcing on port-rom boot.img (default: permissive bring-up)")
     parser.add_argument("--dev", "--device", default=None, help="Target device code or all")
     parser.add_argument("--variant", "--type", default=None, help="Build variant: userdebug, user, eng")
-    parser.add_argument("--kernel-flavor", default=None, help="Kernel flavor: ksu, sukisu, stock, custom, all")
+    parser.add_argument("--kernel-flavor", default=None, help="Kernel flavor(s) from configs/kernel.json, custom, or all")
     parser.add_argument("--kernel-only", action="store_true", help="Compile bootimage dtboimage from ROM source")
     parser.add_argument("--sf", action="store_true", help="Upload release to SourceForge")
     parser.add_argument("--no-sf", action="store_true", help="Skip SourceForge upload")
@@ -192,10 +199,15 @@ def _derive_build_type(remote_subdir: str, artifact_path: Path) -> str:
     return "rom"
 
 
-def _derive_remote_subdir(artifact_path: Path, explicit: str) -> str:
+def _derive_remote_subdir(artifact_path: Path, explicit: str, device: str = "") -> str:
     """Derive remote subdir from artifact path if not explicitly provided."""
     if explicit:
         return explicit.strip("/")
+
+    kernel = kernel_artifact_target(artifact_path.name)
+    if kernel:
+        tag, subdir = kernel
+        return f"{(device or tag).upper()}/{subdir}"
 
     posix = artifact_path.as_posix()
     kind = "ROM"
@@ -319,8 +331,11 @@ def main(argv: list[str] | None = None) -> int:
     # Handle re-upload mode: skip building, just upload an existing artifact
     if args.reupload:
         artifact_path = Path(args.reupload).expanduser().resolve()
-        remote_subdir = _derive_remote_subdir(artifact_path, args.remote_subdir)
+        kernel = kernel_artifact_target(artifact_path.name)
         device = args.dev or artifact_path.parent.name.upper()
+        if kernel and (not args.dev or args.dev.lower() == "all"):
+            device = kernel[0]
+        remote_subdir = _derive_remote_subdir(artifact_path, args.remote_subdir, device)
         build_type = _derive_build_type(remote_subdir, artifact_path)
         target_desc = f"--reupload {artifact_path}" + (f" --dev {args.dev}" if args.dev else "")
 
@@ -343,6 +358,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"    Type     : {build_type}")
             return 0
 
+        clear_upload_failures()
         reporter = BuildProgressReporter(
             target_desc,
             start_ts,
@@ -391,6 +407,7 @@ def main(argv: list[str] | None = None) -> int:
             notify_upload_result(
                 remote_subdir,
                 files=[artifact_path],
+                upload_failures=read_upload_failures(),
                 duration_secs=elapsed,
                 target_desc=target_desc,
                 failed=True,
@@ -406,6 +423,7 @@ def main(argv: list[str] | None = None) -> int:
             notify_upload_result(
                 remote_subdir,
                 files=[artifact_path],
+                upload_failures=read_upload_failures(),
                 duration_secs=elapsed,
                 target_desc=target_desc,
                 failed=True,
@@ -430,6 +448,7 @@ def main(argv: list[str] | None = None) -> int:
             )
 
         new_links = get_new_upload_links(initial_links)
+        upload_failures = read_upload_failures()
         elapsed = time.monotonic() - start_ts
         upload_ok = bool(ok and (new_links or (not sf_upload and not gofile_upload)))
         if upload_ok:
@@ -437,6 +456,7 @@ def main(argv: list[str] | None = None) -> int:
             notify_upload_result(
                 remote_subdir,
                 raw_links=new_links,
+                upload_failures=upload_failures,
                 files=[artifact_path],
                 duration_secs=elapsed,
                 target_desc=target_desc,
@@ -450,6 +470,7 @@ def main(argv: list[str] | None = None) -> int:
             notify_upload_result(
                 remote_subdir,
                 raw_links=new_links,
+                upload_failures=upload_failures,
                 files=[artifact_path],
                 duration_secs=elapsed,
                 target_desc=target_desc,
@@ -530,6 +551,7 @@ def main(argv: list[str] | None = None) -> int:
                 successes,
                 failures,
                 upload_links=new_links,
+                upload_failures=read_upload_failures(),
                 duration_secs=elapsed,
                 target_desc=target_desc,
             )

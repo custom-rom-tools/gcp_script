@@ -14,6 +14,7 @@ from builders.common import (
     announce_batch_start,
     announce_stage,
     banner,
+    build_disk_banner_line,
     build_target_session,
     clean_sources,
     clone_local_manifest,
@@ -215,6 +216,7 @@ def build_linux(
     banner(
         f"Building {linux_name} for {', '.join(devices)}\n"
         f" Workspace : {work_dir}\n"
+        f"{build_disk_banner_line()}"
         f" Base Repo : {linux_cfg['base_manifest_url']} [{linux_cfg['base_manifest_branch']}]\n"
         f" Manifest  : {linux_cfg['device_manifest_url']} [{linux_cfg['device_manifest_branch']}]\n"
         f" Variant   : {variant}",

@@ -42,12 +42,13 @@ from cli.ui import (  # noqa: E402
     vm_menu,
 )
 from shared import config as shared_config  # noqa: E402
+from shared import log_clean as shared_log_clean  # noqa: E402
 
 
 def reload_all() -> None:
     """Reload every CLI and shared module after user-requested refresh ('r')."""
     for module in (
-        shared_config,
+        shared_config, shared_log_clean,
         gcloud, ssh, vm_svc, disk, swap, monitor, download, link, billing, tool, runner,
         prompts, target_android, target_port_rom, target_linux, target_kernel, target_recovery,
         cli_targets, vm_menu, storage_menu, ops_menu, setup_menu,

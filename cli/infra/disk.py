@@ -357,7 +357,7 @@ def inspect_disks_on_vm(vm: dict, disk_names: list[str], *, check_rel_path: str 
     import base64 as _b64
 
     py_probe = f"""
-import json, os, shutil, subprocess, tempfile
+import json, os, re, shutil, subprocess, tempfile
 
 SPECS = {json.dumps(specs)}
 REL_PATH = {json.dumps(check_rel_path.lstrip("/"))}
@@ -365,6 +365,80 @@ IGNORED = {{'lost+found', '.gcp_build_target', 'swapfile', 'build.log', 'build.l
 
 def _run(cmd):
     return subprocess.run(cmd, capture_output=True, text=True, check=False)
+
+def _norm_branch(val):
+    s = (val or '').strip()
+    for pfx in ('refs/heads/', 'refs/tags/'):
+        if s.startswith(pfx):
+            s = s[len(pfx):]
+    return s
+
+def _read_git_cfg(path):
+    data = {{}}
+    cur = ''
+    try:
+        with open(path, encoding='utf-8', errors='ignore') as fh:
+            for raw in fh:
+                ln = raw.strip()
+                if not ln or ln.startswith(('#', ';')):
+                    continue
+                if ln.startswith('[') and ln.endswith(']'):
+                    cur = ln[1:-1].strip()
+                    data.setdefault(cur, {{}})
+                elif '=' in ln and cur:
+                    k, v = ln.split('=', 1)
+                    data[cur][k.strip().lower()] = v.strip()
+    except Exception:
+        pass
+    return data
+
+def _probe_repo_meta(base_dir):
+    meta = {{
+        'manifest_url': '',
+        'manifest_branch': '',
+        'synced_branch': '',
+        'android_ver': '',
+        'src_url': '',
+        'src_branch': '',
+    }}
+    mcfg = os.path.join(base_dir, '.repo', 'manifests.git', 'config')
+    if os.path.isfile(mcfg):
+        cfg = _read_git_cfg(mcfg)
+        meta['manifest_url'] = (cfg.get('remote "origin"') or {{}}).get('url', '')
+        meta['manifest_branch'] = _norm_branch((cfg.get('branch "default"') or {{}}).get('merge', ''))
+        meta['synced_branch'] = _norm_branch((cfg.get('repo "syncstate.branch.default"') or {{}}).get('merge', ''))
+
+    for xml_rel in ('.repo/manifests/default.xml', '.repo/manifest.xml'):
+        xp = os.path.join(base_dir, xml_rel)
+        if not os.path.isfile(xp):
+            continue
+        try:
+            txt = open(xp, encoding='utf-8', errors='ignore').read(16384)
+            m_ver = re.search(r'refs/tags/android-(\\d+)', txt)
+            if m_ver and not meta['android_ver']:
+                meta['android_ver'] = m_ver.group(1)
+            if not meta['manifest_branch']:
+                m_rev = re.search(r'<default[^>]*\\brevision="([^"]+)"', txt)
+                if m_rev:
+                    meta['manifest_branch'] = _norm_branch(m_rev.group(1))
+        except Exception:
+            pass
+
+    src_git = os.path.join(base_dir, 'src', '.git')
+    if os.path.isdir(src_git):
+        head_p = os.path.join(src_git, 'HEAD')
+        cfg_p = os.path.join(src_git, 'config')
+        if os.path.isfile(head_p):
+            try:
+                head_txt = open(head_p, encoding='utf-8', errors='ignore').read().strip()
+                if head_txt.startswith('ref:'):
+                    meta['src_branch'] = _norm_branch(head_txt.split(':', 1)[1])
+            except Exception:
+                pass
+        if os.path.isfile(cfg_p):
+            scfg = _read_git_cfg(cfg_p)
+            meta['src_url'] = (scfg.get('remote "origin"') or {{}}).get('url', '')
+    return meta
 
 results = []
 for sp in SPECS:
@@ -377,7 +451,7 @@ for sp in SPECS:
     info = {{
         'disk': disk, 'mounted_at': '', 'has_fs': False, 'has_swap': False,
         'used_str': '', 'free_gb': 0.0, 'total_gb': 0.0,
-        'prev': '', 'dirs': [], 'work_dirs': {{}}, 'has_rel_path': False,
+        'prev': '', 'dirs': [], 'work_dirs': {{}}, 'root_repo': {{}}, 'has_rel_path': False,
     }}
     if not blk:
         results.append(info)
@@ -419,6 +493,8 @@ for sp in SPECS:
                 entries = []
             info['has_swap'] = os.path.isfile(os.path.join(target_mp, 'swapfile'))
             info['dirs'] = entries
+            if '.repo' in entries:
+                info['root_repo'] = _probe_repo_meta(target_mp)
             wdirs = {{}}
             for e in entries:
                 ep = os.path.join(target_mp, e)
@@ -427,10 +503,14 @@ for sp in SPECS:
                         sub = os.listdir(ep)
                     except Exception:
                         sub = []
-                    wdirs[e] = {{
-                        'has_repo': '.repo' in sub or '.git' in sub or os.path.isdir(os.path.join(ep, 'src', '.git')),
+                    has_repo = '.repo' in sub or '.git' in sub or os.path.isdir(os.path.join(ep, 'src', '.git'))
+                    wentry = {{
+                        'has_repo': has_repo,
                         'entries': len(sub),
                     }}
+                    if has_repo:
+                        wentry.update(_probe_repo_meta(ep))
+                    wdirs[e] = wentry
             info['work_dirs'] = wdirs
             if REL_PATH:
                 info['has_rel_path'] = os.path.exists(os.path.join(target_mp, REL_PATH))

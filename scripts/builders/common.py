@@ -50,6 +50,12 @@ def load_env() -> None:
     load_env_files((Path.home() / ".build_env", REPO_ROOT / ".env", Path.cwd() / ".env"))
 
 
+def build_disk_banner_line() -> str:
+    """Return the `` Disk`` banner line (with newline) for the active GCP disk."""
+    disk = os.environ.get("GCP_BUILD_DISK", "").strip()
+    return f" Disk      : {disk}\n" if disk else ""
+
+
 def format_build_options_lines() -> list[str]:
     """Return aligned option summary lines for build startup banners."""
     try:
@@ -127,7 +133,7 @@ def build_target_session(
         yield {}
         return
 
-    from shared.notify import BuildProgressReporter, notify_build_result, notify_build_start
+    from shared.notify import BuildProgressReporter, clear_upload_failures, notify_build_result, notify_build_start, read_upload_failures
 
     os.environ["GCP_FARM_PER_TARGET_NOTIFY"] = "1"
     os.environ["GCP_FARM_BATCH_TOTAL"] = str(max(1, batch_total))
@@ -140,6 +146,7 @@ def build_target_session(
         if "GCP_BUILD_CLEAN_WORKSPACE" in os.environ
         else None
     )
+    clear_upload_failures()
     initial_links = get_recorded_upload_links()
     start_ts = time.monotonic()
     label = display_label or target_desc
@@ -165,6 +172,7 @@ def build_target_session(
         clean_workspace=clean_ws,
         batch_info=batch_info,
         batch_items=batch_items,
+        disk=os.environ.get("GCP_BUILD_DISK", ""),
     )
 
     reporter = BuildProgressReporter(
@@ -196,12 +204,14 @@ def build_target_session(
         reporter.stop()
         elapsed = time.monotonic() - start_ts
         new_links = get_new_upload_links(initial_links)
+        upload_failures = read_upload_failures()
         final_label = str(session_state.get("label") or label)
         tracked_tg = reporter.tracked_tg_ids
         if cancelled:
             notify_build_result(
                 [],
                 [],
+                upload_failures=upload_failures,
                 cancelled=True,
                 duration_secs=elapsed,
                 stage_durations=reporter.stage_durations,
@@ -217,6 +227,7 @@ def build_target_session(
                 [final_label],
                 [],
                 upload_links=new_links,
+                upload_failures=upload_failures,
                 duration_secs=elapsed,
                 stage_durations=reporter.stage_durations,
                 preset_stages=preset_stages,
@@ -231,6 +242,7 @@ def build_target_session(
                 [],
                 [f"{final_label} ({err})"],
                 upload_links=new_links,
+                upload_failures=upload_failures,
                 duration_secs=elapsed,
                 stage_durations=reporter.stage_durations,
                 preset_stages=preset_stages,
@@ -489,15 +501,22 @@ def archive_failure_log(
     if work_dir:
         candidate_logs.extend([work_dir / "out" / "error.log", work_dir / "build.log"])
 
+    from shared.log_clean import clean_log_file
+
     copied = False
     for src in candidate_logs:
         if src.is_file() and src.stat().st_size > 0:
             try:
-                shutil.copy2(src, dest_log)
+                clean_log_file(src, dest_log)
                 copied = True
                 break
             except Exception:
-                pass
+                try:
+                    shutil.copy2(src, dest_log)
+                    copied = True
+                    break
+                except Exception:
+                    pass
 
     if not copied:
         try:

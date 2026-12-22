@@ -13,10 +13,14 @@ from cli.ui.prompts import (
     clear_screen, device_label, ordered_device_items, pause, print_divider, print_header,
     prompt_build_options, read_input,
 )
-from shared.config import get_display_name, load_config, load_kernel_config, resolve_entry
+from shared.config import (
+    get_display_name, load_config, load_kernel_config, resolve_device, resolve_entry,
+    resolve_kernel_flavors,
+)
 
 
 CLI_COMMANDS = ("kernel", "build-kernel")
+
 
 def _kernel_artifact_patterns() -> list[str]:
     prefixes = {
@@ -26,7 +30,8 @@ def _kernel_artifact_patterns() -> list[str]:
         for flavor in (version_cfg.get("flavors") or {}).values()
         if flavor.get("zip_prefix")
     }
-    return [*(f"{prefix}*.zip" for prefix in sorted(prefixes)), "*.zip", "boot.img", "dtbo.img", "*sha256*", "*md5*"]
+    zips = [f"{prefix}*.zip" for prefix in sorted(prefixes)] or ["*.zip"]
+    return [*zips, "boot.img", "dtbo.img", "*sha256*", "*md5*"]
 
 
 DOWNLOAD_SPECS = {
@@ -43,13 +48,13 @@ DOWNLOAD_SPECS = {
 def load_kernel_devices(kernel_key: str, version: str) -> dict:
     kernel_cfg = load_config("kernel").get(kernel_key, {})
     versions = kernel_cfg.get("versions", {})
-    ver_cfg = versions.get(str(version)) or next(iter(versions.values()), {})
+    ver_cfg = versions.get(str(version), {})
     return ver_cfg.get("devices", kernel_cfg.get("devices", {}))
 
 
 def load_kernel_flavors(kernel_key: str, version: str) -> dict:
     versions = load_config("kernel").get(kernel_key, {}).get("versions", {})
-    ver_cfg = versions.get(str(version)) or next(iter(versions.values()), {})
+    ver_cfg = versions.get(str(version), {})
     return ver_cfg.get("flavors", {})
 
 
@@ -61,6 +66,8 @@ def prompt_kernel_flavor(version: str, kernel_key: str = "") -> str:
     kernel_key = kernel_key or _default_kernel_key()
     kernel_cfg = load_config("kernel").get(kernel_key, {})
     flavors = load_kernel_flavors(kernel_key, version)
+    if not flavors:
+        raise KeyError(f"No kernel flavors configured for Android {version}.")
     items = list(flavors.items())
     while True:
         clear_screen()
@@ -69,27 +76,29 @@ def prompt_kernel_flavor(version: str, kernel_key: str = "") -> str:
         print_divider()
 
         index: dict[str, str] = {}
-        num = 1
-        for f_key, f_cfg in items:
+        for num, (f_key, f_cfg) in enumerate(items, 1):
             branch = f_cfg.get("kernel_branch", "")
             print(f"   {GREEN}{num}){NC} {BOLD}{f_cfg.get('name', f_key)}{NC}  {CYAN}[{branch}]{NC}")
             index[str(num)] = f_key
-            num += 1
 
+        default_num = "1"
         if len(items) > 1:
-            names = " + ".join(cfg.get("name", k) for k, cfg in items)
-            print(f"   {GREEN}{num}){NC} {YELLOW}All Flavors sequentially ({names}){NC}")
-            custom_flavors = set(kernel_cfg.get("custom_flavors") or [])
-            index[str(num)] = "custom" if custom_flavors and custom_flavors.issubset(flavors) else "all"
-            default_num = str(num)
-        else:
-            default_num = "1"
-            num -= 1
+            num = len(items) + 1
+            custom = kernel_cfg.get("custom_flavors") or []
+            if custom and set(custom) < set(flavors):
+                names = " + ".join(flavors[key].get("name", key) for key in custom)
+                print(f"   {GREEN}{num}){NC} {YELLOW}Custom flavors ({names}){NC}")
+                index[str(num)] = "custom"
+                num += 1
+            print(f"   {GREEN}{num}){NC} {YELLOW}All flavors (including stock){NC}")
+            index[str(num)] = "all"
+            default = kernel_cfg.get("default_flavor", "all")
+            default_num = next((n for n, key in index.items() if key == default), str(num))
 
         print(f"\n   {CYAN}0){NC} Back")
         print(f"   {RED}q){NC} Quit")
         print(f"{CYAN}{'-' * 65}{NC}")
-        choice = read_input(f" Select flavor [0-{num}, q, default: {default_num}]: ").strip().lower() or default_num
+        choice = read_input(f" Select flavor [0-{len(index)}, q, default: {default_num}]: ").strip().lower() or default_num
         if choice == "0":
             return ""
         if choice in index:
@@ -245,38 +254,35 @@ def runner_spec(
 def run_cli(vm: dict, add_upload_args, dispatch_options) -> None:
     kernel_data = load_config("kernel")
     default_kernel = next(iter(kernel_data), "")
-    def_versions = kernel_data.get(default_kernel, {}).get("versions", {})
-    default_ver = next(iter(def_versions), "")
-    def_devs = list(load_kernel_devices(default_kernel, default_ver))
-    default_dev = def_devs[0] if def_devs else ""
-    def_flavors = list((def_versions.get(default_ver) or {}).get("flavors", {}).keys())
-    custom_flavors = set(kernel_data.get(default_kernel, {}).get("custom_flavors") or [])
-    default_flavor = (
-        "custom" if custom_flavors and custom_flavors.issubset(def_flavors)
-        else (def_flavors[0] if def_flavors else "")
-    )
 
     parser = argparse.ArgumentParser(prog="./gcp_menu.sh kernel")
     parser.add_argument("--kernel", default=default_kernel, help="Kernel key from configs/kernel.json")
-    parser.add_argument("--ver", "--version", default=default_ver, help="Android version")
-    parser.add_argument("--dev", "--device", default=default_dev, help="Device tag from configs/kernel.json")
-    parser.add_argument("--flavor", "--kernel-flavor", default=default_flavor, help="Kernel flavor or all")
+    parser.add_argument("--ver", "--version", default=None, help="Android version")
+    parser.add_argument("--dev", "--device", default=None, help="Device tag from configs/kernel.json")
+    parser.add_argument("--flavor", "--kernel-flavor", default=None, help="Kernel flavor(s), custom, or all")
     parser.add_argument("--type", "--variant", default="", help="Build label (unused for standalone kernel)")
     add_upload_args(parser)
     args = parser.parse_args(sys.argv[2:])
 
     try:
         kernel_key = resolve_entry(kernel_data, str(args.kernel), "kernel")
-    except KeyError:
-        kernel_key = str(args.kernel).lower()
-    kernel_cfg = kernel_data.get(kernel_key, {})
-    versions = kernel_cfg.get("versions", {})
-    version = str(args.ver)
-    if version not in versions:
-        sys.exit(f"Unknown kernel version '{version}'. Choose from: {', '.join(versions)}")
+        kernel_cfg = kernel_data[kernel_key]
+        versions = kernel_cfg["versions"]
+        version = args.ver or next(iter(versions), "")
+        if version not in versions:
+            parser.error(f"Unknown kernel version '{version}'. Choose from: {', '.join(versions)}")
+        devices = load_kernel_devices(kernel_key, version)
+        device = args.dev or next(iter(devices), "all")
+        if device.lower() != "all":
+            device = resolve_device(devices, device)
+        flavor = args.flavor or kernel_cfg.get("default_flavor") or "custom"
+        # Validate against the selected version before starting a VM.
+        resolve_kernel_flavors(versions[version], kernel_cfg, flavor)
+    except KeyError as error:
+        parser.error(error.args[0])
     variant = args.type or os.environ.get("BUILD_VARIANT", "").strip().lower() or kernel_cfg["default_variant"]
 
     dispatch_build(
         vm=vm, target_type="kernel", name=kernel_key, version=version,
-        device=args.dev, variant=variant, kernel_flavor=args.flavor, **dispatch_options(args),
+        device=device, variant=variant, kernel_flavor=flavor, **dispatch_options(args),
     )

@@ -381,3 +381,58 @@ def load_kernel_config() -> dict:
         return load_config("kernel.json")
     except Exception:
         return {}
+
+
+def resolve_kernel_flavors(ver_cfg: dict, kern_cfg: dict, raw_flavor: str | None) -> list[tuple[str, dict]]:
+    """Resolve named flavors, custom, or all without duplicates."""
+    flavors_cfg = ver_cfg.get("flavors") or {}
+    if not flavors_cfg:
+        raise KeyError(f"No kernel flavors configured for {kern_cfg['name']}.")
+
+    wanted = (raw_flavor or kern_cfg.get("default_flavor") or "custom").strip().lower()
+    flavor_aliases = {
+        str(alias).strip().lower(): flavor_key
+        for flavor_key, cfg in flavors_cfg.items()
+        for alias in cfg.get("aliases", [])
+    }
+    if wanted == "all":
+        keys = list(flavors_cfg.keys())
+    elif wanted in ("custom", "both"):
+        custom_flavors = kern_cfg.get("custom_flavors") or []
+        if not custom_flavors or not set(custom_flavors).issubset(flavors_cfg):
+            raise KeyError("Custom kernel flavors are missing from this version.")
+        keys = list(dict.fromkeys(custom_flavors))
+    else:
+        keys = []
+        for tok in (t.strip() for t in wanted.replace(" ", ",").split(",") if t.strip()):
+            canon = flavor_aliases.get(tok, tok)
+            if canon not in flavors_cfg:
+                raise KeyError(
+                    f"Unknown kernel flavor '{tok}'. Available: {', '.join(flavors_cfg)}, custom, all"
+                )
+            if canon not in keys:
+                keys.append(canon)
+    if not keys:
+        raise KeyError("Select at least one kernel flavor.")
+    return [(k, flavors_cfg[k]) for k in keys]
+
+
+def kernel_artifact_target(filename: str) -> tuple[str, str] | None:
+    """Match the packager's prefix, version and device before the timestamp and Git hash."""
+    name = filename.lower()
+    if not name.endswith(".zip"):
+        return None
+    for kernel in load_kernel_config().values():
+        for version, cfg in kernel.get("versions", {}).items():
+            subdir = cfg.get("upload_subdir")
+            if not subdir:
+                continue
+            for flavor in cfg.get("flavors", {}).values():
+                prefix = f"{flavor['zip_prefix']}-A{version}-".lower()
+                if not name.startswith(prefix):
+                    continue
+                for device, metadata in cfg.get("devices", kernel.get("devices", {})).items():
+                    tag = metadata.get("artifact_tag", device)
+                    if name.startswith(prefix + tag.lower() + "-"):
+                        return device, subdir
+    return None

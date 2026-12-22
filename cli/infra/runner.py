@@ -28,7 +28,7 @@ from cli.infra.gcloud import REPO_ROOT
 from cli.infra.link import BUILD_RESULT_FILE, cache_upload_links, publish_upload_links, read_build_result
 from cli.infra.ssh import VM_SHUTDOWN_STATES, get_vm_state, is_mac_screen_locked, reset_ssh_control_sockets, vm_exec, vm_exec_tty, vm_push, wait_for_ssh_reconnect, wait_while_mac_locked
 from cli.infra.vm import ensure_running, ensure_vm_online
-from shared.config import get_work_folder, load_config, load_config_tokens
+from shared.config import get_work_folder, kernel_artifact_target, load_config, load_config_tokens, resolve_entry, resolve_kernel_flavors
 
 REMOTE_FARM = "~/.gcp_farm"
 _HOST_DIR = REPO_ROOT / "scripts" / "host"
@@ -71,13 +71,13 @@ def _build_process_pattern() -> str:
 
 
 def net_speed_setup_cmd() -> str:
-    """Shell snippet installing vm_net_speed.sh V5 and simple tmux V23 styling on VM."""
+    """Shell snippet installing vm_net_speed.sh V5 and tmux V26 styling on VM."""
     net_b64 = base64.b64encode(_read_host_asset("vm_net_speed.sh").encode()).decode()
     tmux_b64 = base64.b64encode(_read_host_asset("tmux.conf").encode()).decode()
     return f"""if ! grep -q 'GCP-NET-SPEED-V5' /usr/local/bin/vm_net_speed.sh 2>/dev/null; then
   printf '%s' '{net_b64}' | base64 -d | sudo tee /usr/local/bin/vm_net_speed.sh >/dev/null && sudo chmod +x /usr/local/bin/vm_net_speed.sh
 fi
-if ! grep -q 'GCP-TMUX-STYLE-V23' /etc/tmux.conf 2>/dev/null; then
+if ! grep -q 'GCP-TMUX-STYLE-V26' /etc/tmux.conf 2>/dev/null; then
   sudo touch /etc/tmux.conf 2>/dev/null || true
   sudo sed -i '/# GCP Build Farm:/,$d;/# GCP-TMUX-STYLE-V/,$d' /etc/tmux.conf 2>/dev/null || true
   {{ printf '\\n'; printf '%s' '{tmux_b64}' | base64 -d; printf '\\n'; }} | sudo tee -a /etc/tmux.conf >/dev/null 2>&1 || true
@@ -134,6 +134,11 @@ def attach_tmux_session(
         "fi; exit $rc; "
         "else [ -f /run/gcp-build-poweroff ] && exit 43; "
         "echo 'TMUX_SESSION_MISSING'; tmux ls 2>/dev/null || true; exit 42; fi"
+    )
+    print(
+        ">>> tmux controls: wheel = smooth scroll | drag or double-click = copy | "
+        "Ctrl+B [ then Enter/y = copy | Shift/Option-drag = terminal select | Detach: Ctrl+B D",
+        flush=True,
     )
     while True:
         wait_while_mac_locked()
@@ -449,7 +454,7 @@ def _runner_script(command: str, branch: str, mount_point: str, variant: str,
                    sf_upload: bool, gofile_upload: bool, auto_shutdown: bool,
                    build_label: str, win_label: str, device: str,
                    target_label: str = "", detail_label: str = "", target_id: str = "", run_id: str = "",
-                   log_subpath: str = "misc",
+                   log_subpath: str = "misc", target_disk: str = "",
                    *, is_reupload: bool = False, clean_workspace: bool = False) -> str:
     net_setup = net_speed_setup_cmd()
     q_mp = shlex.quote(mount_point)
@@ -500,17 +505,19 @@ export DEFAULT_GOFILE_UPLOAD={'true' if gofile_upload else 'false'}
 export DEFAULT_AUTO_SHUTDOWN=false
 export WRAPPER_SHUTDOWN={'true' if auto_shutdown else 'false'}
 export GCP_BUILD_CLEAN_WORKSPACE={'1' if (clean_workspace and not is_reupload) else '0'}
+export GCP_BUILD_DISK={shlex.quote(target_disk)}
 export DEVICE={shlex.quote(device)}
 export PYTHONPATH="$HOME/.gcp_farm:$HOME/.gcp_farm/scripts:/tmp:/tmp/scripts:${{PYTHONPATH:-}}"
 export GCP_BUILD_RUN_ID={shlex.quote(run_id)}
 export GCP_BUILD_UPLOAD_LOG="/tmp/gcp-build-uploads-$GCP_BUILD_RUN_ID.log"
+export GCP_BUILD_UPLOAD_FAILURES="/tmp/gcp-build-upload-failures-$GCP_BUILD_RUN_ID.json"
 export GCP_BUILD_LOG_DIR="{log_dir_expr}"
 export GCP_BUILD_LOG={q_log_expr}
 mkdir -p "$HOME/build" "$GCP_BUILD_LOG_DIR/archive"
 echo "$GCP_BUILD_LOG_DIR" > "$HOME/build/.active_dir"
 # Keep the 15 most recent archived logs under ~/build so boot disk stays healthy.
 ls -t "$HOME"/build/*/*/archive/*.log "$HOME"/build/*/archive/*.log 2>/dev/null | tail -n +16 | xargs -r rm -f 2>/dev/null || true
-rm -f "$GCP_BUILD_UPLOAD_LOG" "$GCP_BUILD_UPLOAD_LOG.synced" {BUILD_RESULT_FILE}
+rm -f "$GCP_BUILD_UPLOAD_LOG" "$GCP_BUILD_UPLOAD_LOG.synced" "$GCP_BUILD_UPLOAD_FAILURES" {BUILD_RESULT_FILE}
 {net_setup}
 {ccache_block}
 tmux set-option -t rom-build @build_label {shlex.quote(build_label)} 2>/dev/null || true
@@ -569,6 +576,9 @@ if [ "$BUILD_EXIT" -eq 0 ]; then
         stdbuf -oL -eL python3 "$BUILD_SCRIPT_TMP" {command} 2>&1 | tee {q_log_expr}
         BUILD_EXIT=$?
     fi
+    if [ -s {q_log_expr} ]; then
+        PYTHONPATH="$HOME/.gcp_farm:/tmp" python3 -m shared.log_clean --in-place {q_log_expr} 2>/dev/null || true
+    fi
 fi
 
 if [ "$BUILD_EXIT" -eq 130 ] || [ "$BUILD_EXIT" -eq 143 ] || [ -e /run/gcp-build-cancel-requested ]; then
@@ -623,9 +633,10 @@ result = {{"run_id": os.environ["GCP_BUILD_RUN_ID"], "status": status, "links": 
 root_err = ""
 if os.environ["BUILD_EXIT"] != "0":
     try:
-        with open(os.environ["GCP_BUILD_LOG"], encoding="utf-8", errors="replace") as fh:
-            lines = deque(fh, maxlen=150)
-        errs = [l.strip() for l in lines if any(k in l.lower() for k in ("failed:", "ninja: build stopped", "error:"))]
+        from shared.log_clean import clean_log_text
+        raw_tail = Path(os.environ["GCP_BUILD_LOG"]).read_bytes()[-131072:].decode("utf-8", errors="replace")
+        cleaned_lines = [l.strip() for l in clean_log_text(raw_tail).splitlines() if l.strip()]
+        errs = [l for l in cleaned_lines[-150:] if any(k in l.lower() for k in ("failed:", "ninja: build stopped", "error:"))]
         root_err = "\\n".join(errs[-8:])
     except OSError:
         pass
@@ -681,7 +692,7 @@ if [ "$_BUILD_STATE" = 'succeeded' ] && [ "$WRAPPER_SHUTDOWN" = 'true' ]; then
                 _wait_i=$((_wait_i + 1))
             done
         fi
-        rm -f "$GCP_BUILD_UPLOAD_LOG" "$GCP_BUILD_UPLOAD_LOG.synced"
+        rm -f "$GCP_BUILD_UPLOAD_LOG" "$GCP_BUILD_UPLOAD_LOG.synced" "$GCP_BUILD_UPLOAD_FAILURES"
         echo -e '\\n\\033[1;32m>>> Powering off VM and closing live session...\\033[0m'
         _vm_notify POWERING_OFF "{op_cap} finished; powering off VM."
         date +%s | sudo tee /run/gcp-build-poweroff >/dev/null 2>&1 || true
@@ -708,7 +719,7 @@ else
         echo -e '\\033[1;36m>>> VM will remain alive and automatically power off after 30 minutes of idle.\\033[0m'
     fi
 fi
-rm -f "$GCP_BUILD_UPLOAD_LOG" "$GCP_BUILD_UPLOAD_LOG.synced"
+rm -f "$GCP_BUILD_UPLOAD_LOG" "$GCP_BUILD_UPLOAD_LOG.synced" "$GCP_BUILD_UPLOAD_FAILURES"
 
 echo -e '\\n\\033[1;36m============================================================\\033[0m'
 echo -e "\\033[1;36m {op_cap} session finished (Exit code: $BUILD_EXIT). Session remains open.\\033[0m"
@@ -746,12 +757,175 @@ def _watch_failed_build_log(vm: dict, log_dir: str) -> None:
         time.sleep(8)
 
 
+def _norm_git_url(url: str) -> str:
+    return (url or "").strip().rstrip("/").removesuffix(".git").lower()
+
+
+def _expected_source_spec(target_type: str, target_name: str, version: str = "", kernel_flavor: str = "") -> dict:
+    """Resolve expected manifest/repo URL, branches, and Android version for a target."""
+    t_type = (target_type or "rom").lower().replace("-", "_")
+    t_name = (target_name or "").strip()
+    t_ver = str(version or "").strip()
+    spec = {"url": "", "branches": set(), "version": t_ver}
+    if not t_name or t_name.lower() == "all" or "," in t_name:
+        return spec
+
+    try:
+        cfg_data = load_config(t_type)
+        canonical = resolve_entry(cfg_data, t_name, kind=t_type)
+        entry = cfg_data[canonical]
+    except Exception:
+        return spec
+
+    if t_type == "rom":
+        ver_cfg = (entry.get("versions") or {}).get(t_ver) or {}
+        if ver_cfg.get("base_manifest_url"):
+            spec["url"] = str(ver_cfg["base_manifest_url"])
+        if ver_cfg.get("base_manifest_branch"):
+            spec["branches"].add(str(ver_cfg["base_manifest_branch"]).strip())
+    elif t_type == "kernel":
+        ver_cfg = (entry.get("versions") or {}).get(t_ver) or {}
+        if entry.get("kernel_repo_url"):
+            spec["url"] = str(entry["kernel_repo_url"])
+        if ver_cfg.get("kernel_branch"):
+            spec["branches"].add(str(ver_cfg["kernel_branch"]).strip())
+        if ver_cfg:
+            try:
+                for _fk, f_cfg in resolve_kernel_flavors(ver_cfg, entry, kernel_flavor):
+                    if f_cfg.get("kernel_branch"):
+                        spec["branches"].add(str(f_cfg["kernel_branch"]).strip())
+            except Exception:
+                pass
+    elif t_type in ("recovery", "linux"):
+        if entry.get("base_manifest_url"):
+            spec["url"] = str(entry["base_manifest_url"])
+        if entry.get("base_manifest_branch"):
+            spec["branches"].add(str(entry["base_manifest_branch"]).strip())
+    elif t_type == "port_rom":
+        if not spec["version"] and entry.get("android_version"):
+            spec["version"] = str(entry["android_version"]).strip()
+
+    return spec
+
+
+def _repo_meta_matches_expected(repo_meta: dict, exp: dict, *, target_type: str, target_version: str = "") -> bool | None:
+    """Compare probed repo/manifest metadata against expected target spec.
+
+    Returns True on positive match, False on definite version/manifest mismatch,
+    or None when no manifest/branch metadata was present to decide.
+    """
+    if not isinstance(repo_meta, dict) or not repo_meta:
+        return None
+    t_type = (target_type or "").lower()
+    exp_branches = {b.lower() for b in (exp.get("branches") or set()) if b}
+    exp_url = _norm_git_url(exp.get("url") or "")
+    t_ver = str(target_version or exp.get("version") or "").strip()
+
+    if t_type == "kernel":
+        src_url = _norm_git_url(repo_meta.get("src_url") or "")
+        src_branch = (repo_meta.get("src_branch") or "").strip().lower()
+        if src_url and exp_url and src_url != exp_url:
+            return False
+        if src_branch and exp_branches:
+            return src_branch in exp_branches
+        return None
+
+    synced_branch = (repo_meta.get("synced_branch") or "").strip().lower()
+    manifest_branch = (repo_meta.get("manifest_branch") or "").strip().lower()
+    obs_branch = synced_branch or manifest_branch
+    obs_url = _norm_git_url(repo_meta.get("manifest_url") or "")
+    obs_android_ver = str(repo_meta.get("android_ver") or "").strip()
+
+    if obs_url and exp_url and obs_url != exp_url:
+        return False
+    # synced_branch reflects the last completed `repo sync`; default.xml android_ver
+    # reflects `manifest_branch` (the last `repo init`). When an aborted `repo init`
+    # leaves manifest_branch != synced_branch, trust synced_branch over default.xml.
+    init_diverged = bool(synced_branch and manifest_branch and synced_branch != manifest_branch)
+    if obs_branch and exp_branches:
+        if obs_branch in exp_branches:
+            if not init_diverged and t_type == "rom" and t_ver and obs_android_ver and obs_android_ver != t_ver:
+                return False
+            return True
+        return False
+    if t_type == "rom" and t_ver and obs_android_ver and obs_android_ver != t_ver:
+        return False
+    return None
+
+
 def _target_work_folder(target_type: str, name: str, version: str = "") -> str:
     raw = (target_type or "rom").lower()
     cfg_map = {"port-rom": "port_rom"}
     cfg_type = cfg_map.get(raw, raw)
     folder = get_work_folder(cfg_type, name, version)
     return Path(folder).name if folder else name.lower()
+
+
+_BATCH_NAME_TOKENS = {"all", "multi", "batch"}
+
+
+def _is_batch_target_name(name: str) -> bool:
+    """Return True for ``all``/``multi``/``batch`` and comma-separated batch selections."""
+    low = (name or "").strip().lower()
+    return low in _BATCH_NAME_TOKENS or "," in low
+
+
+def _expand_batch_targets(
+    target_type: str,
+    target_name: str,
+    version: str = "",
+    kernel_flavor: str = "",
+) -> list[dict] | None:
+    """Expand a batch selection into individual build sources.
+
+    Returns ``None`` when ``target_name`` is a single target. Each entry contains
+    the concrete ``type``/``name``/``version``/``work_folder`` so existing-source
+    checks can match a disk that already holds any of the queued builds.
+    """
+    raw = (target_name or "").strip()
+    if not _is_batch_target_name(raw):
+        return None
+
+    low = raw.lower()
+    t_type = (target_type or "").lower()
+    cfg_name = {"port-rom": "port_rom"}.get(t_type, t_type)
+    try:
+        data = load_config(cfg_name)
+    except Exception:
+        return []
+
+    keys: list[str] = []
+    if low in _BATCH_NAME_TOKENS:
+        for key, cfg in data.items():
+            if not isinstance(cfg, dict):
+                continue
+            versions = cfg.get("versions")
+            if cfg_name == "rom" and isinstance(versions, dict) and str(version) and str(version) not in versions:
+                continue
+            keys.append(key)
+    else:
+        for item in (part.strip() for part in raw.split(",")):
+            if not item:
+                continue
+            try:
+                key = resolve_entry(data, item, cfg_name)
+            except KeyError:
+                continue
+            if key not in keys:
+                keys.append(key)
+
+    entries: list[dict] = []
+    for key in keys:
+        entry_ver = str(version or "")
+        work_folder = get_work_folder(cfg_name, key, entry_ver) or key.lower()
+        entries.append({
+            "type": t_type,
+            "name": key,
+            "version": entry_ver,
+            "work_folder": Path(work_folder).name,
+            "flavor": kernel_flavor if cfg_name == "kernel" else "",
+        })
+    return entries
 
 
 def _is_same_build_source(
@@ -764,30 +938,60 @@ def _is_same_build_source(
     dir_list: list[str],
     mount_point: str = "",
     disk_mode: str = "general",
+    work_meta: dict | None = None,
+    kernel_flavor: str = "",
 ) -> bool:
+    batch_entries = _expand_batch_targets(target_type, target_name, version, kernel_flavor)
+    if batch_entries is not None:
+        # A batch reuses the disk when the previous build is one of the queued
+        # targets; the remaining targets are built in place afterwards.
+        return any(
+            _is_same_build_source(
+                prev_id, prev_clean, entry["type"], entry["name"], entry["version"],
+                entry["work_folder"], dir_list, mount_point=mount_point,
+                disk_mode=disk_mode, work_meta=work_meta, kernel_flavor=entry["flavor"],
+            )
+            for entry in batch_entries
+        )
+
     t_type, t_name, t_ver = (target_type or "").lower(), (target_name or "").lower(), str(version or "").lower()
     p_clean, p_id = (prev_clean or "").lower(), (prev_id or "").lower()
 
-    if t_name == "all" or "," in t_name or "multi" in t_name or "batch" in t_name:
-        return False
-    if target_work_folder and target_work_folder in dir_list:
-        return True
-    tid = f"{t_type}:{t_name}:{t_ver}"
-    if p_id and (p_id == tid or tid in p_clean):
-        return True
-
+    exp = _expected_source_spec(t_type, target_name, version, kernel_flavor)
     parts = p_id.split(":") if ":" in p_id else []
     p_type = parts[0] if len(parts) >= 2 else ""
     p_name = parts[1] if len(parts) >= 2 else ""
     p_ver = parts[2] if len(parts) >= 3 else ""
 
+    if target_work_folder and target_work_folder in dir_list:
+        repo_match = _repo_meta_matches_expected(work_meta or {}, exp, target_type=t_type, target_version=t_ver)
+        if repo_match is not None:
+            if repo_match:
+                return True
+            # Recovery workspaces are re-initialised by the builder, so a stale
+            # manifest branch must not force a destructive disk format.
+            return t_type == "recovery"
+        if t_ver and p_ver and p_ver != t_ver:
+            return False
+        return True
+
+    tid = f"{t_type}:{t_name}:{t_ver}" if t_ver else f"{t_type}:{t_name}"
+    if p_id and p_id == tid:
+        return True
+    if p_id and p_type == t_type and p_name == t_name and t_ver and p_ver and p_ver != t_ver:
+        return False
+
     if p_type and p_name and _target_work_folder(p_type, p_name, p_ver) == target_work_folder and target_work_folder:
+        if t_ver and p_ver and p_ver != t_ver:
+            return False
         return True
     if (t_type == "kernel" or mount_point == MOUNT_POINTS["kernel"]) and (
         p_type == "kernel" or target_work_folder in dir_list or any(
             token in p_clean for token in ("kernel", *load_config_tokens("kernel"))
         )
     ):
+        if t_ver and p_ver and p_ver != t_ver:
+            return False
         return True
     if (t_type == "recovery" or mount_point == MOUNT_POINTS["recovery"]) and (
         p_type == "recovery" or any(
@@ -809,6 +1013,8 @@ def _is_same_build_source(
             for token in ("port_rom", "port-rom", *(token for token in load_config_tokens("port_rom") if len(token) >= 4))
         )
     ):
+        if t_ver and p_ver and p_ver != t_ver:
+            return False
         return True
     if t_name and t_name in p_clean and (not t_ver or t_ver in p_clean or t_type in ("recovery", "linux", "port_rom", "port-rom")):
         return True
@@ -816,7 +1022,7 @@ def _is_same_build_source(
         return False
     if disk_mode not in ("general", "shared-recovery"):
         if not p_id or any(k in p_clean for k in (t_type, t_name, f"aosp-{t_ver}", f"rom a{t_ver}")):
-            return True
+            return not (t_ver and p_ver and p_ver != t_ver)
     return False
 
 
@@ -838,12 +1044,14 @@ def _check_existing_disk_data(
     target_name: str,
     version: str,
     disk_mode: str,
+    kernel_flavor: str = "",
 ) -> tuple[bool, bool, bool]:
     """Check if disk has data from another target; returns (proceed, clean_requested, full_format)."""
     if not sys.stdin.isatty():
         return True, False, False
+    wf = _target_work_folder(target_type, target_name, version)
     py_code = (
-        f"import os, json, shutil\nmp = {repr(mount_point)}\nprev = ''\n"
+        f"import configparser, os, json, re, shutil\nmp = {repr(mount_point)}\nwf = {repr(wf)}\nprev = ''\n"
         "tf = os.path.join(mp, '.gcp_build_target')\n"
         "if os.path.isfile(tf):\n  try: prev = open(tf, encoding='utf-8', errors='ignore').read().strip()\n  except Exception: pass\n"
         "used = ''\n"
@@ -851,7 +1059,24 @@ def _check_existing_disk_data(
         "ign = {'lost+found', '.gcp_build_target', 'swapfile', 'build.log', 'build.status', '.last_mount', '.upload_links.log'}\n"
         "try: dirs = [e for e in sorted(os.listdir(mp)) if e not in ign]\nexcept Exception: dirs = []\n"
         "has_swap = os.path.isfile(os.path.join(mp, 'swapfile'))\n"
-        "print(json.dumps({'prev': prev, 'used': used, 'dirs': dirs, 'has_swap': has_swap}))\n"
+        "wmeta = {}\n"
+        "base_dir = os.path.join(mp, wf) if wf and os.path.isdir(os.path.join(mp, wf)) else mp\n"
+        "mcfg = os.path.join(base_dir, '.repo', 'manifests.git', 'config')\n"
+        "if os.path.isfile(mcfg):\n"
+        "  cp = configparser.RawConfigParser(strict=False)\n"
+        "  try:\n"
+        "    cp.read(mcfg, encoding='utf-8')\n"
+        "    if cp.has_option('remote \"origin\"', 'url'): wmeta['manifest_url'] = cp.get('remote \"origin\"', 'url').strip()\n"
+        "    if cp.has_option('branch \"default\"', 'merge'): wmeta['manifest_branch'] = cp.get('branch \"default\"', 'merge').strip().removeprefix('refs/heads/')\n"
+        "    if cp.has_option('repo \"syncstate.branch.default\"', 'merge'): wmeta['synced_branch'] = cp.get('repo \"syncstate.branch.default\"', 'merge').strip().removeprefix('refs/heads/')\n"
+        "  except Exception: pass\n"
+        "xp = os.path.join(base_dir, '.repo', 'manifests', 'default.xml')\n"
+        "if os.path.isfile(xp):\n"
+        "  try:\n"
+        "    m_ver = re.search(r'refs/tags/android-(\\d+)', open(xp, encoding='utf-8', errors='ignore').read(16384))\n"
+        "    if m_ver: wmeta['android_ver'] = m_ver.group(1)\n"
+        "  except Exception: pass\n"
+        "print(json.dumps({'prev': prev, 'used': used, 'dirs': dirs, 'has_swap': has_swap, 'work_meta': wmeta}))\n"
     )
     b64 = base64.b64encode(py_code.encode()).decode()
     out = (vm_exec(vm, f"printf '%s' '{b64}' | base64 -d | python3 -", check=False, timeout=30).stdout or "").strip()
@@ -867,8 +1092,9 @@ def _check_existing_disk_data(
     prev_id = prev_clean.split("|")[0].strip().lower() if "|" in prev_clean else prev_clean.lower()
     if _is_same_build_source(
         prev_id=prev_id, prev_clean=prev_clean, target_type=target_type, target_name=target_name,
-        version=version, target_work_folder=_target_work_folder(target_type, target_name, version),
+        version=version, target_work_folder=wf,
         dir_list=dir_list, mount_point=mount_point, disk_mode=disk_mode,
+        work_meta=data.get("work_meta") or {}, kernel_flavor=kernel_flavor,
     ):
         return True, False, False
 
@@ -901,22 +1127,70 @@ def _check_existing_disk_data(
     return True, False, False
 
 
-def _resolve_reupload_disk(vm: dict, artifact_path: str) -> tuple[str, dict]:
-    """Map an artifact path to the build disk that actually stores it."""
+def _split_mount_relative(artifact_path: str) -> tuple[str, str, str]:
+    """Split a remote path into ``(mount_kind, mount_prefix, relative_path)``."""
     normalized = str(artifact_path).replace("\\", "/")
-    path_types = (
-        (MOUNT_POINTS["kernel"] + "/", "kernel"),
-        (MOUNT_POINTS["recovery"] + "/", "recovery"),
-        (MOUNT_POINTS["port_rom"] + "/", "port_rom"),
-        (MOUNT_POINTS["linux"] + "/", "linux"),
-        (MOUNT_POINTS["rom"] + "/", "rom"),
-    )
-    target_type = "rom"
-    for prefix, kind in path_types:
+    for mount in sorted(set(MOUNT_POINTS.values()), key=len, reverse=True):
+        prefix = mount.rstrip("/") + "/"
         if normalized.startswith(prefix):
-            target_type = kind
-            break
+            kind = next((k for k, mp in MOUNT_POINTS.items() if mp == mount), "rom")
+            return kind, prefix, normalized[len(prefix):]
+    return "rom", "", normalized
+
+
+def _reupload_workspace_kind(workspace: str) -> str:
+    """Map a workspace folder name back to its configured target category."""
+    if not workspace:
+        return ""
+    for cfg_name in ("kernel", "recovery", "port_rom", "linux", "rom"):
+        try:
+            data = load_config(cfg_name)
+        except Exception:
+            continue
+        for cfg in data.values():
+            if not isinstance(cfg, dict):
+                continue
+            versions = cfg.get("versions") or {}
+            sub_entries = (
+                [sub for sub in versions.values() if isinstance(sub, dict)]
+                if versions else [cfg]
+            )
+            for sub in sub_entries:
+                for work_dir in (sub.get("work_dir"), cfg.get("work_dir")):
+                    if work_dir and Path(str(work_dir)).name == workspace:
+                        return cfg_name
+    return ""
+
+
+def _resolve_reupload_disk(vm: dict, artifact_path: str) -> tuple[str, dict]:
+    """Map an artifact path to its target category and disk.
+
+    Re-upload selects artifacts from every mounted disk. A shared/general disk
+    can be mounted under another target's mount point (for example /mnt/kernel
+    while holding a ROM workspace), so the workspace folder and configured
+    work_dir are more reliable than trusting the mount prefix alone.
+    """
+    fallback_kind, _prefix, rel_path = _split_mount_relative(artifact_path)
+    normalized = str(artifact_path).replace("\\", "/")
+    target_type = ""
+    if kernel_artifact_target(Path(normalized).name):
+        target_type = "kernel"
+    if not target_type and "/" in rel_path:
+        target_type = _reupload_workspace_kind(rel_path.split("/", 1)[0])
+    target_type = target_type or fallback_kind
     return target_type, resolve_build_disk(vm, target_type)
+
+
+def _remap_reupload_path(artifact_path: str, mount_point: str) -> str:
+    """Keep the artifact path under the mount point used by the resolved disk."""
+    _kind, prefix, rel_path = _split_mount_relative(artifact_path)
+    if not prefix or not mount_point:
+        return str(artifact_path)
+    destination = mount_point.rstrip("/") + "/"
+    normalized = str(artifact_path).replace("\\", "/")
+    if normalized.startswith(destination):
+        return normalized
+    return destination + rel_path
 
 
 def _snap_has_target_source(
@@ -928,24 +1202,59 @@ def _snap_has_target_source(
     target_work_folder: str,
     mount_point: str,
     disk_mode: str,
+    kernel_flavor: str = "",
 ) -> bool:
+    batch_entries = _expand_batch_targets(target_type, target_name, version, kernel_flavor)
+    if batch_entries is not None:
+        return any(
+            _snap_has_target_source(
+                snap, target_type=entry["type"], target_name=entry["name"],
+                version=entry["version"], target_work_folder=entry["work_folder"],
+                mount_point=mount_point, disk_mode=disk_mode,
+                kernel_flavor=entry["flavor"],
+            )
+            for entry in batch_entries
+        )
+
     t_type = (target_type or "").lower()
     t_low = (target_name or "").lower()
-    t_ver = str(version or "").lower()
-    if t_low == "all" or "," in t_low:
-        return False
+    t_ver = str(version or "").strip()
+
+    exp = _expected_source_spec(t_type, target_name, t_ver, kernel_flavor)
+    tid = f"{t_type}:{t_low}:{t_ver.lower()}" if (t_low and t_ver) else (f"{t_type}:{t_low}" if t_low else t_type)
+    prev_clean = str(snap.get("prev") or "").strip()
+    prev_id = prev_clean.split("|")[0].strip().lower() if "|" in prev_clean else prev_clean.lower()
+    prev_parts = prev_id.split(":") if ":" in prev_id else []
+    p_ver = prev_parts[2] if len(prev_parts) >= 3 else ""
+
     dirs = snap.get("dirs") or []
     work_dirs = snap.get("work_dirs") or {}
     if target_work_folder:
         wf_info = work_dirs.get(target_work_folder)
         if wf_info and (wf_info.get("has_repo") or int(wf_info.get("entries") or 0) > 0):
-            return True
-    prev_clean = str(snap.get("prev") or "").strip()
-    prev_id = prev_clean.split("|")[0].strip().lower() if "|" in prev_clean else prev_clean.lower()
-    tid_prefix = f"{t_type}:{t_low}" if t_low else t_type
-    if prev_id and (prev_id == tid_prefix or prev_id.startswith(f"{tid_prefix}:")):
+            repo_match = _repo_meta_matches_expected(wf_info, exp, target_type=t_type, target_version=t_ver)
+            if repo_match is not None:
+                if repo_match:
+                    return True
+                # Recovery workspaces are re-initialised by the builder, so a
+                # stale manifest branch must not force a destructive format of
+                # a valid per-flavor workspace folder.
+                return t_type == "recovery"
+            if t_ver and p_ver and p_ver != t_ver.lower():
+                return False
+            return bool(wf_info.get("has_repo")) or prev_id == tid
+
+    root_repo = snap.get("root_repo") or {}
+    if root_repo:
+        root_match = _repo_meta_matches_expected(root_repo, exp, target_type=t_type, target_version=t_ver)
+        if root_match is not None:
+            return root_match
+
+    if prev_id and prev_id == tid:
         return True
     if t_type == "kernel" and "src" in dirs and work_dirs.get("src", {}).get("entries", 0) > 0:
+        if t_ver and p_ver and p_ver != t_ver.lower():
+            return False
         return True
     if t_type == "recovery" and ".repo" in dirs and (not prev_id or prev_id.startswith(f"{t_type}:{t_low}")):
         return True
@@ -958,6 +1267,7 @@ def _format_disk_summary_line(idx: int, snap: dict, sizes_gb: dict[str, int]) ->
         f"unformatted ({sizes_gb.get(disk, 0)}G)" if not snap.get("has_fs") else f"{sizes_gb.get(disk, 0)}G"
     )
     dirs = snap.get("dirs") or []
+    work_dirs = snap.get("work_dirs") or {}
     if not dirs:
         action_note = "empty"
         contents = "(empty)"
@@ -966,7 +1276,25 @@ def _format_disk_summary_line(idx: int, snap: dict, sizes_gb: dict[str, int]) ->
         action_note = "swap: yes -> clean folders" if has_swap else "swap: no -> full format"
         prev = str(snap.get("prev") or "").strip()
         prev_disp = prev.split("|")[1].strip() if "|" in prev else ""
-        top = " ".join(dirs[:5])
+        dir_tags: list[str] = []
+        for d in dirs[:5]:
+            winfo = work_dirs.get(d) or {}
+            s_br = (winfo.get("synced_branch") or "").strip()
+            m_br = (winfo.get("manifest_branch") or "").strip()
+            br = s_br or m_br or (winfo.get("src_branch") or "").strip()
+            av = (winfo.get("android_ver") or "").strip()
+            if s_br and m_br and s_br != m_br:
+                init_tag = f"{m_br}/A{av}" if av else m_br
+                dir_tags.append(f"{d}[{s_br}, init:{init_tag}]")
+            elif br and av:
+                dir_tags.append(f"{d}[{br}/A{av}]")
+            elif br:
+                dir_tags.append(f"{d}[{br}]")
+            elif av:
+                dir_tags.append(f"{d}[A{av}]")
+            else:
+                dir_tags.append(d)
+        top = " ".join(dir_tags)
         contents = f"{top} [{prev_disp}]" if prev_disp else top
     mnt_note = f" [mounted: {snap['mounted_at']}]" if snap.get("mounted_at") else ""
     return f"   {idx}) {disk:<17} | {usage} | {action_note} | {contents}{mnt_note}"
@@ -1011,6 +1339,7 @@ def _choose_disk_from_candidates(
     format_disk: bool,
     is_reupload: bool,
     reupload_path: str | None = None,
+    kernel_flavor: str = "",
 ) -> dict | None:
     """Inspect multiple existing disks (e.g. gcp-rom-disk & gcp-general-disk) and pick/prepare one."""
     mount_point = cand_info["mount_point"]
@@ -1029,7 +1358,22 @@ def _choose_disk_from_candidates(
         return None
 
     if is_reupload:
-        for snap in inspected:
+        pool = inspected
+        if target_name and target_name.lower() != "all" and "," not in target_name:
+            wf = _target_work_folder(target_type, target_name, version)
+            source_matching = [
+                snap for snap in inspected
+                if _snap_has_target_source(
+                    snap, target_type=target_type, target_name=target_name, version=version,
+                    target_work_folder=wf, mount_point=mount_point,
+                    disk_mode=modes.get(snap["disk"], "general"),
+                    kernel_flavor=kernel_flavor,
+                )
+            ]
+            if not source_matching:
+                return None
+            pool = source_matching
+        for snap in pool:
             if snap.get("has_rel_path"):
                 return {
                     "disk": snap["disk"], "mount_point": mount_point,
@@ -1046,13 +1390,15 @@ def _choose_disk_from_candidates(
             snap, target_type=target_type, target_name=target_name, version=version,
             target_work_folder=wf, mount_point=mount_point,
             disk_mode=modes.get(snap["disk"], "general"),
+            kernel_flavor=kernel_flavor,
         )
     ]
 
     if len(matching) == 1:
         chosen = matching[0]
         cdisk = chosen["disk"]
-        print(f">>> Found existing '{display}' source ({wf or target_name}/) on '{cdisk}' ({chosen.get('used_str') or 'ready'}).")
+        src_desc = "" if _is_batch_target_name(target_name) else f" ({wf}/)" if wf else ""
+        print(f">>> Found existing '{display}' source{src_desc} on '{cdisk}' ({chosen.get('used_str') or 'ready'}).")
         print(f">>> Selecting '{cdisk}' -> {mount_point} (other disk mounts will be updated if needed).")
         return _prepare_result_for_disk(
             cdisk, mount_point, modes.get(cdisk, "general"), chosen,
@@ -1094,7 +1440,7 @@ def _choose_disk_from_candidates(
             chosen, force_prepare=bool(format_disk), keep_existing=False,
         )
 
-    src_note = f" ('{wf}/')" if wf else ""
+    src_note = "" if _is_batch_target_name(target_name) else (f" ('{wf}/')" if wf else "")
     print(f"\n>>> Existing source for '{display}'{src_note} was not found on any storage disk:")
     for idx, snap in enumerate(inspected, 1):
         print(_format_disk_summary_line(idx, snap, sizes_gb))
@@ -1102,12 +1448,15 @@ def _choose_disk_from_candidates(
     if empty_snaps and not format_disk:
         def_idx = inspected.index(empty_snaps[0]) + 1
         prompt_str = (
-            f" Choose disk to use / format [1-{len(inspected)}, 1k-{len(inspected)}k=keep & share, q=abort, default: {def_idx}]: "
+            f" Choose disk to use / clean or format [1-{len(inspected)}, 1k-{len(inspected)}k=keep & share, q=abort, default: {def_idx}]: "
         )
     else:
         def_idx = None
+        any_swap = any(s.get("has_swap") for s in inspected if s.get("dirs"))
+        all_swap = all(s.get("has_swap") for s in inspected if s.get("dirs")) and any_swap
+        action_word = "clean folders (keep swapfile)" if all_swap else ("clean/format" if any_swap else "format")
         prompt_str = (
-            f" Choose disk to format [1-{len(inspected)}, 1k-{len(inspected)}k=keep & share, q=abort]: "
+            f" Choose disk to {action_word} [1-{len(inspected)}, 1k-{len(inspected)}k=keep & share, q=abort]: "
         )
     try:
         raw_ans = input(prompt_str).strip().lower()
@@ -1172,11 +1521,13 @@ def dispatch_build(
         return False
 
     is_reupload = bool(reupload_path)
+    source_name = (name or "").strip()
 
     # Re-upload mode: skip builder spec resolution, use inline spec
     if is_reupload:
         artifact_name = Path(reupload_path).name
         target_type, resolved = _resolve_reupload_disk(vm, reupload_path)
+        reupload_path = _remap_reupload_path(reupload_path, resolved["mount_point"])
         branch = target_type
         target_label = f"Re-upload: {artifact_name}"
         build_label = "REUPLOAD"
@@ -1216,43 +1567,45 @@ def dispatch_build(
         print(">>> Error: Could not prepare the VM.")
         return False
 
-    from cli.infra.tool import sync_env_to_vm
+    from cli.infra.tool import sync_env_to_vm, sync_sf_key_to_vm
 
     if not sync_env_to_vm(vm):
         print(">>> Error: Could not sync the local environment to the VM; refusing to start.")
         return False
+    if sf_upload:
+        sync_sf_key_to_vm(vm)
 
     multi_disk_checked = False
     clean_workspace = False
     full_format_disk = False
-    target_cat = str(version or "rom") if target_type == "rom" else target_type
+    target_cat = target_type if is_reupload else (str(version or "rom") if target_type == "rom" else target_type)
     cand_info = candidate_build_disks(vm, target_cat, include_rom_fallback=is_reupload)
     if len(cand_info.get("disks", [])) >= 2:
-        if is_reupload and reupload_path and vm_exec(vm, f"test -e {shlex.quote(reupload_path)}", check=False, timeout=15).returncode == 0:
-            # Artifact is already mounted and readable at reupload_path; don't remount under it.
-            multi_disk_checked = True
-        else:
-            choice = _choose_disk_from_candidates(
-                vm,
-                cand_info=cand_info,
-                target_type=target_type,
-                target_name=name,
-                version=str(version),
-                target_label=target_label,
-                branch=branch,
-                format_disk=format_disk,
-                is_reupload=is_reupload,
-                reupload_path=reupload_path,
-            )
-            if choice:
-                if choice.get("cancelled"):
-                    return False
-                target_disk = choice["disk"]
-                mount_point = choice["mount_point"]
-                disk_mode = choice["mode"]
-                clean_workspace = bool(choice.get("clean_workspace"))
-                full_format_disk = bool(choice.get("full_format"))
-                multi_disk_checked = bool(choice.get("checked"))
+        choice = _choose_disk_from_candidates(
+            vm,
+            cand_info=cand_info,
+            target_type=target_type,
+            target_name=(source_name or name) if is_reupload else name,
+            version=str(version),
+            target_label=target_label,
+            branch=branch,
+            format_disk=format_disk,
+            is_reupload=is_reupload,
+            reupload_path=reupload_path,
+            kernel_flavor=kernel_flavor,
+        )
+        if choice:
+            if choice.get("cancelled"):
+                return False
+            target_disk = choice["disk"]
+            mount_point = choice["mount_point"]
+            disk_mode = choice["mode"]
+            clean_workspace = bool(choice.get("clean_workspace"))
+            full_format_disk = bool(choice.get("full_format"))
+            multi_disk_checked = bool(choice.get("checked"))
+        elif is_reupload:
+            print(f">>> Error: Could not locate re-upload artifact '{reupload_path}' on any build disk.")
+            return False
 
     if full_format_disk and not is_reupload:
         if not format_disk_gcp(vm, target_disk):
@@ -1288,7 +1641,7 @@ def dispatch_build(
             proceed, clean_workspace, single_full_format = _check_existing_disk_data(
                 vm, target_disk=target_disk, mount_point=mount_point, branch=branch,
                 target_label=target_label, target_type=target_type, target_name=name,
-                version=str(version), disk_mode=disk_mode,
+                version=str(version), disk_mode=disk_mode, kernel_flavor=kernel_flavor,
             )
             if not proceed:
                 return False
@@ -1311,7 +1664,8 @@ def dispatch_build(
         auto_shutdown=auto_shutdown, build_label=build_label,
         win_label=win_label, device=device, target_label=target_label,
         detail_label=detail_label, target_id=target_id, run_id=run_id,
-        log_subpath=log_subpath, is_reupload=is_reupload, clean_workspace=clean_workspace,
+        log_subpath=log_subpath, target_disk=target_disk,
+        is_reupload=is_reupload, clean_workspace=clean_workspace,
     )
     runner_b64 = base64.b64encode(runner.encode()).decode()
 
@@ -1329,7 +1683,27 @@ def dispatch_build(
         "{ tmux kill-session -t rom-build 2>/dev/null || true; } && "
         "tmux new-session -d -s rom-build 'bash /tmp/gcp_build_runner.sh'"
     )
-    res = vm_exec(vm, launch_cmd, check=False, timeout=90)
+    try:
+        res = vm_exec(vm, launch_cmd, check=False, timeout=90)
+    except KeyboardInterrupt:
+        print(
+            "\n>>> [CANCELLED] Launch interrupted before handoff — stopping remote 'rom-build' session...",
+            flush=True,
+        )
+        abort_cmd = (
+            "sudo touch /run/gcp-build-cancel-requested 2>/dev/null || true; "
+            "tmux send-keys -t rom-build C-c 2>/dev/null || true; "
+            "sleep 2; "
+            "tmux kill-session -t rom-build 2>/dev/null || true; "
+            "sudo rm -f /run/gcp-build-active /run/gcp-build-poweroff 2>/dev/null || true; "
+            "date +%s | sudo tee /run/gcp-build-shutdown-pending >/dev/null 2>&1 || true"
+        )
+        try:
+            vm_exec(vm, abort_cmd, check=False, timeout=20)
+            print(">>> Remote launch aborted cleanly.", flush=True)
+        except Exception:
+            print(">>> [WARN] Could not confirm remote abort; check Dashboard option 10 (Stop Active Build).", flush=True)
+        return False
     if res.returncode != 0:
         print("[ERROR] Could not create the remote tmux build session.")
         print((res.stderr or res.stdout or "").strip())

@@ -11,6 +11,7 @@ from cli.infra.vm import (
     ACTIVE_VM_FILE,
     DEFAULT_GENERAL_DISK,
     DEFAULT_MACHINE_TYPE,
+    DEFAULT_MACHINE_TYPES,
     DEFAULT_ZONE,
     MACHINE_TYPE_DETAILS,
     MACHINE_TYPES,
@@ -349,8 +350,12 @@ def submenu_create_vm(project: str) -> dict | None:
     elif fitting:
         max_fit_cores = max(machine_type_core_count(m) or 0 for m in fitting)
         best_tier = [m for m in fitting if (machine_type_core_count(m) or 0) == max_fit_cores]
-        def_family = DEFAULT_MACHINE_TYPE.split("-", 1)[0]
-        rec_mt = next((m for m in best_tier if m.startswith(f"{def_family}-")), best_tier[-1])
+        tier_default = DEFAULT_MACHINE_TYPES.get(f"{max_fit_cores}-core", "")
+        if tier_default in best_tier:
+            rec_mt = tier_default
+        else:
+            def_family = DEFAULT_MACHINE_TYPE.split("-", 1)[0]
+            rec_mt = next((m for m in best_tier if m.startswith(f"{def_family}-")), best_tier[-1])
     else:
         rec_mt = DEFAULT_MACHINE_TYPE
     default_mt_idx = str(ordered.index(rec_mt) + 1) if rec_mt in ordered else "1"

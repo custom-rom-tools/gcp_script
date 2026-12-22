@@ -98,9 +98,16 @@ LAST_LINES=""
 ROOT_ERR=""
 if [ -n "$LOG" ] && [ -f "$LOG" ]; then
   LOG_SIZE=$(du -h "$LOG" 2>/dev/null | cut -f1)
-  PROGRESS=$(tr "\r" "\n" < "$LOG" 2>/dev/null | sed -E "s/\x1b\[[0-9;?]*[A-Za-z]//g" | grep -E "^\[ *[0-9]+%|^Syncing:|Fetching:|Checking out:|Checking for bloat:" | tail -n 1 | sed -E "s/ +[0-9]+:[0-9]{2} .*//" | cut -c1-220)
-  LAST_LINES=$(tr "\r" "\n" < "$LOG" 2>/dev/null | sed -E "s/\x1b\[[0-9;?]*[A-Za-z]//g" | grep -v "^$" | tail -n 20 | cut -c1-300)
-  ROOT_ERR=$(tr "\r" "\n" < "$LOG" 2>/dev/null | sed -E "s/\x1b\[[0-9;?]*[A-Za-z]//g" | grep -iE "FAILED:|ninja: build stopped|(^|[[:space:]])error:" | tail -n 3 | cut -c1-300)
+  CLEAN_TAIL=$(
+    if [ -f "$HOME/.gcp_farm/shared/log_clean.py" ]; then
+      tail -c 262144 "$LOG" 2>/dev/null | python3 "$HOME/.gcp_farm/shared/log_clean.py" 2>/dev/null
+    else
+      tail -c 262144 "$LOG" 2>/dev/null | tr "\r" "\n" | sed -E "s/\x1b\[[0-9;?]*[A-Za-z]//g"
+    fi
+  )
+  PROGRESS=$(printf "%s\n" "$CLEAN_TAIL" | grep -E "^\[ *[0-9]+%|^Syncing:|Fetching:|Checking out:|Checking for bloat:" | tail -n 1 | cut -c1-220)
+  LAST_LINES=$(printf "%s\n" "$CLEAN_TAIL" | grep -v "^$" | tail -n 20 | cut -c1-300)
+  ROOT_ERR=$(printf "%s\n" "$CLEAN_TAIL" | grep -iE "FAILED:|ninja: build stopped|(^|[[:space:]])error:" | tail -n 3 | cut -c1-300)
 fi
 
 TARGET_LABEL=""
@@ -324,7 +331,16 @@ def view_log_snapshot(vm: dict, log_path: str = "") -> int:
         print(">>> No build log found.")
         return 1
     quoted = shlex.quote(path)
-    return vm_exec_tty(vm, f"if [ -f {quoted} ]; then tr '\\r' '\\n' < {quoted} | sed -E 's/\\x1b\\[[0-9;?]*[A-Za-z]//g' | less -R --mouse +G; else echo 'No log file found.'; fi")
+    return vm_exec_tty(
+        vm,
+        f"if [ -f {quoted} ]; then "
+        "if [ -f \"$HOME/.gcp_farm/shared/log_clean.py\" ]; then "
+        f"python3 \"$HOME/.gcp_farm/shared/log_clean.py\" {quoted} | less -R --mouse +G; "
+        "else "
+        f"tr '\\r' '\\n' < {quoted} | sed -E 's/\\x1b\\[[0-9;?]*[A-Za-z]//g' | less -R --mouse +G; "
+        "fi; "
+        "else echo 'No log file found.'; fi",
+    )
 
 
 def scan_log_for_errors(vm: dict, log_path: str = "") -> str:
@@ -341,7 +357,11 @@ LOG={quoted}
 [ -f "$LOG" ] || {{ echo "Error: log file not found: $LOG"; exit 1; }}
 CLEAN=$(mktemp)
 trap 'rm -f "$CLEAN"' EXIT
-tr '\\r' '\\n' < "$LOG" | sed -E 's/\\x1b\\[[0-9;?]*[A-Za-z]//g' > "$CLEAN"
+if [ -f "$HOME/.gcp_farm/shared/log_clean.py" ]; then
+    python3 "$HOME/.gcp_farm/shared/log_clean.py" "$LOG" "$CLEAN"
+else
+    tr '\\r' '\\n' < "$LOG" | sed -E 's/\\x1b\\[[0-9;?]*[A-Za-z]//g' > "$CLEAN"
+fi
 FAILED_N=$(grep -acE 'FAILED:' "$CLEAN" || true)
 ERROR_N=$(grep -acE '(^|: )error:|^ERROR|^ninja: build stopped' "$CLEAN" || true)
 echo ">>> 1. TARGET FAILURES (FAILED: with 12 lines of context) [$FAILED_N matches]"

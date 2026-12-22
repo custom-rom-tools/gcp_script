@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
-from builders.common import announce_batch_start, announce_stage, banner, build_target_session, upload_artifacts
+from builders.common import announce_batch_start, announce_stage, banner, build_disk_banner_line, build_target_session, upload_artifacts
 from builders.port_rom.donor import fetch_or_resolve_donor as _fetch_or_resolve_donor
 from builders.port_rom.donor import resolve_donor_preset
 from builders.port_rom.package import package_oem_release as _package_oem_release
@@ -65,6 +65,7 @@ def build_port_rom(
     banner(
         f"Port ROM Kitchen: {oem_cfg['name']} ({', '.join(devices)})\n"
         f" Workspace : {work_dir}\n"
+        f"{build_disk_banner_line()}"
         f" Donor     : {donor_input or 'auto'}\n"
         f" Base ROM  : {base_source or 'auto'} ({variant}) | SELinux={'permissive' if permissive else 'enforcing'}",
         show_options=True,

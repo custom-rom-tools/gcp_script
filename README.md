@@ -87,7 +87,7 @@ account to have the matching Cloud Billing viewer permissions.
 Device menus mirror the original shell menu:
 * ROM: `RMX2170`, `RMX2061`, `RMX3081`, or all-devices batch.
 * Recovery: unified `sm7125` first, then each device, then the batch.
-* Kernel: Android 16/17 devices via the Evolution X ROM workspace.
+* Kernel builds produce standalone AnyKernel3 ZIPs for Android 16 and 17.
 
 Interactive builds ask for the variant, SourceForge/Gofile upload and shutdown
 behaviour. Disk formatting is a CLI-only option (`--format`); the general disk
@@ -128,21 +128,24 @@ prompts before wiping existing data when a different target is detected.
 ```
 
 ### Build Kernel
+
+The default Android 16 build produces one unified `sm7125` ZIP per custom
+flavor for RMX2061, RMX2170 and RMX3081. The `custom` group includes
+KernelSU-Next, SukiSU-Ultra, BakaSU and MamboSU. Use `all` to include
+the stock kernel or select individual flavors by name.
+
 ```bash
-# Defaults: Android 16 / RMX2170 / userdebug -> boot.img
 ./gcp_menu.sh kernel
-
-# Android 17 kernel for Realme 8 Pro, upload, clean disk first
-./gcp_menu.sh kernel --ver 17 --dev RMX3081 --sf --format
-
-# Keep the VM online for debugging
-./gcp_menu.sh kernel --ver 16 --dev RMX2061 --keep-alive
+./gcp_menu.sh kernel --ver 16 --dev sm7125 --flavor bakasu
+./gcp_menu.sh kernel --ver 17 --dev sm7125 --flavor mambosu
+./gcp_menu.sh kernel --ver 17 --flavor bakasu,mambosu
+./gcp_menu.sh kernel --ver 16 --flavor all
 ```
 
-The kernel build reuses the Evolution X ROM workspace and runs
-`m bootimage` after lunch, so it shares the same sync/clean/upload pipeline
-instead of a fragile standalone kernel checkout. Artifacts are discovered as
-`boot.img` and uploaded under `DEVICE/Kernel/<version>`.
+The standalone builder uses the branches in `configs/kernel.json` and writes
+AnyKernel3 ZIPs to `/mnt/kernel/atoll/out/kernel`. Uploads go under
+`DEVICE/Kernel/<version>`. To check a selection locally without a VM, run
+`python3 scripts/build.py --kernel atoll --ver 17 --dev sm7125 --kernel-flavor custom --dry-run`.
 
 ### Downloads
 ```bash
@@ -155,9 +158,8 @@ instead of a fragile standalone kernel checkout. Artifacts are discovered as
 ./gcp_menu.sh download-kernel --pick 1,3
 ```
 
-ROM, recovery and kernel downloads only scan each workspace's
-`out/target/product/<device>` output tree, so unrelated archives on the data
-disks are ignored. In the interactive menu you can pick individual files
+ROM and recovery downloads scan the product output tree. Kernel downloads
+also include the standalone ZIPs. In the interactive menu you can pick individual files
 (`1,3`), a range (`1-3`), all files (Enter/`all`), or cancel (`q`). All files
 land in `~/Downloads`. Log downloads save one cleaned file named
 `build_rom_<timestamp>.log`, with ANSI escapes and carriage returns removed.

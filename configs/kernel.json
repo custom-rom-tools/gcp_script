@@ -8,7 +8,7 @@
     "name": "Realme Atoll Kernel",
     "build_mode": "standalone_anykernel3",
     "patch_key": "atoll",
-    "custom_flavors": ["ksu", "sukisu"],
+    "custom_flavors": ["ksu", "sukisu", "bakasu", "mambosu"],
     "anykernel": {
       "title": "Realme Atoll Unified Kernel",
       "supported_versions": "12-17"
@@ -56,6 +56,16 @@
             "kernel_branch": "sukisu/16",
             "zip_prefix": "Atoll-SukiSU"
           },
+          "bakasu": {
+            "name": "Atoll-BakaSU",
+            "kernel_branch": "bakasu/16",
+            "zip_prefix": "Atoll-BakaSU"
+          },
+          "mambosu": {
+            "name": "Atoll-MamboSU",
+            "kernel_branch": "mambosu/16",
+            "zip_prefix": "Atoll-MamboSU"
+          },
           "stock": {
             "name": "Atoll Stock (Non-KSU)",
             "kernel_branch": "android/16",
@@ -94,6 +104,16 @@
             "name": "Atoll-SukiSU (SukiSU-Ultra)",
             "kernel_branch": "sukisu/17",
             "zip_prefix": "Atoll-SukiSU"
+          },
+          "bakasu": {
+            "name": "Atoll-BakaSU",
+            "kernel_branch": "bakasu/17",
+            "zip_prefix": "Atoll-BakaSU"
+          },
+          "mambosu": {
+            "name": "Atoll-MamboSU",
+            "kernel_branch": "mambosu/17",
+            "zip_prefix": "Atoll-MamboSU"
           },
           "stock": {
             "name": "Atoll Stock (Non-KSU)",

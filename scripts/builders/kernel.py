@@ -9,7 +9,8 @@ import subprocess
 import time
 from pathlib import Path
 
-from builders.common import announce_batch_start, announce_stage, banner, build_target_session, invoke_helper, run_command, shell_join, upload_artifacts
+from shared.config import resolve_kernel_flavors
+from builders.common import announce_batch_start, announce_stage, banner, build_disk_banner_line, build_target_session, invoke_helper, run_command, shell_join, upload_artifacts
 
 def _sync_git_repo(
     repo_dir: Path,
@@ -30,7 +31,7 @@ def _sync_git_repo(
             capture_output=True, text=True, check=False,
         )
         current_url = (res.stdout or "").strip().rstrip("/")
-        if current_url.rstrip(".git") != url.rstrip("/").rstrip(".git"):
+        if current_url.removesuffix(".git") != url.rstrip("/").removesuffix(".git"):
             print(f">>> [GIT] Origin changed for {repo_dir.name}; re-cloning...", flush=True)
             shutil.rmtree(repo_dir, ignore_errors=True)
             need_clone = True
@@ -45,18 +46,17 @@ def _sync_git_repo(
         )
         return
 
+    # A previously patched checkout can conflict with the next flavor.
+    force = "--force " if clean_tree else ""
     cmds = [
         f"git -C {shlex.quote(str(repo_dir))} fetch --depth={depth} origin {shlex.quote(branch)}",
-        f"git -C {shlex.quote(str(repo_dir))} checkout -B {shlex.quote(branch)} FETCH_HEAD",
+        f"git -C {shlex.quote(str(repo_dir))} checkout {force}-B {shlex.quote(branch)} FETCH_HEAD",
     ]
     run_command(shell_join(cmds), label=label)
     if clean_tree:
         announce_stage("clean", f"Clean {repo_dir.name}")
         run_command(
-            shell_join([
-                f"git -C {shlex.quote(str(repo_dir))} reset --hard FETCH_HEAD",
-                f"git -C {shlex.quote(str(repo_dir))} clean -fdx",
-            ]),
+            f"git -C {shlex.quote(str(repo_dir))} clean -fdx",
             label=f">>> Cleaning {repo_dir.name}",
         )
 
@@ -130,36 +130,6 @@ def _kernel_devices(kern_cfg: dict, ver_cfg: dict) -> dict:
     return ver_cfg.get("devices", kern_cfg.get("devices", {}))
 
 
-def resolve_kernel_flavors(ver_cfg: dict, kern_cfg: dict, raw_flavor: str | None) -> list[tuple[str, dict]]:
-    """Resolve kernel flavor selector (ksu, sukisu, stock, custom, all) into ordered entries."""
-    flavors_cfg = ver_cfg.get("flavors") or {}
-    if not flavors_cfg:
-        raise KeyError(f"No kernel flavors configured for {kern_cfg['name']}.")
-
-    wanted = (raw_flavor or kern_cfg.get("default_flavor") or "custom").strip().lower()
-    flavor_aliases = {
-        str(alias).strip().lower(): flavor_key
-        for flavor_key, cfg in flavors_cfg.items()
-        for alias in cfg.get("aliases", [])
-    }
-    if wanted == "all":
-        keys = list(flavors_cfg.keys())
-    elif wanted in ("custom", "both"):
-        custom_flavors = kern_cfg.get("custom_flavors") or []
-        keys = [k for k in custom_flavors if k in flavors_cfg] or list(flavors_cfg.keys())
-    else:
-        keys = []
-        for tok in (t.strip() for t in wanted.replace(" ", ",").split(",") if t.strip()):
-            canon = flavor_aliases.get(tok, tok)
-            if canon not in flavors_cfg:
-                raise KeyError(
-                    f"Unknown kernel flavor '{tok}'. Available: {', '.join(flavors_cfg)}, custom, all"
-                )
-            if canon not in keys:
-                keys.append(canon)
-    return [(k, flavors_cfg[k]) for k in keys]
-
-
 def build_standalone_kernel(
     work_dir: Path,
     kern_cfg: dict,
@@ -192,13 +162,15 @@ def build_standalone_kernel(
     defconfig = kern_cfg["defconfig"]
     page_size = int(kern_cfg["page_size"])
 
+    disk_line = build_disk_banner_line().rstrip()
     banner(
         f"Building {flavor_name} (Android {version}) - Standalone AnyKernel3\n"
         f" Flavor    : {flavor_key}\n"
         f" Target    : {device}\n"
         f" Kernel    : {kernel_url} [{kernel_branch}]\n"
         f" Defconfig : {defconfig}\n"
-        f" Workspace : {work_dir}",
+        f" Workspace : {work_dir}"
+        + (f"\n{disk_line}" if disk_line else ""),
         show_options=True,
     )
 

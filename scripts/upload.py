@@ -30,7 +30,14 @@ for _p in (
         sys.path.append(_p)
 
 from shared.config import env_truthy, find_repo_root, load_config_tokens, load_env_files  # noqa: E402
-from shared.notify import clear_upload_progress, notify_upload_result, record_upload_progress  # noqa: E402
+from shared.notify import (  # noqa: E402
+    clear_upload_failures,
+    clear_upload_progress,
+    notify_upload_result,
+    read_upload_failures,
+    record_upload_failure,
+    record_upload_progress,
+)
 from uploader.discover import (  # noqa: E402
     find_companions,
     normalize_recovery_artifact,
@@ -43,7 +50,7 @@ from uploader.metadata import (  # noqa: E402
     detect_twrp_version,
     record_links,
 )
-from uploader.providers import get_sf_key, upload_fallback, upload_sf  # noqa: E402
+from uploader.providers import get_sf_key, resolve_sf_key, upload_fallback, upload_sf  # noqa: E402
 
 __all__ = [
     "_update_gcp_metadata_build_status",
@@ -145,21 +152,27 @@ def main() -> None:
 
     total_bytes = sum(f.stat().st_size for f in files if f.is_file())
     clear_upload_progress()
+    clear_upload_failures()
     if do_sf:
         record_upload_progress("SourceForge", done_bytes=0, total_bytes=total_bytes, done_files=0, total_files=len(files), status="pending")
     if do_gofile:
         record_upload_progress("Gofile", done_bytes=0, total_bytes=total_bytes, done_files=0, total_files=len(files), status="pending")
 
     uploaded_links: list[tuple[str, str, str]] = []
+    errors_out: dict[str, str] = {}
     sf_ok = False
-    key_file = get_sf_key() if do_sf else None
+    key_file, key_err = resolve_sf_key() if do_sf else (None, "")
+    if do_sf and not key_file:
+        reason = key_err or "SourceForge SSH key not found"
+        errors_out["SourceForge"] = reason
+        record_upload_progress("SourceForge", done_bytes=0, total_bytes=total_bytes, done_files=0, total_files=len(files), status="failed")
     run_sf = bool(do_sf and key_file)
 
     if run_sf and do_gofile:
         print("\n>>> [UPLOAD] Uploading to SourceForge and Gofile.io in parallel...", flush=True)
         with ThreadPoolExecutor(max_workers=2) as pool:
-            sf_fut = pool.submit(upload_sf, files, remote_subdir, key_file, quiet_console=True)
-            gf_fut = pool.submit(upload_fallback, files, remote_subdir)
+            sf_fut = pool.submit(upload_sf, files, remote_subdir, key_file, quiet_console=True, error_out=errors_out)
+            gf_fut = pool.submit(upload_fallback, files, remote_subdir, errors_out=errors_out)
             sf_url = sf_fut.result()
             gf_links = gf_fut.result()
         if sf_url:
@@ -168,7 +181,7 @@ def main() -> None:
         uploaded_links.extend(gf_links)
     else:
         if run_sf:
-            sf_url = upload_sf(files, remote_subdir, key_file)
+            sf_url = upload_sf(files, remote_subdir, key_file, error_out=errors_out)
             if sf_url:
                 uploaded_links.append(("SourceForge", remote_subdir, sf_url))
                 sf_ok = True
@@ -179,13 +192,29 @@ def main() -> None:
         if fallback_to_gofile:
             print("\n>>> [FALLBACK] SourceForge upload failed; falling back to Gofile.io...")
         if do_gofile or fallback_to_gofile:
-            uploaded_links.extend(upload_fallback(files, remote_subdir=remote_subdir))
+            uploaded_links.extend(upload_fallback(files, remote_subdir=remote_subdir, errors_out=errors_out))
         else:
             print("\n>>> [GOFILE] Skipped (not enabled for this build).")
 
+    for prov, err_msg in errors_out.items():
+        record_upload_failure(prov, err_msg, target=remote_subdir)
+
+    if errors_out:
+        print("\n=== FAILED UPLOADS SUMMARY ===")
+        for prov, err_msg in errors_out.items():
+            print(f" [{prov}] {err_msg}")
+        print("==============================")
+
     record_links(uploaded_links, remote_subdir)
-    if uploaded_links and not env_truthy("GCP_FARM_NOTIFY_HANDLED", False):
-        notify_upload_result(remote_subdir, uploaded_links, files)
+    recorded_failures = read_upload_failures()
+    if not env_truthy("GCP_FARM_NOTIFY_HANDLED", False) and (uploaded_links or errors_out):
+        notify_upload_result(
+            remote_subdir,
+            uploaded_links,
+            files,
+            upload_failures=recorded_failures,
+            failed=not uploaded_links,
+        )
     if uploaded_links:
         print("\nUpload complete.")
     elif do_sf or do_gofile:

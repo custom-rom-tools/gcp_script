@@ -35,11 +35,21 @@ _MACHINE_FAMILY_QUOTA_METRIC = {
 }
 
 
-def _load_vm_defaults() -> tuple[list[str], dict[str, tuple[str, str]], str, str, str]:
+def _normalize_machine_tier(value: str) -> str:
+    """Normalize a core tier key such as `12`, `12c`, or `12-core` to `12-core`."""
+    text = str(value or "").strip().lower()
+    if not text:
+        return ""
+    match = re.match(r"^(\d+)(?:\s*[-_ ]?\s*(?:cores?|c|v?cpus?))?$", text)
+    return f"{int(match.group(1))}-core" if match else text
+
+
+def _load_vm_defaults() -> tuple[list[str], dict[str, tuple[str, str]], str, dict[str, str], str, str]:
     load_local_env()
     preset = load_vm_preset()
     machines: list[str] = []
     details: dict[str, tuple[str, str]] = {}
+    tier_defaults: dict[str, str] = {}
     for entry in preset.get("machine_types", []):
         mtype = str(entry.get("type", "")).strip()
         desc = str(entry.get("desc", "")).strip()
@@ -50,13 +60,21 @@ def _load_vm_defaults() -> tuple[list[str], dict[str, tuple[str, str]], str, str
         price = price_m.group(1) if price_m else ""
         note = re.sub(r"\s*~\$[\d.]+/hr", "", desc).strip(" ()")
         details[mtype] = (price, note)
+        match = re.search(r"-custom-(\d+)-", mtype) or re.search(r"-(\d+)$", mtype)
+        if match and bool(entry.get("default")):
+            tier_defaults.setdefault(f"{int(match.group(1))}-core", mtype)
+    for mtype in machines:
+        match = re.search(r"-custom-(\d+)-", mtype) or re.search(r"-(\d+)$", mtype)
+        if match:
+            tier_defaults.setdefault(f"{int(match.group(1))}-core", mtype)
+
     def_mt = preset["default_machine_type"]
     def_zone = preset["default_zone"]
     def_disk = get_build_defaults("linux")["disk_name"]
-    return machines, details, def_mt, def_zone, def_disk
+    return machines, details, def_mt, tier_defaults, def_zone, def_disk
 
 
-MACHINE_TYPES, MACHINE_TYPE_DETAILS, DEFAULT_MACHINE_TYPE, DEFAULT_ZONE, DEFAULT_GENERAL_DISK = _load_vm_defaults()
+MACHINE_TYPES, MACHINE_TYPE_DETAILS, DEFAULT_MACHINE_TYPE, DEFAULT_MACHINE_TYPES, DEFAULT_ZONE, DEFAULT_GENERAL_DISK = _load_vm_defaults()
 
 
 def machine_type_core_count(machine_type: str) -> int | None:
@@ -69,6 +87,15 @@ def machine_type_tier(machine_type: str) -> str | None:
     if cores is None:
         return None
     return f"{cores}-core"
+
+
+def default_machine_type_for(value: str) -> str:
+    """Return the configured default machine type for a machine type or core tier."""
+    text = str(value or "").strip()
+    if not text:
+        return DEFAULT_MACHINE_TYPE
+    tier = machine_type_tier(text) if text in MACHINE_TYPES else _normalize_machine_tier(text)
+    return DEFAULT_MACHINE_TYPES.get(tier or "", DEFAULT_MACHINE_TYPE)
 
 
 def discover_instances(project: str = "", refresh: bool = False) -> list[dict]:
@@ -297,8 +324,13 @@ def start_vm_with_failover(vm: dict, preferred_machine_type: str | None = None) 
         print(f">>> Trying selected machine type first: {preferred_machine_type}.")
     else:
         startup_tier = machine_type_tier(current_mt) or "16-core"
-        candidates = [mt for mt in MACHINE_TYPES if machine_type_tier(mt) == startup_tier] or [current_mt]
-        print(f">>> Cost optimization active: trying {startup_tier} machine types cheapest-first...\n")
+        tier_types = [mt for mt in MACHINE_TYPES if machine_type_tier(mt) == startup_tier]
+        tier_default = default_machine_type_for(startup_tier)
+        if tier_default in tier_types:
+            candidates = [tier_default] + [mt for mt in tier_types if mt != tier_default]
+        else:
+            candidates = tier_types or [current_mt]
+        print(f">>> Cost optimization active: trying {startup_tier} default {candidates[0]} first, then fallbacks...\n")
 
     active_mt = current_mt
     for idx, candidate in enumerate(candidates, 1):

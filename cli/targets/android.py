@@ -9,17 +9,21 @@ import shlex
 import sys
 from pathlib import Path
 
-from cli.infra.disk import MOUNT_POINTS, mount_all_build_disks, resolve_build_disk
+from cli.infra.disk import MOUNT_POINTS, candidate_build_disks, inspect_disks_on_vm, resolve_build_disk
 from cli.infra.gcloud import REPO_ROOT
-from cli.infra.runner import check_build_slot, dispatch_build
+from cli.infra.runner import _snap_has_target_source, check_build_slot, dispatch_build
 from cli.infra.ssh import vm_exec
+from cli.infra.vm import ensure_running
 from cli.ui.prompts import (
     BOLD, CYAN, DEVICE_ACTION_DOWNLOAD, DEVICE_ACTION_REUPLOAD, GREEN, NC, RED, YELLOW,
     clear_screen, ordered_device_items, pause, print_divider, print_header, print_menu_footer,
     prompt_auto_shutdown, prompt_build_options, prompt_build_variant, prompt_reupload_options,
     read_input, device_label,
 )
-from shared.config import build_alias_map, env_truthy, get_display_name, load_config, load_rom_options, resolve_entry
+from shared.config import (
+    build_alias_map, env_truthy, get_display_name, kernel_artifact_target, load_config,
+    load_rom_options, resolve_entry,
+)
 
 
 CLI_COMMANDS = ("build", "build-rom")
@@ -285,6 +289,10 @@ def _reupload_remote_subdir(artifact_path: str, device: str, version: str = "") 
     device_tag = device.upper()
     kind, workspace = _mount_kind_and_workspace(artifact_path)
     name = Path(artifact_path).name.lower()
+    kernel = kernel_artifact_target(name)
+    if kernel:
+        tag, subdir = kernel
+        return f"{tag.upper() if device_tag in ('', 'ALL') else device_tag}/{subdir}"
     cfg_name, subdir = _workspace_upload_subdir(workspace, version, name)
 
     if subdir:
@@ -306,6 +314,49 @@ def _artifact_kind(artifact_path: str) -> str:
     return cfg_name or kind
 
 
+def _rom_workspace_names(rom_key: str) -> list[str]:
+    """Return configured workspace folder names for the selected ROM."""
+    if not rom_key:
+        return []
+    try:
+        cfg = load_config("rom").get(rom_key)
+    except Exception:
+        return []
+    if not isinstance(cfg, dict):
+        return []
+    dirs: list[str] = []
+    if cfg.get("work_dir"):
+        dirs.append(str(cfg["work_dir"]))
+    for sub in (cfg.get("versions") or {}).values():
+        if isinstance(sub, dict) and sub.get("work_dir"):
+            dirs.append(str(sub["work_dir"]))
+    names: list[str] = []
+    for work_dir in dirs:
+        name = Path(work_dir.rstrip("/")).name
+        if name and name not in names:
+            names.append(name)
+    return names
+
+
+def _artifact_matches_rom_version(name: str, version: str, rom_key: str) -> bool:
+    """Exclude artifacts whose filename names another configured version of this ROM."""
+    version = str(version or "").strip()
+    if not version:
+        return True
+    lower = name.lower()
+    if re.search(rf"(?<!\d){re.escape(version)}(?!\d)", lower):
+        return True
+    try:
+        versions = (load_config("rom").get(rom_key) or {}).get("versions", {})
+    except Exception:
+        versions = {}
+    return not any(
+        str(other) != version
+        and re.search(rf"(?<!\d){re.escape(str(other))}(?!\d)", lower)
+        for other in versions
+    )
+
+
 def _select_existing_artifact(
     vm: dict,
     *,
@@ -325,68 +376,123 @@ def _select_existing_artifact(
     if not check_build_slot(vm):
         pause()
         return None
-    mounted = mount_all_build_disks(vm)
-    if not mounted:
-        print(f"{RED}>>> Could not start the VM or mount any build disk. {action_label} cancelled.{NC}")
-        pause()
-        return None
-    mount_roots = tuple(dict.fromkeys(entry["mount_point"].rstrip("/") for entry in mounted))
-    print(f"\n>>> Preparing build storage ({', '.join(mount_roots)}) for {device}...", flush=True)
 
-    patterns: list[str] = []
-    for mount_root in mount_roots:
-        quoted = shlex.quote(mount_root)
-        patterns.extend((
-            f"{quoted}/out/target/product/{shlex.quote(device)}",
-            f"{quoted}/*/out/target/product/{shlex.quote(device)}",
-            f"{quoted}/out/kernel",
-            f"{quoted}/*/out/kernel",
-        ))
-    list_cmd = (
-        "for d in " + " ".join(patterns) + "; do "
-        f"if [ -d \"$d\" ]; then "
-        f"find \"$d\" -maxdepth 1 -type f \\( -name '*.zip' -o -name '*.img' \\) "
-        f"-printf '%T@\\t%p\\t%s\\n' 2>/dev/null; "
-        f"fi; done"
-    )
-    res = vm_exec(vm, list_cmd, check=False, timeout=30)
-    if res.returncode != 0:
-        clear_screen()
-        print_header(f"{action_label.upper()} EXISTING ARTIFACT", vm["instance"])
-        print(f"{RED}>>> Could not scan the VM for build artifacts.{NC}")
-        details = (res.stderr or res.stdout or "").strip()
-        if details:
-            print(f"    {details}")
-        pause()
-        return None
+    mount_point = MOUNT_POINTS["rom"]
+    workspace_names = _rom_workspace_names(rom_key)
+    cand_info = candidate_build_disks(vm, "rom", include_rom_fallback=True)
+    disks = list(cand_info.get("disks") or [])
+    modes = cand_info.get("modes") or {}
+    if not disks:
+        resolved = resolve_build_disk(vm, "rom")
+        disks = [resolved["disk"]]
+        modes = {resolved["disk"]: resolved["mode"]}
 
-    output = (res.stdout or "").strip()
+    print(f"\n>>> Checking ROM storage at {mount_point} for {device} ({rom_key} A{version})...", flush=True)
 
     files: list[tuple[str, int, str, float]] = []  # (name, size_bytes, full_path, mtime)
-    seen_paths: set[str] = set()
-    for line in output.splitlines():
-        parts = line.split("\t", 2)
-        if len(parts) < 3:
+    matched_source_disk = ""
+    checked_disks: list[str] = []
+    for disk in disks:
+        disk_mode = modes.get(disk, "rom")
+        print(f">>> Mounting {disk} at {mount_point} to check source...", flush=True)
+        if not ensure_running(vm, disk, mount_point):
+            print(f"{YELLOW}>>> Could not mount {disk} at {mount_point}; skipping.{NC}", flush=True)
             continue
-        try:
-            mtime = float(parts[0])
-            size_bytes = int(parts[2])
-        except ValueError:
+        checked_disks.append(disk)
+
+        snaps = inspect_disks_on_vm(vm, [disk])
+        snap = snaps[0] if snaps else {}
+        if workspace_names:
+            source_ok = any(
+                _snap_has_target_source(
+                    snap,
+                    target_type="rom",
+                    target_name=rom_key,
+                    version=str(version),
+                    target_work_folder=workspace,
+                    mount_point=mount_point,
+                    disk_mode=disk_mode,
+                )
+                for workspace in workspace_names
+            )
+        else:
+            source_ok = True
+        if not source_ok:
+            print(f">>> Skipping {disk}: mounted source manifest does not match {rom_key} A{version}.", flush=True)
             continue
-        full_path = parts[1]
-        if size_bytes <= 0 or full_path in seen_paths:
-            continue
-        seen_paths.add(full_path)
-        files.append((Path(full_path).name, size_bytes, full_path, mtime))
+        matched_source_disk = matched_source_disk or disk
+
+        patterns: list[str] = []
+        for workspace in workspace_names:
+            qws = shlex.quote(workspace)
+            qmp = shlex.quote(mount_point)
+            patterns.extend((
+                f"{qmp}/{qws}/out/target/product/{shlex.quote(device)}",
+                f"{qmp}/{qws}/out/kernel",
+            ))
+        if not patterns:
+            qmp = shlex.quote(mount_point)
+            patterns.extend((
+                f"{qmp}/out/target/product/{shlex.quote(device)}",
+                f"{qmp}/*/out/target/product/{shlex.quote(device)}",
+                f"{qmp}/out/kernel",
+                f"{qmp}/*/out/kernel",
+            ))
+        list_cmd = (
+            "for d in " + " ".join(patterns) + "; do "
+            f"if [ -d \"$d\" ]; then "
+            f"find \"$d\" -maxdepth 1 -type f \\( -name '*.zip' -o -name '*.img' \\) "
+            f"-printf '%T@\\t%p\\t%s\\n' 2>/dev/null; "
+            f"fi; done"
+        )
+        res = vm_exec(vm, list_cmd, check=False, timeout=30)
+        if res.returncode != 0:
+            clear_screen()
+            print_header(f"{action_label.upper()} EXISTING ARTIFACT", vm["instance"])
+            print(f"{RED}>>> Could not scan the VM for build artifacts.{NC}")
+            details = (res.stderr or res.stdout or "").strip()
+            if details:
+                print(f"    {details}")
+            pause()
+            return None
+
+        disk_files: list[tuple[str, int, str, float]] = []
+        seen_paths: set[str] = set()
+        for line in (res.stdout or "").strip().splitlines():
+            parts = line.split("\t", 2)
+            if len(parts) < 3:
+                continue
+            try:
+                mtime = float(parts[0])
+                size_bytes = int(parts[2])
+            except ValueError:
+                continue
+            full_path = parts[1]
+            artifact_name = Path(full_path).name
+            if size_bytes <= 0 or full_path in seen_paths:
+                continue
+            if not _artifact_matches_rom_version(artifact_name, version, rom_key):
+                continue
+            seen_paths.add(full_path)
+            disk_files.append((artifact_name, size_bytes, full_path, mtime))
+
+        if disk_files:
+            files = disk_files
+            break
 
     if not files:
         clear_screen()
         print_header(f"{action_label.upper()} EXISTING ARTIFACT", vm["instance"])
         available_word = "uploadable" if action == "reupload" else "downloadable"
         print(f"\n{RED}>>> No {available_word} artifacts found for {device} on the VM.{NC}")
-        for mount_root in mount_roots:
-            print(f"    Searched: {mount_root}/out/target/product/{device}/, {mount_root}/*/out/target/product/{device}/")
-            print(f"              {mount_root}/out/kernel/ and {mount_root}/*/out/kernel/")
+        if workspace_names:
+            print(f"    Searched matching {rom_key} A{version} source at: {mount_point}/{'/'.join(workspace_names)}/out/target/product/{device}/")
+            print(f"    Mounted disks checked: {', '.join(checked_disks) if checked_disks else 'none'}")
+            if checked_disks and not matched_source_disk:
+                print(f"    None of the disks had a matching {rom_key} A{version} source manifest.")
+        else:
+            print(f"    Searched: {mount_point}/out/target/product/{device}/, {mount_point}/*/out/target/product/{device}/")
+            print(f"              {mount_point}/out/kernel/ and {mount_point}/*/out/kernel/")
         print("    Tip: run a build for this device first, or check Disk Manager if a disk failed to mount.", flush=True)
         pause()
         return None
@@ -472,7 +578,7 @@ def _reupload_existing_artifact(vm: dict, rom_key: str = "", version: str = "") 
     ok = dispatch_build(
         vm,
         target_type="rom",
-        name="",
+        name=rom_key,
         version=str(version or ""),
         device=device,
         variant=default_variant,

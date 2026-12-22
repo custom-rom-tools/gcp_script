@@ -14,6 +14,7 @@ from builders.common import (
     announce_batch_start,
     announce_stage,
     banner,
+    build_disk_banner_line,
     build_target_session,
     clean_sources,
     clone_local_manifest,
@@ -145,6 +146,7 @@ def build_rom_device(
     banner(
         f"Building {label_prefix} for {device} ({variant})\n"
         f" Workspace : {work_dir}\n"
+        f"{build_disk_banner_line()}"
         f" Manifest  : {ver_cfg['base_manifest_url']} [{ver_cfg['base_manifest_branch']}]\n"
         f" Device    : {dev_info['device_manifest_url']} [{dev_info['device_manifest_branch']}]\n"
         f" Target    : {target}",
@@ -264,6 +266,7 @@ def build_rom_batch(
         f"Starting {rom_cfg['name']} Batch Build ({variant})\n"
         f" Devices   : {', '.join(devices)}\n"
         f" Workspace : {work_dir}\n"
+        f"{build_disk_banner_line()}"
         f" Manifest  : {ver_cfg['base_manifest_url']} [{ver_cfg['base_manifest_branch']}]",
         show_options=True,
     )
@@ -384,6 +387,7 @@ def run_cli(args, sf_upload: bool, gofile_upload: bool) -> tuple[list[str], list
                 f"[{rom_idx}/{total_roms}] BATCH PIPELINE: {rom_name} (Android {version})\n"
                 f" Devices   : {', '.join(devices)}\n"
                 f" Workspace : {r_cfg['work_dir']}\n"
+                f"{build_disk_banner_line()}"
                 f" Target    : {ver_cfg['build_target']}",
                 show_options=True,
             )

@@ -76,6 +76,56 @@ def upload_sf_key(vm: dict, key_path: str = "") -> bool:
     return True
 
 
+def sync_sf_key_to_vm(vm: dict) -> bool:
+    """Ensure SourceForge SSH key (~/.ssh/sf_key) is present and up-to-date on VM when needed."""
+    if not is_vm_running(vm):
+        return False
+    import hashlib
+
+    raw_b64 = os.environ.get("SF_KEY", "").strip()
+    if raw_b64:
+        try:
+            key_bytes = base64.b64decode(raw_b64)
+            digest = hashlib.sha256(key_bytes).hexdigest()
+            chk = vm_exec(
+                vm,
+                "sha256sum ~/.ssh/sf_key 2>/dev/null | awk '{print $1}'",
+                check=False,
+                timeout=15,
+            )
+            if (chk.stdout or "").strip() == digest:
+                return True
+            cmd = (
+                "mkdir -p ~/.ssh && chmod 700 ~/.ssh && "
+                f"printf '%s' {shlex.quote(raw_b64)} | base64 -d > ~/.ssh/sf_key && chmod 600 ~/.ssh/sf_key"
+            )
+            return vm_exec(vm, cmd, check=False, timeout=20).returncode == 0
+        except Exception:
+            pass
+
+    candidates: list[Path] = []
+    env_path = os.environ.get("SF_KEY_PATH", "").strip()
+    if env_path:
+        candidates.append(Path(env_path).expanduser())
+    candidates.extend([Path.home() / ".ssh" / "sf_key", Path.home() / ".ssh" / "sourceforge_key"])
+    key = next((c for c in candidates if c.is_file() and c.stat().st_size > 0), None)
+    if key is None:
+        print(">>> [WARN] Local SourceForge SSH key not found; VM will use any existing ~/.ssh/sf_key.", flush=True)
+        return False
+
+    digest = hashlib.sha256(key.read_bytes()).hexdigest()
+    chk = vm_exec(
+        vm,
+        "sha256sum ~/.ssh/sf_key 2>/dev/null | awk '{print $1}'",
+        check=False,
+        timeout=15,
+    )
+    if (chk.stdout or "").strip() == digest:
+        return True
+    print(f">>> Syncing SourceForge SSH key ({key.name} -> ~/.ssh/sf_key) to VM...", flush=True)
+    return upload_sf_key(vm, str(key))
+
+
 def get_git_identity(vm: dict) -> tuple[str, str]:
     if not is_vm_running(vm):
         return "", ""

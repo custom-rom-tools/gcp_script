@@ -11,6 +11,7 @@ from cli.infra.gcloud import REPO_ROOT
 from cli.infra.ssh import is_vm_running, vm_exec, vm_pull
 from cli.targets import ARTIFACT_NAMES, DOWNLOAD_SPECS, get_download_spec
 from shared.config import get_build_defaults
+from shared.log_clean import clean_log_file
 
 PATTERNS = {k: v["patterns"] for k, v in DOWNLOAD_SPECS.items() if "patterns" in v}
 
@@ -98,12 +99,40 @@ def _local_log_filename(remote_path: str) -> str:
     return name if name.startswith("build_") else f"{parent_tag}_{name}"
 
 
+def _pull_clean_log(vm: dict, remote_path: str, local_dest: Path):
+    """Sanitize a remote build log cleanly on the VM (or locally as fallback) and save to local_dest."""
+    tmp_clean = f"/tmp/dl_clean_{os.getpid()}.log"
+    cleaner_path = REPO_ROOT / "shared" / "log_clean.py"
+    remote_cleaned = False
+    if cleaner_path.is_file():
+        clean_res = vm_exec(
+            vm,
+            f"python3 - {shlex.quote(remote_path)} {shlex.quote(tmp_clean)}",
+            check=False,
+            timeout=60,
+            stdin_data=cleaner_path.read_text(encoding="utf-8"),
+        )
+        remote_cleaned = clean_res.returncode == 0
+
+    src_to_pull = tmp_clean if remote_cleaned else remote_path
+    res = vm_pull(vm, [src_to_pull], str(local_dest))
+    if remote_cleaned:
+        vm_exec(vm, f"rm -f {shlex.quote(tmp_clean)}", check=False, timeout=10)
+
+    if res.returncode == 0 and local_dest.is_file() and not remote_cleaned:
+        try:
+            clean_log_file(local_dest)
+        except Exception:
+            pass
+    return res
+
+
 def download_single_log(vm: dict, remote_path: str, local_dir: Path | None = None) -> bool:
     local_dir = local_dir or REPO_ROOT / "downloads" / "logs"
     local_dir.mkdir(parents=True, exist_ok=True)
     local_dest = local_dir / _local_log_filename(remote_path)
     print(f">>> Downloading {remote_path} -> {local_dest}...")
-    res = vm_pull(vm, [remote_path], str(local_dest))
+    res = _pull_clean_log(vm, remote_path, local_dest)
     if res.returncode == 0 and local_dest.is_file():
         print(f">>> Log saved: {local_dest}")
         return True
@@ -138,15 +167,8 @@ def download_log_smart(vm: dict, remote_path: str = "", local_dir: Path | None =
         print(">>> No build log found on the VM.")
         return False
 
-    tmp_clean = f"/tmp/dl_clean_{os.getpid()}.log"
-    vm_exec(
-        vm,
-        f"tr '\\r' '\\n' < {shlex.quote(target_remote)} | sed -E 's/\\x1b\\[[0-9;?]*[A-Za-z]//g' > {tmp_clean}",
-        check=False, timeout=45,
-    )
-    local_file = local_dir / f"build_{vm['instance']}.log"
-    res = vm_pull(vm, [tmp_clean], str(local_file))
-    vm_exec(vm, f"rm -f {tmp_clean}", check=False, timeout=10)
+    local_file = local_dir / (_local_log_filename(target_remote) if remote_path else f"build_{vm['instance']}.log")
+    res = _pull_clean_log(vm, target_remote, local_file)
     if res.returncode == 0 and local_file.is_file():
         print(f">>> Build log saved: {local_file}")
         return True
@@ -170,7 +192,7 @@ def auto_download_failed_log(vm: dict, log_dir_or_mount: str) -> Path | None:
     if not remote_log:
         return None
     local_file = local_dir / f"build_failed_{vm['instance']}.log"
-    pull = vm_pull(vm, [remote_log], str(local_file))
+    pull = _pull_clean_log(vm, remote_log, local_file)
     if pull.returncode == 0 and local_file.is_file() and local_file.stat().st_size > 0:
         print(f"\n>>> [AUTO-DOWNLOAD] Failed build log saved: {local_file}", flush=True)
         return local_file

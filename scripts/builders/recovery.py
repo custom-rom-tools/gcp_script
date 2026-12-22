@@ -12,6 +12,7 @@ from builders.common import (
     announce_batch_start,
     announce_stage,
     banner,
+    build_disk_banner_line,
     build_target_session,
     clean_sources,
     clone_local_manifest,
@@ -182,6 +183,7 @@ def build_recovery_flavor(
     banner(
         f"Building {rec_name} for {', '.join(devices)}\n"
         f" Workspace : {work_dir}\n"
+        f"{build_disk_banner_line()}"
         f" Base Repo : {rec_cfg['base_manifest_url']} [{rec_cfg['base_manifest_branch']}]\n"
         f" Device    : {rec_cfg['device_manifest_url']} [{rec_cfg['device_manifest_branch']}]\n"
         f" Variant   : {variant}",
