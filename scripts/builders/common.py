@@ -397,6 +397,12 @@ def upload_artifacts(
 
     explicit = [p for p in (artifact_paths or []) if p.is_file() and p.stat().st_size > 0]
     if explicit:
+        try:
+            from uploader.discover import sort_upload_files
+
+            explicit = sort_upload_files(explicit)
+        except Exception:
+            pass
         target_args = [str(p) for p in explicit]
     elif artifact_path:
         target_args = [str(artifact_path)]

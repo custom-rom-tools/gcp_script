@@ -278,19 +278,50 @@ def run_existing_artifact_action(
         print(f"   {GREEN}{idx}){NC} [{size}] {Path(path).name}")
         print(f"      {DIM}{path}{NC}")
     print_menu_footer()
-    choice = read_input(f"\n Select file to {action_label.lower()} [0-{len(artifacts)}, default: 0]: ").strip() or "0"
+    if action == "reupload":
+        print(f"{DIM}Tip: select multiple files with commas (e.g. 1,2). The ROM zip is always uploaded first.{NC}")
+        prompt_text = f"\n Select file(s) to {action_label.lower()} [0-{len(artifacts)}, e.g. 1 or 1,2, default: 0]: "
+    else:
+        prompt_text = f"\n Select file to {action_label.lower()} [0-{len(artifacts)}, default: 0]: "
+    choice = read_input(prompt_text).strip() or "0"
     if choice == "0":
         return
-    try:
-        selected_idx = int(choice) - 1
-        if not 0 <= selected_idx < len(artifacts):
-            raise ValueError
-    except ValueError:
-        print(f"{RED}Invalid choice.{NC}")
-        pause()
-        return
+    if action == "reupload":
+        selected_indices: list[int] = []
+        for token in re.split(r"[\s,]+", choice):
+            if not token:
+                continue
+            try:
+                selected_idx = int(token) - 1
+            except ValueError:
+                selected_idx = -1
+            if not 0 <= selected_idx < len(artifacts):
+                print(f"{RED}Invalid choice.{NC}")
+                pause()
+                return
+            if selected_idx not in selected_indices:
+                selected_indices.append(selected_idx)
+        if not selected_indices:
+            print(f"{RED}Invalid choice.{NC}")
+            pause()
+            return
+        from cli.targets.android import is_main_upload_zip
 
-    size, remote_path = artifacts[selected_idx]
+        selected_items = [artifacts[idx] for idx in selected_indices]
+        primary = next((item for item in selected_items if is_main_upload_zip(item[1])), selected_items[0])
+        extra_artifacts = [item for item in selected_items if item is not primary]
+        size, remote_path = primary
+    else:
+        try:
+            selected_idx = int(choice) - 1
+            if not 0 <= selected_idx < len(artifacts):
+                raise ValueError
+        except ValueError:
+            print(f"{RED}Invalid choice.{NC}")
+            pause()
+            return
+        size, remote_path = artifacts[selected_idx]
+        extra_artifacts = []
     if action == "download":
         print(f"\n Artifact : {Path(remote_path).name} ({size})")
         auto_shutdown = prompt_auto_shutdown("download ends")
@@ -313,6 +344,8 @@ def run_existing_artifact_action(
 
     remote_subdir = _reupload_remote_subdir(remote_path, device)
     print(f"\n Artifact    : {Path(remote_path).name}")
+    if extra_artifacts:
+        print(f" Additional  : {', '.join(Path(item[1]).name for item in extra_artifacts)}")
     print(f" Device      : {device}")
     print(f" Destination : {remote_subdir}")
     destination = read_input(f" Destination folder [default: {remote_subdir}]: ").strip()
@@ -345,6 +378,7 @@ def run_existing_artifact_action(
         format_disk=False,
         reupload_path=remote_path,
         reupload_remote_subdir=remote_subdir,
+        reupload_extra_paths=[item[1] for item in extra_artifacts],
     )
     if not ok:
         print(f"{RED}>>> Re-upload did not complete successfully.{NC}")

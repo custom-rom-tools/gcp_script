@@ -406,7 +406,21 @@ def start_vm_with_failover(vm: dict, preferred_machine_type: str | None = None) 
 
 
 def ensure_vm_online(vm: dict) -> bool:
-    return True if is_vm_running(vm) else start_vm_with_failover(vm)
+    state, _ = get_vm_state(vm)
+    if state == "RUNNING":
+        try:
+            if vm_exec(vm, "true", check=False, timeout=10).returncode == 0:
+                return True
+        except Exception:
+            pass
+        state, _ = get_vm_state(vm, refresh=True)
+        if state == "RUNNING":
+            print(
+                f">>> VM '{vm['instance']}' is RUNNING but SSH is not ready yet; waiting for SSH...",
+                flush=True,
+            )
+            return wait_for_ssh(vm)
+    return start_vm_with_failover(vm)
 
 
 def ensure_running(vm: dict, target_disk: str, mount_point: str) -> bool:

@@ -15,7 +15,7 @@ from cli.infra.runner import _snap_has_target_source, check_build_slot, dispatch
 from cli.infra.ssh import vm_exec
 from cli.infra.vm import ensure_running
 from cli.ui.prompts import (
-    BOLD, CYAN, DEVICE_ACTION_DOWNLOAD, DEVICE_ACTION_REUPLOAD, GREEN, NC, RED, YELLOW,
+    BOLD, CYAN, DEVICE_ACTION_DOWNLOAD, DEVICE_ACTION_REUPLOAD, DIM, GREEN, NC, RED, YELLOW,
     clear_screen, ordered_device_items, pause, print_divider, print_header, print_menu_footer,
     prompt_auto_shutdown, prompt_build_options, prompt_build_variant, prompt_reupload_options,
     read_input, device_label,
@@ -314,6 +314,20 @@ def _artifact_kind(artifact_path: str) -> str:
     return cfg_name or kind
 
 
+def is_main_upload_zip(artifact_path: str) -> bool:
+    """Return True for a flashable/install zip, excluding target-file/OTA/symbol archives."""
+    name = Path(artifact_path).name.lower()
+    if not name.endswith(".zip"):
+        return False
+    excluded = ("target_files", "target-files", "symbols", "ota_update", "ota-package", "-ota", "_ota")
+    return not any(token in name for token in excluded)
+
+
+def pick_primary_upload_item(items: list[tuple]) -> tuple:
+    """Prefer the main ROM/install zip as the primary upload item, keeping selection order otherwise."""
+    return next((item for item in items if is_main_upload_zip(str(item[2]))), items[0])
+
+
 def _rom_workspace_names(rom_key: str) -> list[str]:
     """Return configured workspace folder names for the selected ROM."""
     if not rom_key:
@@ -363,7 +377,7 @@ def _select_existing_artifact(
     rom_key: str,
     version: str,
     action: str,
-) -> tuple[str, tuple[str, int, str, float]] | None:
+) -> tuple[str, tuple[str, int, str, float], list[tuple[str, int, str, float]]] | None:
     """Mount build disks and select an existing device artifact for download or re-upload."""
     action_label = "Re-upload" if action == "reupload" else "Download"
     device, _ = prompt_rom_device(
@@ -438,10 +452,14 @@ def _select_existing_artifact(
                 f"{qmp}/out/kernel",
                 f"{qmp}/*/out/kernel",
             ))
+        scan_names = ["*.zip", "*.img"]
+        if action == "reupload":
+            scan_names.extend(["*.tar", "*.gz", "*.xz", "*.sha256*", "*.md5*", "*.json", "*.txt"])
+        name_expr = " -o ".join(f"-name '{pattern}'" for pattern in scan_names)
         list_cmd = (
             "for d in " + " ".join(patterns) + "; do "
             f"if [ -d \"$d\" ]; then "
-            f"find \"$d\" -maxdepth 1 -type f \\( -name '*.zip' -o -name '*.img' \\) "
+            f"find \"$d\" -maxdepth 1 -type f \\( {name_expr} \\) "
             f"-printf '%T@\\t%p\\t%s\\n' 2>/dev/null; "
             f"fi; done"
         )
@@ -497,7 +515,10 @@ def _select_existing_artifact(
         pause()
         return None
 
-    files.sort(key=lambda item: item[3], reverse=True)
+    if action == "reupload":
+        files.sort(key=lambda item: (not is_main_upload_zip(item[2]), -item[3]))
+    else:
+        files.sort(key=lambda item: item[3], reverse=True)
     clear_screen()
     print_header(f"{action_label.upper()} EXISTING ARTIFACT", vm["instance"])
     print(f" Select an existing artifact for {device}:\n")
@@ -507,9 +528,38 @@ def _select_existing_artifact(
         print(f"   {GREEN}{i}){NC} {name} ({size / (1024 * 1024):.2f} MB) [{_artifact_kind(full_path)}]")
     print_menu_footer()
 
-    choice = read_input(f"\n Select file to {action_label.lower()} [0-{len(files)}, default: 0]: ").strip() or "0"
+    if action == "reupload":
+        print(f"{DIM}Tip: select multiple files with commas (e.g. 1,2). The ROM zip is always uploaded first.{NC}")
+        prompt_text = f"\n Select file(s) to {action_label.lower()} [0-{len(files)}, e.g. 1 or 1,2, default: 0]: "
+    else:
+        prompt_text = f"\n Select file to {action_label.lower()} [0-{len(files)}, default: 0]: "
+    choice = read_input(prompt_text).strip() or "0"
     if choice == "0":
         return None
+    if action == "reupload":
+        selected_indices: list[int] = []
+        for token in re.split(r"[\s,]+", choice):
+            if not token:
+                continue
+            try:
+                idx = int(token) - 1
+            except ValueError:
+                idx = -1
+            if idx < 0 or idx >= len(files):
+                print(f"{RED}Invalid choice.{NC}")
+                pause()
+                return None
+            if idx not in selected_indices:
+                selected_indices.append(idx)
+        if not selected_indices:
+            print(f"{RED}Invalid choice.{NC}")
+            pause()
+            return None
+        selected_files = [files[idx] for idx in selected_indices]
+        primary = pick_primary_upload_item(selected_files)
+        extras = [item for item in selected_files if item is not primary]
+        return device, primary, extras
+
     try:
         idx = int(choice) - 1
         if idx < 0 or idx >= len(files):
@@ -521,7 +571,7 @@ def _select_existing_artifact(
         pause()
         return None
 
-    return device, files[idx]
+    return device, files[idx], []
 
 
 def _download_existing_artifact(vm: dict, rom_key: str = "", version: str = "") -> str | None:
@@ -533,7 +583,7 @@ def _download_existing_artifact(vm: dict, rom_key: str = "", version: str = "") 
     )
     if not selected:
         return "back"
-    _, (artifact_name, artifact_size, selected_path, _) = selected
+    _, (artifact_name, artifact_size, selected_path, _), _extra_files = selected
     print(f"\n Artifact : {artifact_name} ({artifact_size / (1024 * 1024):.2f} MB)")
     auto_shutdown = prompt_auto_shutdown("download ends")
     if auto_shutdown is None:
@@ -556,11 +606,13 @@ def _reupload_existing_artifact(vm: dict, rom_key: str = "", version: str = "") 
     )
     if not selected:
         return "back"
-    device, (artifact_name, artifact_size, selected_path, _) = selected
+    device, (artifact_name, artifact_size, selected_path, _), extra_files = selected
     remote_subdir = _reupload_remote_subdir(selected_path, device, str(version or ""))
     clear_screen()
     print_header("RE-UPLOAD DESTINATION & PROVIDERS", vm["instance"])
     print(f" Artifact    : {artifact_name}")
+    if extra_files:
+        print(f" Additional  : {', '.join(item[0] for item in extra_files)}")
     print(f" Device      : {device}")
     print(f" Destination : {remote_subdir}\n")
     dest_input = read_input(f" Destination folder [default: {remote_subdir}]: ").strip()
@@ -589,6 +641,7 @@ def _reupload_existing_artifact(vm: dict, rom_key: str = "", version: str = "") 
         rom_kernel_only=False,
         reupload_path=selected_path,
         reupload_remote_subdir=remote_subdir,
+        reupload_extra_paths=[item[2] for item in extra_files],
     )
     pause()
     return None if ok else "back"

@@ -274,11 +274,16 @@ def build_linux(
                 _compile_linux(work_dir, linux_cfg, lunch_targets)
                 announce_stage("package", f"Package Linux Archive ({device})")
                 bundle = _package_linux_artifacts(work_dir, linux_cfg, device)
+                out_dir = work_dir / "out" / "target" / "product" / device
+                from uploader.discover import find_linux_extra_artifacts
+
+                upload_paths = [bundle, *find_linux_extra_artifacts(out_dir, linux_cfg)]
 
                 remote_subdir = f"{device.upper()}/{linux_cfg['upload_subdir']}"
                 if not upload_artifacts(
                     work_dir, remote_subdir, device, "linux",
-                    sf_upload=sf_upload, gofile_upload=gofile_upload, artifact_path=bundle,
+                    sf_upload=sf_upload, gofile_upload=gofile_upload,
+                    artifact_paths=upload_paths,
                 ):
                     raise RuntimeError("upload failed")
 

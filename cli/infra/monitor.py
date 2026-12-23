@@ -62,7 +62,8 @@ else
 fi
 
 PROCS_COUNT=$(pgrep -fa '[s]oong_ui|[s]oong_build|[n]inja|[c]kati|[r]epo/main\.py|[m]kfs\.|[c]lang|[c]cache|[r]sync|[c]url|[a]ria2c|[p]ayload-dumper-go|[m]ke2fs|[b]rotli' 2>/dev/null | grep -vE 'bash -c|pgrep' | wc -l)
-if echo "$ST" | grep -qi "RUNNING" && [ "$PROCS_COUNT" -eq 0 ] && ! tmux has-session -t rom-build 2>/dev/null; then
+RUNNER_COUNT=$(ps -eo args= | grep -E '^([^ ]*/)?(bash|sh) /tmp/gcp_build_runner[.]sh($| )|^([^ ]*/)?python[0-9.]* /tmp/gcp_build_script[.]py($| )' | wc -l)
+if echo "$ST" | grep -qi "RUNNING" && [ "$PROCS_COUNT" -eq 0 ] && [ "$RUNNER_COUNT" -eq 0 ]; then
   ST="STOPPED / KILLED (Interrupted - check logs)"
 fi
 

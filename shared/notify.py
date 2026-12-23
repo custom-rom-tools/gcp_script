@@ -1725,7 +1725,7 @@ def resolve_build_option_rows(
     if sf_upload is not None:
         rows.append(("SourceForge", "On" if sf_upload else "Off"))
     if gofile_upload is not None:
-        gf_val = "On" if gofile_upload else ("Off (SF fallback)" if sf_upload else "Off")
+        gf_val = "On" if gofile_upload else "Off"
         rows.append(("Gofile.io", gf_val))
     if auto_shutdown is not None:
         rows.append(("Auto-Shutdown", "On" if auto_shutdown else "Off"))

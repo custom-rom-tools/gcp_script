@@ -64,7 +64,7 @@ def _build_process_pattern() -> str:
         re.escape(target) for target in sorted(_configured_build_targets(), key=len, reverse=True)
     )
     return (
-        r"[g]cp_build_script|[s]oong_ui .*--build-mode|[/]build/soong/bin/m .*("
+        r"([^ ]*/)?(bash|sh) /tmp/gcp_build_runner[.]sh($| )|[g]cp_build_script|[s]oong_ui .*--build-mode|[/]build/soong/bin/m .*("
         + target_pattern
         + r")|[r]epo sync|[n]inja|[c]kati|[p]ayload-dumper-go"
     )
@@ -195,13 +195,14 @@ def check_build_slot(vm: dict) -> bool:
         return False
 
     cmd = r"""
-active=$(ps -eo pid=,etime=,args= | grep -vE "bash -c|grep -E|script -qefc " | grep -E __ACTIVE_PROCESS_PATTERN__ || true)
-if [ -z "$active" ] && ! tmux has-session -t rom-build 2>/dev/null; then
+active=$(ps -eo pid=,etime=,args= | grep -vE "bash -c|grep -E|script -qefc |[t]mux " | grep -E __ACTIVE_PROCESS_PATTERN__ || true)
+if [ -z "$active" ]; then
     [ -e /run/gcp-build-active ] && { sudo rm -f /run/gcp-build-active 2>/dev/null || rm -f /run/gcp-build-active 2>/dev/null || true; }
+    tmux kill-session -t rom-build 2>/dev/null || true
     echo BUILD_SLOT_FREE
     exit 0
 fi
-if [ -n "$active" ] || [ -e /run/gcp-build-active ] || tmux has-session -t rom-build 2>/dev/null; then
+if [ -n "$active" ]; then
     echo BUILD_ALREADY_RUNNING
     ACTIVE_LOG_DIR=$(cat "$HOME/build/.active_dir" 2>/dev/null || true)
     if [ -n "$ACTIVE_LOG_DIR" ] && [ -f "$ACTIVE_LOG_DIR/.gcp_build_target" ]; then
@@ -722,11 +723,9 @@ fi
 rm -f "$GCP_BUILD_UPLOAD_LOG" "$GCP_BUILD_UPLOAD_LOG.synced" "$GCP_BUILD_UPLOAD_FAILURES"
 
 echo -e '\\n\\033[1;36m============================================================\\033[0m'
-echo -e "\\033[1;36m {op_cap} session finished (Exit code: $BUILD_EXIT). Session remains open.\\033[0m"
+echo -e "\\033[1;36m {op_cap} session finished (Exit code: $BUILD_EXIT). Closing tmux session...\\033[0m"
 echo -e '\\033[1;36m============================================================\\033[0m'
-echo -e '\\nPress [Enter] to enter interactive bash prompt (or Ctrl+B then D to detach)...'
-read -t 30 -r || true
-exec bash
+sleep 1
 """
 
 
@@ -1514,6 +1513,7 @@ def dispatch_build(
     permissive: bool = True,
     reupload_path: str | None = None,
     reupload_remote_subdir: str | None = None,
+    reupload_extra_paths: list[str] | None = None,
 ) -> bool:
     """Deploy and launch a build pipeline inside the remote tmux session."""
     target_type = (target_type or "rom").lower()
@@ -1538,6 +1538,10 @@ def dispatch_build(
         args = [
             "--reupload", reupload_path,
         ]
+        for extra_path in reupload_extra_paths or []:
+            remapped_extra = _remap_reupload_path(extra_path, resolved["mount_point"])
+            if remapped_extra and remapped_extra != reupload_path:
+                args.extend(["--reupload-extra", remapped_extra])
         if device and device != "all":
             args.extend(["--dev", device])
         if reupload_remote_subdir:

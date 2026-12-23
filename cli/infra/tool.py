@@ -9,7 +9,7 @@ import shlex
 from pathlib import Path
 
 from cli.infra.gcloud import REPO_ROOT
-from cli.infra.ssh import is_vm_running, vm_exec, vm_exec_stream, vm_push
+from cli.infra.ssh import is_vm_running, reset_ssh_control_sockets, vm_exec, vm_exec_stream, vm_push
 from shared.config import load_config
 
 
@@ -37,6 +37,14 @@ def upload_env_file(vm: dict, local_path: str = ".env") -> bool:
     print(f">>> Pushing {env_file.name} to ~/.build_env on {vm['instance']}...")
     res = vm_push(vm, [env_file], "~/.build_env")
     if res.returncode != 0:
+        detail_lines = (res.stderr or res.stdout or "").strip().splitlines()
+        detail = detail_lines[-1] if detail_lines else "SSH connection failed"
+        print(f">>> Environment sync failed ({detail}); waiting for VM SSH and retrying once...", flush=True)
+        reset_ssh_control_sockets()
+        from cli.infra.vm import ensure_vm_online
+        if ensure_vm_online(vm):
+            res = vm_push(vm, [env_file], "~/.build_env")
+    if res.returncode != 0:
         print((res.stderr or res.stdout or "").strip())
         return False
     vm_exec(vm, "chmod 600 ~/.build_env && sed -i 's/\\r$//' ~/.build_env", check=False, timeout=15)
@@ -51,6 +59,10 @@ def sync_env_to_vm(vm: dict) -> bool:
     if env_file is None:
         print(">>> No local .env or ~/.build_env found; leaving the VM's existing ~/.build_env unchanged.")
         return True
+    from cli.infra.vm import ensure_vm_online
+    if not ensure_vm_online(vm):
+        print(f">>> Error: VM '{vm.get('instance', 'VM')}' is not reachable.")
+        return False
     print(f">>> Syncing environment to VM before operation ({env_file.name})...", flush=True)
     return upload_env_file(vm, str(env_file))
 

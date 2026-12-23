@@ -124,6 +124,96 @@ def find_companions(artifact: Path) -> list[Path]:
     return companions
 
 
+ROM_EXTRA_ARTIFACT_NAMES = (
+    "boot.img",
+    "dtbo.img",
+    "vendor_boot.img",
+    "init_boot.img",
+    "recovery.img",
+    "vbmeta.img",
+    "vbmeta_system.img",
+    "vbmeta_vendor.img",
+)
+
+KERNEL_EXTRA_ARTIFACT_NAMES = (
+    "boot.img",
+    "dtbo.img",
+)
+
+
+def find_named_artifacts(search_dir: Path, names: tuple[str, ...] | list[str]) -> list[Path]:
+    """Return existing non-empty named files from ``search_dir``, preserving name order."""
+    extras: list[Path] = []
+    seen: set[str] = set()
+    for name in names:
+        if not name or name in seen:
+            continue
+        seen.add(name)
+        candidate = search_dir / name
+        try:
+            if candidate.is_file() and candidate.stat().st_size > 0:
+                extras.append(candidate)
+        except OSError:
+            continue
+    return extras
+
+
+def find_rom_extra_artifacts(search_dir: Path) -> list[Path]:
+    """Find additional small flashable outputs produced alongside a full ROM zip."""
+    return find_named_artifacts(search_dir, ROM_EXTRA_ARTIFACT_NAMES)
+
+
+def find_kernel_extra_artifacts(search_dir: Path) -> list[Path]:
+    """Find separate boot/dtbo images produced alongside a kernel zip."""
+    return find_named_artifacts(search_dir, KERNEL_EXTRA_ARTIFACT_NAMES)
+
+
+def linux_extra_artifact_names(linux_cfg: dict | None = None) -> tuple[str, ...]:
+    """Small flashable Linux images that are useful alongside the release archive."""
+    names: list[str] = []
+    for cfg in ([linux_cfg] if linux_cfg else list(load_config("linux").values())):
+        if not isinstance(cfg, dict):
+            continue
+        names.append(str(cfg.get("boot_image") or ""))
+    names.extend(("boot.img", "dtbo.img", "vbmeta.img"))
+    return tuple(dict.fromkeys(name for name in names if name))
+
+
+def find_linux_extra_artifacts(search_dir: Path, linux_cfg: dict | None = None) -> list[Path]:
+    """Find separate boot/dtbo/vbmeta images produced alongside a Linux OS archive."""
+    return find_named_artifacts(search_dir, linux_extra_artifact_names(linux_cfg))
+
+
+def find_related_artifacts(artifact: Path) -> list[Path]:
+    """Find sibling flashable artifacts sharing the same stem (for example recovery .zip/.img pairs)."""
+    if artifact.suffix.lower() not in {".zip", ".img"}:
+        return []
+    parent = artifact.parent
+    stem = artifact.stem.lower()
+    related: list[Path] = []
+    try:
+        entries = sorted(parent.iterdir())
+    except OSError:
+        return related
+    for cand in entries:
+        if cand == artifact or not cand.is_file():
+            continue
+        try:
+            if cand.stat().st_size <= 0:
+                continue
+        except OSError:
+            continue
+        if cand.suffix.lower() not in {".zip", ".img"}:
+            continue
+        if cand.stem.lower() != stem:
+            continue
+        if any(ign in cand.name.lower() for ign in ("target_files", "target-files", "symbols")):
+            continue
+        if cand not in related:
+            related.append(cand)
+    return related
+
+
 def resolve_target_path(item: str) -> Path:
     """Resolve an input item to a Path, checking direct path, cwd, or workspace mounts."""
     p = Path(item)
@@ -222,6 +312,7 @@ def discover_candidates(search_dir: Path, build_type: str, remote_subdir: str = 
         if chosen_kernel_zips:
             chosen_kernel_zips.sort(key=get_build_sort_key, reverse=True)
             candidates.append(chosen_kernel_zips[0])
+            candidates.extend(find_kernel_extra_artifacts(search_dir))
         else:
             all_imgs = _glob_product_files(search_dir, ".img")
             imgs = [
@@ -250,6 +341,7 @@ def discover_candidates(search_dir: Path, build_type: str, remote_subdir: str = 
         if linux_zips:
             linux_zips.sort(key=get_build_sort_key, reverse=True)
             candidates.append(linux_zips[0])
+            candidates.extend(find_linux_extra_artifacts(search_dir))
         else:
             image_names = [
                 *(f"{cfg['os_type']}-boot.img" for cfg in load_config("linux").values()),
@@ -272,6 +364,7 @@ def discover_candidates(search_dir: Path, build_type: str, remote_subdir: str = 
         if chosen_zips:
             chosen_zips.sort(key=get_build_sort_key, reverse=True)
             candidates.append(chosen_zips[0])
+            # Port ROM zips already bundle the required images; upload only the archive.
 
     else:
         all_zips = _glob_product_files(search_dir, ".zip")
@@ -285,6 +378,9 @@ def discover_candidates(search_dir: Path, build_type: str, remote_subdir: str = 
             chosen = branded or zips
             chosen.sort(key=get_build_sort_key, reverse=True)
             candidates.append(chosen[0])
+        # Full ROM builds also emit boot/dtbo/vbmeta/recovery images next to the zip.
+        # Include those build-produced additional files; upload ordering keeps the ROM zip first.
+        candidates.extend(find_rom_extra_artifacts(search_dir))
 
     return candidates
 
@@ -365,16 +461,89 @@ def normalize_recovery_artifact(artifact: Path, remote_subdir: str = "", target_
         return artifact
 
 
+_CHECKSUM_SUFFIXES = {".sha256sum", ".sha256", ".md5sum", ".md5"}
+_CHECKSUM_ORDER = {".sha256sum": 0, ".sha256": 1, ".md5sum": 2, ".md5": 3}
+
+
+def _is_checksum_file(path: Path) -> bool:
+    return path.suffix.lower() in _CHECKSUM_SUFFIXES
+
+
+def _upload_artifact_order_key(path: Path) -> tuple[int, int]:
+    """Primary artifact order: ROM/install zip, other zips, images, other extras, json/txt."""
+    suf = path.suffix.lower()
+    if suf == ".zip":
+        stem_lower = path.stem.lower()
+        is_main_zip = is_rom_zip(path) and not any(
+            ota in stem_lower for ota in ("-ota", "_ota")
+        )
+        return (0, 0) if is_main_zip else (0, 1)
+    if suf == ".img":
+        return (1, 0)
+    if suf in {".json", ".txt"}:
+        return (4, 0)
+    return (2, 0)
+
+
+def _checksum_parent(path: Path, artifacts: list[Path]) -> int | None:
+    """Match ``foo.zip.sha256sum`` or ``foo.sha256sum`` back to its artifact index."""
+    lowered = path.name.lower()
+    for idx, artifact in enumerate(artifacts):
+        if lowered.startswith(artifact.name.lower() + "."):
+            return idx
+    stem_lower = path.stem.lower()
+    for idx, artifact in enumerate(artifacts):
+        if stem_lower in (artifact.stem.lower(), artifact.name.lower()):
+            return idx
+    return None
+
+
+def sort_upload_files(files: list[Path]) -> list[Path]:
+    """Order uploads as: artifact, its sha/md5, next artifact, its sha/md5, etc.
+
+    Main ROM/install zip is first, then other zips, images, other extras, and json/txt.
+    Checksum files immediately follow the artifact they belong to.
+    """
+    artifacts = [path for path in files if not _is_checksum_file(path)]
+    checksums = [path for path in files if _is_checksum_file(path)]
+    artifacts.sort(key=_upload_artifact_order_key)
+    checksums.sort(key=lambda path: (_CHECKSUM_ORDER.get(path.suffix.lower(), 9), path.name.lower()))
+
+    attached: list[list[Path]] = [[] for _ in artifacts]
+    unmatched_checksums: list[Path] = []
+    for checksum in checksums:
+        parent_idx = _checksum_parent(checksum, artifacts)
+        if parent_idx is None:
+            unmatched_checksums.append(checksum)
+        else:
+            attached[parent_idx].append(checksum)
+
+    ordered: list[Path] = []
+    for idx, artifact in enumerate(artifacts):
+        ordered.append(artifact)
+        ordered.extend(attached[idx])
+    ordered.extend(unmatched_checksums)
+    return ordered
+
+
+def _add_valid_target(targets: list[Path], path: Path) -> None:
+    if path.is_file() and path.stat().st_size > 0 and path not in targets:
+        targets.append(path)
+
+
 def _collect_artifact_and_companions(path: Path, targets: list[Path], is_rec: bool, remote_subdir: str, target_dev: str) -> None:
     if is_rec:
         path = normalize_recovery_artifact(path, remote_subdir=remote_subdir, target_device=target_dev)
-    if not path.is_file() or path in targets:
+    _add_valid_target(targets, path)
+    if not path.is_file():
         return
-    targets.append(path)
+    # Include same-stem sibling artifacts (e.g. recovery .img next to .zip) so re-uploading
+    # either file uploads the complete release bundle with the zip first.
+    for sibling in find_related_artifacts(path):
+        _add_valid_target(targets, sibling)
     # Only upload checksums/manifests that the build already produced; never create them here.
     for comp in find_companions(path):
-        if comp.is_file() and comp not in targets:
-            targets.append(comp)
+        _add_valid_target(targets, comp)
 
 
 def resolve_artifacts(raw_inputs: list[str], build_type: str = "rom", remote_subdir: str = "") -> list[Path]:
@@ -398,13 +567,10 @@ def resolve_artifacts(raw_inputs: list[str], build_type: str = "rom", remote_sub
         t for t in targets
         if t.is_file() and t.stat().st_size > 0
     ]
-
-    def _upload_order_key(path: Path) -> int:
-        suf = path.suffix.lower()
-        if suf in {".sha256sum", ".sha256", ".md5sum", ".md5"}:
-            return 1
-        if suf in {".json", ".txt"}:
-            return 2
-        return 0
-
-    return sorted(valid_targets, key=_upload_order_key)
+    # A sibling artifact can expose companions that were skipped when the sibling itself was
+    # already collected by directory discovery; collect companions for every final artifact too.
+    for artifact in list(valid_targets):
+        if artifact.suffix.lower() in {".img", ".zip"}:
+            for comp in find_companions(artifact):
+                _add_valid_target(valid_targets, comp)
+    return sort_upload_files(valid_targets)

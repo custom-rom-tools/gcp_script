@@ -89,6 +89,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--no-shutdown", action="store_true", help="Never power off the VM at the end")
     parser.add_argument("--dry-run", "--validate", action="store_true", help="Validate build configs without compiling")
     parser.add_argument("--reupload", default=None, help="Re-upload an existing artifact file without building (path to .zip/.img/etc)")
+    parser.add_argument("--reupload-extra", action="append", default=[], help="Additional existing artifact file(s) to upload with --reupload")
     parser.add_argument("--remote-subdir", default="", help="Override the re-upload destination folder (derived from artifact path if omitted)")
     return parser.parse_args(argv)
 
@@ -238,6 +239,23 @@ def _derive_remote_subdir(artifact_path: Path, explicit: str, device: str = "") 
 
 
 
+def resolve_reupload_files(
+    artifact_path: Path,
+    build_type: str,
+    remote_subdir: str,
+    extra_paths: list[Path] | None = None,
+) -> list[Path]:
+    """Resolve a re-upload bundle: main artifact/ROM zip first, then selected extra files and companions."""
+    from uploader.discover import resolve_artifacts, sort_upload_files
+
+    inputs = [str(artifact_path), *(str(p) for p in (extra_paths or []))]
+    resolved = resolve_artifacts(inputs, build_type=build_type, remote_subdir=remote_subdir)
+    if resolved:
+        return sort_upload_files(resolved)
+    fallback = [p for p in (artifact_path, *(extra_paths or [])) if p.is_file() and p.stat().st_size > 0]
+    return sort_upload_files(fallback)
+
+
 def reupload_artifact(
     artifact_path: Path,
     remote_subdir: str,
@@ -245,16 +263,28 @@ def reupload_artifact(
     build_type: str,
     sf_upload: bool,
     gofile_upload: bool,
+    *,
+    extra_paths: list[Path] | None = None,
+    resolved_files: list[Path] | None = None,
 ) -> bool:
-    """Re-upload an existing artifact file without rebuilding."""
-    if not artifact_path.is_file():
+    """Re-upload an existing artifact bundle without rebuilding."""
+    upload_files = resolved_files or resolve_reupload_files(
+        artifact_path, build_type, remote_subdir, extra_paths=extra_paths
+    )
+    if not upload_files:
         print(f">>> [ERROR] Artifact not found: {artifact_path}", flush=True)
         return False
-    if artifact_path.stat().st_size == 0:
-        print(f">>> [ERROR] Artifact is empty: {artifact_path}", flush=True)
-        return False
+    for candidate in upload_files:
+        if not candidate.is_file():
+            print(f">>> [ERROR] Artifact not found: {candidate}", flush=True)
+            return False
+        if candidate.stat().st_size == 0:
+            print(f">>> [ERROR] Artifact is empty: {candidate}", flush=True)
+            return False
 
-    print(f"\n>>> [REUPLOAD] Preparing to re-upload: {artifact_path.name}", flush=True)
+    print(f"\n>>> [REUPLOAD] Preparing to re-upload {len(upload_files)} file(s):", flush=True)
+    for candidate in upload_files:
+        print(f"    - {candidate.name}", flush=True)
     print(f"    Remote subdir: {remote_subdir}", flush=True)
     print(f"    Device       : {device}", flush=True)
     print(f"    Build type   : {build_type}", flush=True)
@@ -270,7 +300,7 @@ def reupload_artifact(
         sf_upload=sf_upload,
         gofile_upload=gofile_upload,
         gofile_fallback_on_sf_fail=False,
-        artifact_path=artifact_path,
+        artifact_paths=upload_files,
     )
 
 
@@ -331,6 +361,23 @@ def main(argv: list[str] | None = None) -> int:
     # Handle re-upload mode: skip building, just upload an existing artifact
     if args.reupload:
         artifact_path = Path(args.reupload).expanduser().resolve()
+        extra_paths = [Path(p).expanduser().resolve() for p in (getattr(args, "reupload_extra", None) or [])]
+        # Always treat the main flashable/install zip as primary even if additional files
+        # were supplied first, so metadata and upload folder naming use the ROM/release zip.
+        if artifact_path.suffix.lower() != ".zip":
+            zip_index = next(
+                (
+                    idx for idx, candidate in enumerate(extra_paths)
+                    if candidate.suffix.lower() == ".zip"
+                    and not any(tok in candidate.name.lower() for tok in (
+                        "target_files", "target-files", "symbols", "ota_update", "ota-package", "-ota", "_ota",
+                    ))
+                ),
+                None,
+            )
+            if zip_index is not None:
+                extra_paths.insert(zip_index, artifact_path)
+                artifact_path = extra_paths.pop(zip_index + 1)
         kernel = kernel_artifact_target(artifact_path.name)
         device = args.dev or artifact_path.parent.name.upper()
         if kernel and (not args.dev or args.dev.lower() == "all"):
@@ -338,6 +385,9 @@ def main(argv: list[str] | None = None) -> int:
         remote_subdir = _derive_remote_subdir(artifact_path, args.remote_subdir, device)
         build_type = _derive_build_type(remote_subdir, artifact_path)
         target_desc = f"--reupload {artifact_path}" + (f" --dev {args.dev}" if args.dev else "")
+        resolved_upload_files = resolve_reupload_files(
+            artifact_path, build_type, remote_subdir, extra_paths=extra_paths
+        )
 
         os.environ["GCP_FARM_NOTIFY_HANDLED"] = "1"
         os.environ["GCP_BUILD_DRY_RUN"] = "1" if args.dry_run else "0"
@@ -348,11 +398,12 @@ def main(argv: list[str] | None = None) -> int:
         os.environ["GCP_BUILD_AUTO_SHUTDOWN"] = "1" if auto_shut else "0"
 
         if args.dry_run:
-            if not artifact_path.is_file() or artifact_path.stat().st_size == 0:
+            if not resolved_upload_files:
                 print(f"\n>>> [ERROR] Artifact not found or empty: {artifact_path}")
                 return 1
-            print("\n>>> [DRY-RUN] Would re-upload existing artifact (no upload performed).")
-            print(f"    Artifact : {artifact_path}")
+            print("\n>>> [DRY-RUN] Would re-upload existing artifacts (no upload performed).")
+            for candidate in resolved_upload_files:
+                print(f"    Artifact : {candidate}")
             print(f"    Subdir   : {remote_subdir}")
             print(f"    Device   : {device}")
             print(f"    Type     : {build_type}")
@@ -374,6 +425,8 @@ def main(argv: list[str] | None = None) -> int:
                 build_type,
                 sf_upload,
                 gofile_upload,
+                extra_paths=extra_paths,
+                resolved_files=resolved_upload_files,
             )
         except KeyboardInterrupt:
             reporter.stop()
@@ -385,7 +438,7 @@ def main(argv: list[str] | None = None) -> int:
                 130,
                 "Re-upload interrupted by user.",
                 remote_subdir=remote_subdir,
-                upload_files=[artifact_path],
+                upload_files=resolved_upload_files,
                 tracked_tg=tracked_tg,
             )
         except subprocess.CalledProcessError as exc:
@@ -399,14 +452,14 @@ def main(argv: list[str] | None = None) -> int:
                     exc.returncode,
                     f"Re-upload stopped with signal exit {exc.returncode}.",
                     remote_subdir=remote_subdir,
-                    upload_files=[artifact_path],
+                    upload_files=resolved_upload_files,
                     tracked_tg=tracked_tg,
                 )
             elapsed = time.monotonic() - start_ts
             print(f"\n>>> [ERROR] Re-upload failed with exit code {exc.returncode}: {exc.cmd}")
             notify_upload_result(
                 remote_subdir,
-                files=[artifact_path],
+                files=resolved_upload_files,
                 upload_failures=read_upload_failures(),
                 duration_secs=elapsed,
                 target_desc=target_desc,
@@ -422,7 +475,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"\n>>> [ERROR] {exc}")
             notify_upload_result(
                 remote_subdir,
-                files=[artifact_path],
+                files=resolved_upload_files,
                 upload_failures=read_upload_failures(),
                 duration_secs=elapsed,
                 target_desc=target_desc,
@@ -443,7 +496,7 @@ def main(argv: list[str] | None = None) -> int:
                 130,
                 "Re-upload was cancelled.",
                 remote_subdir=remote_subdir,
-                upload_files=[artifact_path],
+                upload_files=resolved_upload_files,
                 tracked_tg=tracked_tg,
             )
 
@@ -457,7 +510,7 @@ def main(argv: list[str] | None = None) -> int:
                 remote_subdir,
                 raw_links=new_links,
                 upload_failures=upload_failures,
-                files=[artifact_path],
+                files=resolved_upload_files,
                 duration_secs=elapsed,
                 target_desc=target_desc,
                 tracked_tg=tracked_tg,
@@ -471,7 +524,7 @@ def main(argv: list[str] | None = None) -> int:
                 remote_subdir,
                 raw_links=new_links,
                 upload_failures=upload_failures,
-                files=[artifact_path],
+                files=resolved_upload_files,
                 duration_secs=elapsed,
                 target_desc=target_desc,
                 failed=True,
