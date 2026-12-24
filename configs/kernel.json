@@ -69,7 +69,7 @@
             "zip_flavor": "MamboSU"
           },
           "stock": {
-            "name": "Atoll Stock (Non-KSU)",
+            "name": "Atoll Stock (Non Root)",
             "kernel_branch": "android/16",
             "zip_flavor": "Stock"
           }
@@ -119,7 +119,7 @@
             "zip_flavor": "MamboSU"
           },
           "stock": {
-            "name": "Atoll Stock (Non-KSU)",
+            "name": "Atoll Stock (Non Root)",
             "kernel_branch": "android/17",
             "zip_flavor": "Stock"
           }

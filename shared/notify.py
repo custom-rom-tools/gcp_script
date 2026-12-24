@@ -148,12 +148,60 @@ _PREV_CPU_SAMPLE: tuple[int, int] | None = None
 _PREV_NET_SAMPLE: tuple[float, int, int] | None = None
 _TG_PROGRESS_STATE_LOCK = threading.Lock()
 _DEFAULT_TG_PROGRESS_STATE_PATH = Path("/tmp/.gcp_notify_progress.json")
+_BATCH_QUEUE_STATE_LOCK = threading.Lock()
+_DEFAULT_BATCH_QUEUE_STATE_PATH = Path("/tmp/.gcp_notify_batch_queue.json")
 _DEFAULT_CANCEL_NOTIFY_MARKER_PATH = Path("/tmp/.gcp_cancel_notified")
 
 
 def _tg_progress_state_path() -> Path:
     raw = os.environ.get("GCP_NOTIFY_PROGRESS_FILE", "").strip()
     return Path(raw) if raw else _DEFAULT_TG_PROGRESS_STATE_PATH
+
+
+def _batch_queue_state_path() -> Path:
+    raw = os.environ.get("GCP_NOTIFY_BATCH_QUEUE_FILE", "").strip()
+    return Path(raw) if raw else _DEFAULT_BATCH_QUEUE_STATE_PATH
+
+
+def clear_batch_queue_state() -> None:
+    """Forget the active bulk-build queue message state."""
+    with _BATCH_QUEUE_STATE_LOCK:
+        try:
+            _batch_queue_state_path().unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _save_batch_queue_state(state: dict) -> None:
+    path = _batch_queue_state_path()
+    with _BATCH_QUEUE_STATE_LOCK:
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+            tmp.write_text(json.dumps(state), encoding="utf-8")
+            os.replace(tmp, path)
+        except OSError:
+            pass
+
+
+def load_batch_queue_state() -> dict:
+    """Load persisted bulk-build queue state for live Telegram editing."""
+    path = _batch_queue_state_path()
+    with _BATCH_QUEUE_STATE_LOCK:
+        try:
+            raw = path.read_text(encoding="utf-8")
+        except OSError:
+            return {}
+    try:
+        data = json.loads(raw)
+    except Exception:
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    items = data.get("items")
+    if not isinstance(items, list) or not items:
+        return {}
+    return data
 
 
 def _cancel_notify_marker_path() -> Path:
@@ -1861,6 +1909,162 @@ def resolve_build_option_rows(
     return rows
 
 
+_QUEUE_STATUS_MARKS = {
+    "pending": " ",
+    "running": "▶",
+    "succeeded": "✓",
+    "failed": "✗",
+    "cancelled": "!",
+    "skipped": "-",
+}
+_QUEUE_TERMINAL_STATUSES = frozenset({"succeeded", "failed", "cancelled", "skipped"})
+
+
+def _format_batch_queue_tg_lines(
+    items: list[str],
+    statuses: list[str],
+    durations: list[str],
+    *,
+    overall: str = "running",
+    max_items: int = 25,
+) -> list[str]:
+    total = len(items)
+    done_count = sum(1 for st in statuses if st == "succeeded")
+    running_idx = next((i + 1 for i, st in enumerate(statuses) if st == "running"), 0)
+    if overall == "running" and running_idx:
+        heading = f"📋 <b>Queue ({running_idx}/{total}):</b>"
+    elif overall == "succeeded":
+        heading = f"📋 <b>Queue ({total}/{total} done):</b>"
+    else:
+        heading = f"📋 <b>Queue ({done_count}/{total} done):</b>"
+
+    lines = [heading]
+    for idx, item in enumerate(items[:max_items], start=1):
+        st = statuses[idx - 1] if idx - 1 < len(statuses) else "pending"
+        dur = durations[idx - 1] if idx - 1 < len(durations) else ""
+        mark = _QUEUE_STATUS_MARKS.get(st, " ")
+        suffix_parts: list[str] = []
+        if st in ("cancelled", "skipped"):
+            suffix_parts.append(st)
+        if dur:
+            suffix_parts.append(dur)
+        suffix = f" ({', '.join(suffix_parts)})" if suffix_parts else ""
+        lines.append(f"<code>  [{mark}] {idx}. {html.escape(str(item))}{html.escape(suffix)}</code>")
+    if total > max_items:
+        lines.append(f"<code>  ... +{total - max_items} more</code>")
+    return lines
+
+
+def _render_batch_queue_message(state: dict) -> str:
+    overall = str(state.get("overall") or "running")
+    target_desc = str(state.get("target_desc") or "")
+    variant = str(state.get("variant") or "")
+    work_dir = str(state.get("work_dir") or "")
+    disk_name = str(state.get("disk") or "")
+    items = [str(x) for x in (state.get("items") or [])]
+    statuses = [str(x) for x in (state.get("statuses") or [])]
+    durations = [str(x) for x in (state.get("durations") or [])]
+    option_rows = [
+        (str(pair[0]), str(pair[1]))
+        for pair in (state.get("option_rows") or [])
+        if isinstance(pair, (list, tuple)) and len(pair) == 2
+    ]
+    res_lines = [str(rl) for rl in (state.get("res_lines") or [])]
+    started_at = str(state.get("started_at") or _format_timestamp())
+
+    tg_lines = [
+        "🚀 <b>BUILD STARTED</b>",
+        "━━━━━━━━━━━━━━━━━━",
+        *_format_target_block_tg(target_desc, variant=variant, work_dir=work_dir, disk=disk_name),
+        *_format_batch_queue_tg_lines(items, statuses, durations, overall=overall),
+    ]
+    if option_rows:
+        opt_width = max(len(k) for k, _ in option_rows)
+        tg_lines.append("🎛 <b>Options:</b>")
+        for opt_k, opt_v in option_rows:
+            tg_lines.append(f"<code>  {html.escape(f'{opt_k:<{opt_width}} : {opt_v}')}</code>")
+    if res_lines:
+        tg_lines.append("📊 <b>Resources:</b>")
+        tg_lines.extend(f"<code>{html.escape(rl)}</code>" for rl in res_lines)
+    tg_lines.append(f"🕒 <b>Started:</b> {html.escape(started_at)}")
+    return "\n".join(tg_lines)
+
+
+def update_batch_queue(
+    batch_index: int | None = None,
+    status: str = "running",
+    *,
+    duration_secs: float | None = None,
+    finalize: bool = False,
+) -> bool:
+    """Edit the single bulk-build queue message in-place as queued targets run and complete."""
+    _load_runtime_env()
+    state = load_batch_queue_state()
+    if not state:
+        return False
+    items = [str(x) for x in state.get("items") or []]
+    if not items:
+        return False
+    if state.get("overall", "running") != "running":
+        return False
+
+    statuses = [str(x) for x in (state.get("statuses") or [])]
+    durations = [str(x) for x in (state.get("durations") or [])]
+    while len(statuses) < len(items):
+        statuses.append("pending")
+    while len(durations) < len(items):
+        durations.append("")
+
+    idx0 = (batch_index - 1) if (batch_index is not None and 1 <= batch_index <= len(items)) else None
+    if idx0 is None and status in ("failed", "cancelled", "succeeded"):
+        idx0 = next((i for i, st in enumerate(statuses) if st == "running"), None)
+        if idx0 is None and status == "cancelled":
+            idx0 = next((i for i, st in enumerate(statuses) if st == "pending"), None)
+
+    if idx0 is not None:
+        if status == "running":
+            for i, st in enumerate(statuses):
+                if i != idx0 and st == "running":
+                    statuses[i] = "succeeded"
+        statuses[idx0] = status
+        if duration_secs is not None and duration_secs >= 0:
+            durations[idx0] = _format_duration(duration_secs)
+
+    overall = "running"
+    if status == "failed" or any(st == "failed" for st in statuses):
+        overall = "failed"
+    elif status == "cancelled" or any(st == "cancelled" for st in statuses):
+        overall = "cancelled"
+    elif finalize or all(st in _QUEUE_TERMINAL_STATUSES for st in statuses):
+        overall = "succeeded" if all(st == "succeeded" for st in statuses) else (
+            "failed" if any(st == "failed" for st in statuses) else "cancelled"
+        )
+
+    if overall != "running":
+        for i, st in enumerate(statuses):
+            if st in ("pending", "running"):
+                statuses[i] = "skipped"
+
+    state["statuses"] = statuses
+    state["durations"] = durations
+    state["overall"] = overall
+    _save_batch_queue_state(state)
+
+    tracked = _valid_tracked_tg(state.get("tracked") if isinstance(state.get("tracked"), dict) else {})
+    ok = False
+    if _has_telegram() and tracked:
+        msg_html = _render_batch_queue_message(state)
+        ok = True
+        for chat_id, msg_id in list(tracked.items()):
+            edited, _, _ = edit_telegram_message(chat_id, msg_id, msg_html, retry_on_429=True)
+            if not edited:
+                ok = False
+
+    if overall != "running":
+        clear_batch_queue_state()
+    return ok
+
+
 def notify_build_start(
     target_desc: str,
     *,
@@ -1874,7 +2078,7 @@ def notify_build_start(
     batch_items: list[str] | None = None,
     disk: str = "",
 ) -> dict[str, bool]:
-    """Send formatted build-started (or batch-started) notification to Telegram and Discord."""
+    """Send formatted build-started (or tracked bulk queue) notification to Telegram and Discord."""
     _load_runtime_env()
     clear_tg_progress_state()
     clear_cancel_notify_marker()
@@ -1896,8 +2100,9 @@ def notify_build_start(
 
     host = socket.gethostname()
     parsed = _parse_target_details(target_desc)
-    suffix = f" {batch_info}" if batch_info else ""
-    header = f"🚀 <b>BUILD STARTED{html.escape(suffix)}</b>"
+    is_bulk = bool(batch_items and len(batch_items) > 1)
+    suffix = "" if is_bulk else (f" {batch_info}" if batch_info else "")
+    started_at = _format_timestamp()
 
     option_rows = resolve_build_option_rows(
         auto_shutdown=auto_shutdown,
@@ -1907,29 +2112,55 @@ def notify_build_start(
         kernel_only=bool(parsed.get("kernel_only")),
     )
 
-    tg_lines = [
-        header,
-        "━━━━━━━━━━━━━━━━━━",
-        *_format_target_block_tg(target_desc, variant=variant, work_dir=work_dir, disk=disk_name),
-    ]
-    if batch_items:
-        tg_lines.append(f"📋 <b>Queue ({len(batch_items)}):</b>")
-        for idx, item in enumerate(batch_items[:12], start=1):
-            tg_lines.append(f"<code>  {idx}. {html.escape(item)}</code>")
-        if len(batch_items) > 12:
-            tg_lines.append(f"<code>  ... +{len(batch_items) - 12} more</code>")
-    if option_rows:
-        opt_width = max(len(k) for k, _ in option_rows)
-        tg_lines.append("🎛 <b>Options:</b>")
-        for opt_k, opt_v in option_rows:
-            tg_lines.append(f"<code>  {html.escape(f'{opt_k:<{opt_width}} : {opt_v}')}</code>")
-    res_lines = _vm_telemetry_lines(active_work_dir=work_dir)
-    telem = _vm_telemetry_summary(active_work_dir=work_dir)
-    if res_lines:
-        tg_lines.append("📊 <b>Resources:</b>")
-        tg_lines.extend(f"<code>{html.escape(rl)}</code>" for rl in res_lines)
-    tg_lines.append(f"🕒 <b>Started:</b> {_format_timestamp()}")
+    if is_bulk:
+        items_clean = [str(x) for x in (batch_items or [])]
+        res_lines = _vm_telemetry_lines(active_work_dir=work_dir)
+        queue_state = {
+            "target_desc": target_desc,
+            "variant": variant,
+            "work_dir": work_dir,
+            "disk": disk_name,
+            "option_rows": [[k, v] for k, v in option_rows],
+            "res_lines": res_lines,
+            "items": items_clean,
+            "statuses": ["running"] + ["pending"] * (len(items_clean) - 1),
+            "durations": [""] * len(items_clean),
+            "overall": "running",
+            "started_at": started_at,
+            "tracked": {},
+        }
+        tg_msg = _render_batch_queue_message(queue_state)
+        tracked_map = send_telegram_tracked(tg_msg) if has_tg else {}
+        if tracked_map:
+            queue_state["tracked"] = tracked_map
+            _save_batch_queue_state(queue_state)
+        tg_ok = bool(tracked_map)
+    else:
+        header = f"🚀 <b>BUILD STARTED{html.escape(suffix)}</b>"
+        tg_lines = [
+            header,
+            "━━━━━━━━━━━━━━━━━━",
+            *_format_target_block_tg(target_desc, variant=variant, work_dir=work_dir, disk=disk_name),
+        ]
+        if batch_items:
+            tg_lines.append(f"📋 <b>Queue ({len(batch_items)}):</b>")
+            for idx, item in enumerate(batch_items[:12], start=1):
+                tg_lines.append(f"<code>  {idx}. {html.escape(item)}</code>")
+            if len(batch_items) > 12:
+                tg_lines.append(f"<code>  ... +{len(batch_items) - 12} more</code>")
+        if option_rows:
+            opt_width = max(len(k) for k, _ in option_rows)
+            tg_lines.append("🎛 <b>Options:</b>")
+            for opt_k, opt_v in option_rows:
+                tg_lines.append(f"<code>  {html.escape(f'{opt_k:<{opt_width}} : {opt_v}')}</code>")
+        res_lines = _vm_telemetry_lines(active_work_dir=work_dir)
+        if res_lines:
+            tg_lines.append("📊 <b>Resources:</b>")
+            tg_lines.extend(f"<code>{html.escape(rl)}</code>" for rl in res_lines)
+        tg_lines.append(f"🕒 <b>Started:</b> {started_at}")
+        tg_ok = send_telegram("\n".join(tg_lines)) if has_tg else False
 
+    telem = _vm_telemetry_summary(active_work_dir=work_dir)
     dc_fields = [{"name": "VM", "value": f"`{host}`", "inline": True}]
     if disk_name:
         dc_fields.append({"name": "Disk", "value": f"`{disk_name}`", "inline": True})
@@ -1939,6 +2170,11 @@ def notify_build_start(
         dc_fields.append({"name": "Device", "value": f"`{parsed['device']}`", "inline": True})
     if variant:
         dc_fields.append({"name": "Variant", "value": f"`{variant}`", "inline": True})
+    if is_bulk and batch_items:
+        queue_block = "\n".join(f"{i}. {item}" for i, item in enumerate(batch_items[:25], start=1))
+        if len(batch_items) > 25:
+            queue_block += f"\n... +{len(batch_items) - 25} more"
+        dc_fields.append({"name": f"Queue ({len(batch_items)})", "value": f"```\n{queue_block}\n```", "inline": False})
     if option_rows:
         opt_width = max(len(k) for k, _ in option_rows)
         opt_block = "\n".join(f"{k:<{opt_width}} : {v}" for k, v in option_rows)
@@ -1947,7 +2183,7 @@ def notify_build_start(
         dc_fields.append({"name": "Resources", "value": f"`{telem}`", "inline": False})
 
     return {
-        "telegram": send_telegram("\n".join(tg_lines)) if has_tg else False,
+        "telegram": tg_ok,
         "discord": send_discord(f"🚀 Build Started{suffix}", f"Command: `{target_desc}`", color=0x5865F2, fields=dc_fields, footer=f"VM: {host}") if has_dc else False,
     }
 
@@ -2583,6 +2819,8 @@ def notify_build_result(
         dc_fields.append({"name": "Failed", "value": "\n".join(f"- {f}" for f in failures), "inline": False})
 
     tg_ok = _deliver_final_telegram_card("\n".join(tg_lines), tracked_tg) if has_tg else False
+    if cancelled:
+        update_batch_queue(None, "cancelled", duration_secs=duration_secs, finalize=True)
     if cancelled and (not has_tg or tg_ok):
         mark_cancel_notified()
     if not has_tg or tg_ok:

@@ -45,6 +45,7 @@ from builders.common import (
 )  # noqa: E402
 from shared.notify import (  # noqa: E402
     BuildProgressReporter,
+    clear_batch_queue_state,
     clear_upload_failures,
     notify_build_result,
     notify_upload_result,
@@ -544,6 +545,8 @@ def main(argv: list[str] | None = None) -> int:
     os.environ.pop("GCP_FARM_PER_TARGET_NOTIFY", None)
     os.environ.pop("GCP_FARM_BATCH_TOTAL", None)
     os.environ.pop("GCP_FARM_BATCH_ITEMS", None)
+    os.environ.pop("GCP_FARM_BATCH_TARGET_DESC", None)
+    clear_batch_queue_state()
     flag, runner_fn = selected[0]
     target_desc = f"--{flag.replace('_', '-')} {getattr(args, flag)}"
     if args.ver:

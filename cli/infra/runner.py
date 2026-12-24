@@ -565,7 +565,7 @@ echo "$GCP_BUILD_LOG_DIR" > "$HOME/build/.active_dir"
 # Keep the 15 most recent archived logs under ~/build so boot disk stays healthy.
 ls -t "$HOME"/build/*/*/archive/*.log "$HOME"/build/*/archive/*.log 2>/dev/null | tail -n +16 | xargs -r rm -f 2>/dev/null || true
 rm -f "$GCP_BUILD_UPLOAD_LOG" "$GCP_BUILD_UPLOAD_LOG.synced" "$GCP_BUILD_UPLOAD_FAILURES" {BUILD_RESULT_FILE}
-rm -f /tmp/.gcp_notify_progress.json "$GCP_CANCEL_NOTIFY_MARKER" 2>/dev/null || true
+rm -f /tmp/.gcp_notify_progress.json /tmp/.gcp_notify_batch_queue.json "$GCP_CANCEL_NOTIFY_MARKER" 2>/dev/null || true
 {net_setup}
 {ccache_block}
 tmux set-option -t rom-build @build_label {shlex.quote(build_label)} 2>/dev/null || true

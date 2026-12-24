@@ -378,7 +378,7 @@ def run_cli(args, sf_upload: bool, gofile_upload: bool) -> tuple[list[str], list
     if batch_total > 1:
         announce_batch_start(
             batch_items,
-            f"--kernel {args.kernel} --ver {version} --dev {', '.join(devices)}",
+            f"--kernel {args.kernel} --ver {version} --dev {','.join(devices)}",
             work_dir=work_dir,
         )
 

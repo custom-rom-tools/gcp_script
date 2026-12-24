@@ -109,12 +109,19 @@ def announce_batch_start(
     variant: str = "",
     work_dir: Path | str = "",
 ) -> None:
-    """Record multi-target batch metadata so each target sends its own 1-2-3 lifecycle."""
+    """Record multi-target batch metadata so one tracked queue card updates across all targets."""
     if env_truthy("GCP_BUILD_DRY_RUN", False) or len(batch_items) <= 1:
         return
+    try:
+        from shared.notify import clear_batch_queue_state
+
+        clear_batch_queue_state()
+    except Exception:
+        pass
     os.environ["GCP_FARM_PER_TARGET_NOTIFY"] = "1"
     os.environ["GCP_FARM_BATCH_TOTAL"] = str(len(batch_items))
     os.environ["GCP_FARM_BATCH_ITEMS"] = json.dumps(list(batch_items))
+    os.environ["GCP_FARM_BATCH_TARGET_DESC"] = target_desc
 
 
 @contextmanager
@@ -133,7 +140,14 @@ def build_target_session(
         yield {}
         return
 
-    from shared.notify import BuildProgressReporter, clear_upload_failures, notify_build_result, notify_build_start, read_upload_failures
+    from shared.notify import (
+        BuildProgressReporter,
+        clear_upload_failures,
+        notify_build_result,
+        notify_build_start,
+        read_upload_failures,
+        update_batch_queue,
+    )
 
     os.environ["GCP_FARM_BATCH_TOTAL"] = str(max(1, batch_total))
     batch_info = f"[{batch_index}/{batch_total}]" if batch_total > 1 else ""
@@ -151,6 +165,7 @@ def build_target_session(
     label = display_label or target_desc
 
     batch_items: list[str] | None = None
+    batch_target_desc = target_desc
     if batch_total > 1 and batch_index == 1:
         raw_items = os.environ.get("GCP_FARM_BATCH_ITEMS", "").strip()
         if raw_items:
@@ -160,6 +175,9 @@ def build_target_session(
                     batch_items = [str(x) for x in parsed_items]
             except Exception:
                 pass
+        saved_batch_desc = os.environ.get("GCP_FARM_BATCH_TARGET_DESC", "").strip()
+        if saved_batch_desc:
+            batch_target_desc = saved_batch_desc
 
     reporter = BuildProgressReporter(
         target_desc,
@@ -175,18 +193,21 @@ def build_target_session(
     try:
         # Include startup notifications/reporter inside the guarded scope so an
         # early cancellation still finalizes the Telegram card as CANCELLED.
-        notify_build_start(
-            target_desc,
-            variant=variant,
-            work_dir=str(work_dir),
-            auto_shutdown=auto_shut,
-            sf_upload=sf_up,
-            gofile_upload=gofile_up,
-            clean_workspace=clean_ws,
-            batch_info=batch_info,
-            batch_items=batch_items,
-            disk=os.environ.get("GCP_BUILD_DISK", ""),
-        )
+        if batch_total > 1 and batch_index > 1:
+            update_batch_queue(batch_index, "running")
+        else:
+            notify_build_start(
+                batch_target_desc if batch_items else target_desc,
+                variant=variant,
+                work_dir=str(work_dir),
+                auto_shutdown=auto_shut,
+                sf_upload=sf_up,
+                gofile_upload=gofile_up,
+                clean_workspace=clean_ws,
+                batch_info="" if batch_items else batch_info,
+                batch_items=batch_items,
+                disk=os.environ.get("GCP_BUILD_DISK", ""),
+            )
         reporter.start()
         yield session_state
     except KeyboardInterrupt:
@@ -209,6 +230,8 @@ def build_target_session(
         final_label = str(session_state.get("label") or label)
         tracked_tg = reporter.tracked_tg_ids
         if cancelled:
+            if batch_total > 1:
+                update_batch_queue(batch_index, "cancelled", duration_secs=elapsed, finalize=True)
             notify_build_result(
                 [],
                 [],
@@ -238,6 +261,13 @@ def build_target_session(
                 batch_info=batch_info,
                 tracked_tg=tracked_tg,
             )
+            if batch_total > 1:
+                update_batch_queue(
+                    batch_index,
+                    "succeeded",
+                    duration_secs=elapsed,
+                    finalize=(batch_index >= batch_total),
+                )
         else:
             notify_build_result(
                 [],
@@ -254,6 +284,8 @@ def build_target_session(
                 batch_info=batch_info,
                 tracked_tg=tracked_tg,
             )
+            if batch_total > 1:
+                update_batch_queue(batch_index, "failed", duration_secs=elapsed, finalize=True)
 
 
 def shell_join(parts: list[str]) -> str:
