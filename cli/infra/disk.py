@@ -724,6 +724,76 @@ fi
     return ok
 
 
+def resolve_safe_mount_point(
+    vm: dict,
+    target_disk: str,
+    preferred_mount: str,
+    active_jobs: list[dict] | None = None,
+) -> str:
+    """Pick an unused configured mount point without displacing another active job's disk."""
+    jobs = active_jobs or []
+    norm_disk = normalize_disk_name(target_disk, vm)
+
+    for job in jobs:
+        job_disk = normalize_disk_name(str(job.get("disk") or ""), vm)
+        job_mp = str(job.get("mount_point") or "").rstrip("/")
+        if job_disk and job_disk == norm_disk and job_mp:
+            return job_mp
+
+    occupied_mounts = {
+        str(job.get("mount_point") or "").rstrip("/")
+        for job in jobs
+        if job.get("mount_point")
+        and normalize_disk_name(str(job.get("disk") or ""), vm) != norm_disk
+    }
+
+    preferred = preferred_mount.rstrip("/")
+    if preferred not in occupied_mounts:
+        return preferred
+
+    # Prefer the general disk's own configured mount (linux) before other target mounts.
+    fallback_order = [MOUNT_POINTS["linux"], *MOUNT_POINTS.values()]
+    return next(
+        (mp.rstrip("/") for mp in fallback_order if mp.rstrip("/") not in occupied_mounts),
+        preferred,
+    )
+
+
+def resolve_safe_mount_point(
+    vm: dict,
+    target_disk: str,
+    preferred_mount: str,
+    active_jobs: list[dict] | None = None,
+) -> str:
+    """Pick an unused configured mount point without displacing another active job's disk."""
+    jobs = active_jobs or []
+    norm_disk = normalize_disk_name(target_disk, vm)
+
+    for job in jobs:
+        job_disk = normalize_disk_name(str(job.get("disk") or ""), vm)
+        job_mp = str(job.get("mount_point") or "").rstrip("/")
+        if job_disk and job_disk == norm_disk and job_mp:
+            return job_mp
+
+    occupied_mounts = {
+        str(job.get("mount_point") or "").rstrip("/")
+        for job in jobs
+        if job.get("mount_point")
+        and normalize_disk_name(str(job.get("disk") or ""), vm) != norm_disk
+    }
+
+    preferred = preferred_mount.rstrip("/")
+    if preferred not in occupied_mounts:
+        return preferred
+
+    # Prefer the general disk's own configured mount (linux) before other target mounts.
+    fallback_order = [MOUNT_POINTS["linux"], *MOUNT_POINTS.values()]
+    return next(
+        (mp.rstrip("/") for mp in fallback_order if mp.rstrip("/") not in occupied_mounts),
+        preferred,
+    )
+
+
 def is_mounted(vm: dict, mount_point: str) -> bool:
     return vm_exec(vm, f"mountpoint -q {shlex.quote(mount_point)}", check=False, timeout=15).returncode == 0
 

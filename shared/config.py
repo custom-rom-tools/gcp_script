@@ -44,6 +44,27 @@ def env_truthy(name: str, default: bool = False) -> bool:
     return value.strip().lower() in ("1", "true", "yes", "on")
 
 
+def active_disk_mount(default_mount: str) -> str:
+    """Return the active mount point for this build job (falling back to default)."""
+    raw = os.environ.get("GCP_BUILD_MOUNT_POINT", "").strip().rstrip("/")
+    return raw or str(default_mount).rstrip("/")
+
+
+def rebase_work_dir(work_dir: str | Path, default_mount: str, active_mount: str | None = None) -> Path:
+    """Rebase a configured workspace path onto the job's actual mount point."""
+    src = Path(work_dir)
+    base = str(default_mount).rstrip("/")
+    target = (active_mount or os.environ.get("GCP_BUILD_MOUNT_POINT", "")).strip().rstrip("/")
+    if not target or not base or target == base:
+        return src
+    posix = src.as_posix()
+    if posix == base:
+        return Path(target)
+    if posix.startswith(base + "/"):
+        return Path(target + posix[len(base):])
+    return src
+
+
 def _canonical_config_filename(name: str) -> str:
     stem = name[:-5] if name.endswith(".json") else name
     stem = CONFIG_ALIASES.get(stem.lower(), stem)

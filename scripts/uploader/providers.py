@@ -16,6 +16,13 @@ import tempfile
 import time
 from pathlib import Path
 
+
+def _is_job_cancelled() -> bool:
+    raw = os.environ.get("GCP_BUILD_CANCEL_FILE", "").strip()
+    if raw and Path(raw).exists():
+        return True
+    return Path("/run/gcp-build-cancel-requested").exists()
+
 from shared.config import get_build_defaults
 
 SF_HOST = "frs.sourceforge.net"
@@ -112,7 +119,7 @@ def _run_curl_with_progress(
     try:
         while True:
             rc = proc.poll()
-            if Path("/run/gcp-build-cancel-requested").exists():
+            if _is_job_cancelled():
                 proc.terminate()
                 proc.wait(timeout=5)
                 raise KeyboardInterrupt
@@ -228,7 +235,7 @@ def _run_rsync_with_progress(
 
     try:
         while True:
-            if Path("/run/gcp-build-cancel-requested").exists():
+            if _is_job_cancelled():
                 proc.terminate()
                 proc.wait(timeout=5)
                 raise KeyboardInterrupt
@@ -392,7 +399,7 @@ def _ensure_sf_remote_dirs(sf_user: str, sf_project: str, clean_sub: str, key_fi
             capture_output=True,
             timeout=60,
         )
-        if sftp_res.returncode in (-2, -15, 130, 143) or Path("/run/gcp-build-cancel-requested").exists():
+        if sftp_res.returncode in (-2, -15, 130, 143) or _is_job_cancelled():
             raise KeyboardInterrupt
         if sftp_res.returncode == 0:
             return True, ""
@@ -453,7 +460,7 @@ def upload_sf(
         for attempt in range(1, 4):
             err_lines: list[str] = []
             rc = _run_rsync_with_progress(cmd, sizes, quiet_console=quiet_console, error_lines=err_lines)
-            if rc in (-2, -15, 130, 143) or Path("/run/gcp-build-cancel-requested").exists():
+            if rc in (-2, -15, 130, 143) or _is_job_cancelled():
                 raise KeyboardInterrupt
             if rc == 0:
                 url = f"https://sourceforge.net/projects/{sf_project}/files/{clean_sub}/"
@@ -598,7 +605,7 @@ def upload_fallback(
                     done_files=done_files,
                     total_files=total_files,
                 )
-                if rc in (-2, -15, 130, 143) or Path("/run/gcp-build-cancel-requested").exists():
+                if rc in (-2, -15, 130, 143) or _is_job_cancelled():
                     raise KeyboardInterrupt
                 if rc == 0 and tmp_resp.exists():
                     resp = json.loads(tmp_resp.read_text(encoding="utf-8", errors="replace"))

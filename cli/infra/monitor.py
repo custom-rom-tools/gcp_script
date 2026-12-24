@@ -62,7 +62,7 @@ else
 fi
 
 PROCS_COUNT=$(pgrep -fa '[s]oong_ui|[s]oong_build|[n]inja|[c]kati|[r]epo/main\.py|[m]kfs\.|[c]lang|[c]cache|[r]sync|[c]url|[a]ria2c|[p]ayload-dumper-go|[m]ke2fs|[b]rotli' 2>/dev/null | grep -vE 'bash -c|pgrep' | wc -l)
-RUNNER_COUNT=$(ps -eo args= | grep -E '^([^ ]*/)?(bash|sh) /tmp/gcp_build_runner[.]sh($| )|^([^ ]*/)?python[0-9.]* /tmp/gcp_build_script[.]py($| )' | wc -l)
+RUNNER_COUNT=$(ps -eo args= | grep -E '^([^ ]*/)?(bash|sh) /tmp/gcp_build_runner(_[^ ]+)?[.]sh($| )|^([^ ]*/)?python[0-9.]* /tmp/(gcp_build_script[.]py|gcp_farm_run_[^/]+/scripts/build[.]py)($| )' | wc -l)
 if echo "$ST" | grep -qi "RUNNING" && [ "$PROCS_COUNT" -eq 0 ] && [ "$RUNNER_COUNT" -eq 0 ]; then
   ST="STOPPED / KILLED (Interrupted - check logs)"
 fi
@@ -191,9 +191,105 @@ def _parse_sections(raw: str) -> dict:
 
 def collect_build_status(vm: dict) -> dict:
     if not is_vm_running(vm):
-        return _parse_sections("")
+        data = _parse_sections("")
+        data["active_jobs"] = []
+        data["soong_holder"] = {}
+        return data
     res = vm_exec(vm, _STATUS_SCRIPT, check=False, timeout=60)
-    return _parse_sections(res.stdout or "")
+    data = _parse_sections(res.stdout or "")
+    jobs_info = list_active_jobs(vm)
+    data["active_jobs"] = jobs_info["jobs"]
+    data["soong_holder"] = jobs_info["soong_holder"]
+    return data
+
+
+def list_active_jobs(vm: dict) -> dict:
+    """Return active per-job markers (pruning stale ones) and the current Soong lock holder."""
+    if not is_vm_running(vm):
+        return {"jobs": [], "soong_holder": {}}
+    script = r"""
+python3 - <<'EOF_LIST_JOBS'
+import json, subprocess, time
+from pathlib import Path
+
+jobs_dir = Path("/run/gcp-build-jobs")
+alive = []
+if jobs_dir.is_dir():
+    for path in sorted(jobs_dir.glob("*.json")):
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if not isinstance(data, dict):
+            continue
+        tmux_sess = str(data.get("tmux_session") or "")
+        tmux_ok = False
+        if tmux_sess:
+            tmux_ok = subprocess.run(
+                ["tmux", "has-session", "-t", tmux_sess],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            ).returncode == 0
+        pid = int(data.get("pid") or 0) if str(data.get("pid") or "").isdigit() else 0
+        pid_ok = pid > 0 and Path(f"/proc/{pid}").exists()
+        if not tmux_ok and not pid_ok:
+            # Prune dead job markers safely.
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            continue
+        data["tmux_alive"] = tmux_ok
+        alive.append(data)
+
+# Legacy single-job fallback
+if not alive:
+    leg = subprocess.run(
+        ["tmux", "has-session", "-t", "rom-build"],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    ).returncode == 0
+    if leg:
+        alive.append({
+            "job_id": "legacy",
+            "tmux_session": "rom-build",
+            "label": "Active Build (rom-build)",
+            "target_type": "unknown",
+            "disk": "",
+            "mount_point": "",
+            "work_dir": "",
+            "phase": "RUNNING",
+            "legacy": True,
+            "tmux_alive": True,
+        })
+
+holder = {}
+hp = Path("/run/gcp-build-jobs/.soong.holder")
+if hp.is_file():
+    try:
+        cand = json.loads(hp.read_text(encoding="utf-8"))
+        if isinstance(cand, dict):
+            pid = int(cand.get("pid") or 0) if str(cand.get("pid") or "").isdigit() else 0
+            if pid <= 0 or Path(f"/proc/{pid}").exists():
+                holder = cand
+    except Exception:
+        pass
+
+print(json.dumps({"jobs": alive, "soong_holder": holder}))
+EOF_LIST_JOBS
+"""
+    res = vm_exec(vm, script, check=False, timeout=20)
+    raw = (res.stdout or "").strip()
+    if not raw:
+        return {"jobs": [], "soong_holder": {}}
+    try:
+        parsed = json.loads(raw.splitlines()[-1])
+        if isinstance(parsed, dict):
+            return {
+                "jobs": list(parsed.get("jobs") or []),
+                "soong_holder": dict(parsed.get("soong_holder") or {}),
+            }
+    except Exception:
+        pass
+    return {"jobs": [], "soong_holder": {}}
 
 
 def get_active_log_path(vm: dict) -> str:
@@ -413,10 +509,91 @@ exit 1
     return res.returncode == 0 and ("CANCEL_ALREADY" in output or "CANCEL_NOTIFIED" in output)
 
 
-def stop_active_build(vm: dict) -> bool:
+def _stop_single_job_marker(vm: dict, job: dict) -> bool:
+    """Gracefully stop one registered job (or force-stop only its tmux/process tree)."""
+    job_id = str(job.get("job_id") or "")
+    tmux_sess = str(job.get("tmux_session") or "rom-build")
+    cancel_file = str(job.get("cancel_file") or f"/run/gcp-build-cancel-{job_id}")
+    status_file = str(job.get("status_file") or "")
+    marker_file = f"/run/gcp-build-jobs/{job_id}.json" if job_id and not job.get("legacy") else ""
+    q_sess = shlex.quote(tmux_sess)
+    q_cancel = shlex.quote(cancel_file)
+    q_status = shlex.quote(status_file)
+    q_marker = shlex.quote(marker_file)
+    cmd = f"""
+sudo touch {q_cancel} 2>/dev/null || touch {q_cancel} 2>/dev/null || true
+sudo touch /run/gcp-build-keep-online 2>/dev/null || true
+tmux send-keys -t {q_sess} C-c 2>/dev/null || true
+for _ in $(seq 1 45); do
+    tmux has-session -t {q_sess} 2>/dev/null || {{ echo JOB_CANCELLED; exit 0; }}
+    if [ -n {q_status} ] && [ -f {q_status} ]; then
+        st=$(cat {q_status} 2>/dev/null || true)
+        case "$st" in
+            *CANCELLED*) echo JOB_CANCELLED; exit 0 ;;
+            *SUCCESS*|*FAILED*) echo "JOB_FINISHED:$st"; exit 0 ;;
+        esac
+    fi
+    sleep 1
+done
+echo JOB_CANCEL_TIMEOUT
+"""
+    res = vm_exec(vm, cmd, check=False, timeout=60)
+    out = (res.stdout or "").strip()
+    if "JOB_CANCELLED" in out:
+        print(f">>> Cancelled job '{job.get('label') or job_id}'.")
+        return True
+    if out.startswith("JOB_FINISHED:"):
+        print(f">>> Job '{job.get('label') or job_id}' finished before cancel: {out.split(':', 1)[1]}")
+        return False
+
+    print(f">>> Force-stopping job '{job.get('label') or job_id}'...")
+    force_cmd = (
+        f"tmux kill-session -t {q_sess} 2>/dev/null || true; "
+        f"[ -n {q_status} ] && echo \"BUILD_STATUS: CANCELLED (forced stop, $(date))\" | sudo tee {q_status} >/dev/null 2>&1 || true; "
+        f"[ -n {q_marker} ] && sudo rm -f {q_marker} 2>/dev/null || true; "
+        f"if [ -n {shlex.quote(job_id)} ] && [ {shlex.quote(job_id)} != 'legacy' ]; then "
+        f"  pkill -9 -f {shlex.quote(f'gcp_build_runner_{job_id}.sh')} 2>/dev/null || true; "
+        f"  pkill -9 -f {shlex.quote(f'gcp_farm_run_{job_id}/')} 2>/dev/null || true; "
+        f"  sudo rm -rf {shlex.quote(f'/tmp/gcp_farm_run_{job_id}')} {shlex.quote(f'/tmp/gcp_build_runner_{job_id}.sh')} 2>/dev/null || true; "
+        "fi; "
+        "if [ -z \"$(ls -A /run/gcp-build-jobs/*.json 2>/dev/null)\" ]; then "
+        "  sudo rm -f /run/gcp-build-active /run/gcp-build-poweroff 2>/dev/null || true; "
+        "  date +%s | sudo tee /run/gcp-build-shutdown-pending >/dev/null 2>&1 || true; "
+        "fi"
+    )
+    vm_exec(vm, force_cmd, check=False, timeout=30)
+    print(f">>> Job '{job.get('label') or job_id}' forcibly stopped.")
+    return True
+
+
+def stop_active_build(vm: dict, job_id: str = "") -> bool:
     if not is_vm_running(vm):
         print(">>> VM is offline.")
         return False
+
+    jobs = list_active_jobs(vm)["jobs"]
+    if job_id == "all" and jobs:
+        ok = False
+        for job in jobs:
+            if _stop_single_job_marker(vm, job):
+                ok = True
+        return ok
+    if job_id:
+        match = next((j for j in jobs if j.get("job_id") == job_id), None)
+        if not match:
+            print(f">>> Active job '{job_id}' was not found.")
+            return False
+        return _stop_single_job_marker(vm, match)
+    if jobs:
+        if len(jobs) == 1 and not jobs[0].get("legacy"):
+            return _stop_single_job_marker(vm, jobs[0])
+        if len(jobs) > 1:
+            ok = False
+            for job in jobs:
+                if _stop_single_job_marker(vm, job):
+                    ok = True
+            return ok
+
     cmd = f"""
 status_file=""
 active_dir=""
@@ -495,8 +672,8 @@ def get_running_build_processes(vm: dict) -> list[str]:
     if not is_vm_running(vm):
         return []
     cmd = (
-        "pgrep -fa -E 'gcp_build_script\\.py|gcp_build_runner\\.sh|soong_ui|soong_build|ninja|ckati|repo/main\\.py|clang|rustc|mka|payload-dumper-go|aria2c' 2>/dev/null "
-        "| grep -v -E 'pgrep|bash -c' | head -n 15"
+        "pgrep -fa -E 'gcp_build_script\\.py|gcp_build_runner(_[^ ]+)?\\.sh|gcp_farm_run_[^/]+/scripts/build\\.py|soong_ui|soong_build|ninja|ckati|repo/main\\.py|clang|rustc|mka|payload-dumper-go|aria2c' 2>/dev/null "
+        "| grep -v -E 'pgrep|bash -c' | head -n 20"
     )
     res = vm_exec(vm, cmd, check=False, timeout=15)
     return [l.strip() for l in (res.stdout or "").splitlines() if l.strip()]

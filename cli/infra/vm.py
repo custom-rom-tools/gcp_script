@@ -423,9 +423,26 @@ def ensure_vm_online(vm: dict) -> bool:
     return start_vm_with_failover(vm)
 
 
-def ensure_running(vm: dict, target_disk: str, mount_point: str) -> bool:
-    """Make sure the VM is online and the requested build disk is mounted."""
-    from cli.infra.disk import ensure_disk_attached, get_attached_device_name, get_disk_meta, mount_disk_on_vm
+def ensure_running(
+    vm: dict,
+    target_disk: str,
+    mount_point: str,
+    *,
+    active_jobs: list[dict] | None = None,
+) -> bool:
+    """Make sure the VM is online and the requested build disk is mounted safely."""
+    from cli.infra.disk import ensure_disk_attached, get_attached_device_name, get_disk_meta, mount_disk_on_vm, normalize_disk_name
+
+    norm_target = normalize_disk_name(target_disk, vm)
+    for job in (active_jobs or []):
+        job_mp = str(job.get("mount_point") or "").rstrip("/")
+        job_disk = normalize_disk_name(str(job.get("disk") or ""), vm)
+        if job_mp == mount_point.rstrip("/") and job_disk and job_disk != norm_target:
+            print(
+                f">>> [ERROR] Refusing to mount '{target_disk}' at '{mount_point}': "
+                f"active job '{job.get('label') or job.get('job_id')}' is using '{job_disk}' there."
+            )
+            return False
 
     meta = get_disk_meta(target_disk, vm)
     if is_vm_running(vm):

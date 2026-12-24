@@ -94,6 +94,25 @@ def step(number: int, total: int, title: str) -> None:
 def announce_stage(stage_key: str, label: str) -> None:
     """Emit a structured stage marker for build logs and live notifications."""
     print(f"\n>>> [STAGE:{stage_key}] {label}", flush=True)
+    phase_map = {
+        "init": "INITIALIZING",
+        "clean": "CLEANING",
+        "sync": "SYNCING",
+        "patch": "PATCHING",
+        "wait": "WAITING_FOR_BUILD_SLOT",
+        "config": "CONFIGURING",
+        "compile": "BUILDING",
+        "package": "PACKAGING",
+        "upload": "UPLOADING",
+    }
+    phase = phase_map.get(stage_key.lower())
+    if phase:
+        try:
+            from builders.locks import update_job_phase
+
+            update_job_phase(phase)
+        except Exception:
+            pass
     try:
         from shared.notify import record_stage_event
 
@@ -347,7 +366,9 @@ def clean_sources(work_dir: Path) -> None:
 
 def sync_sources(work_dir: Path) -> None:
     """Run repo sync with adaptive parallelism and backoff on rate limits."""
-    initial_jobs = max(1, os.cpu_count() or 1)
+    from builders.locks import effective_sync_jobs
+
+    initial_jobs = effective_sync_jobs()
     announce_stage("sync", f"Sync Sources (-j{initial_jobs})")
     retry_jobs = [initial_jobs]
     while retry_jobs[-1] > 1:

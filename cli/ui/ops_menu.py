@@ -24,6 +24,7 @@ from cli.infra.monitor import (
     collect_build_status,
     follow_live_logs,
     get_running_build_processes,
+    list_active_jobs,
     list_available_build_logs,
     read_metadata_state,
     scan_log_for_errors,
@@ -419,8 +420,34 @@ def submenu_live_tmux(vm: dict) -> None:
         return
     clear_screen()
     print_header("LIVE BUILD SESSION (TMUX)")
-    print(">>> Attaching to 'rom-build'... (Detach: Ctrl+B then D)\n")
-    if attach_tmux_session(vm) != 0:
+    jobs = list_active_jobs(vm)["jobs"]
+    if not jobs:
+        print(">>> No active tmux build session found.")
+        pause()
+        return
+    if len(jobs) == 1:
+        chosen = jobs[0]
+    else:
+        print(f" {BOLD}{len(jobs)} active build session(s):{NC}\n")
+        for idx, job in enumerate(jobs, 1):
+            phase = job.get("phase") or "RUNNING"
+            loc = f"{job.get('disk')}@{job.get('mount_point')}" if job.get("disk") else (job.get("mount_point") or "")
+            print(f"   {GREEN}{idx}){NC} {job.get('label') or job.get('job_id')}  [{YELLOW}{phase}{NC}]")
+            if loc:
+                print(f"      {DIM}{job.get('tmux_session')} | {loc}{NC}")
+        print_menu_footer()
+        print_divider()
+        sel = read_input(f" Select session [1-{len(jobs)}, 0/q, default: 1]: ").strip().lower() or "1"
+        if sel == "0":
+            return
+        if not sel.isdigit() or not (1 <= int(sel) <= len(jobs)):
+            print(f"{RED}Invalid choice.{NC}")
+            pause()
+            return
+        chosen = jobs[int(sel) - 1]
+    sess = str(chosen.get("tmux_session") or "rom-build")
+    print(f">>> Attaching to '{sess}'... (Detach: Ctrl+B then D)\n")
+    if attach_tmux_session(vm, session_name=sess) != 0:
         pause()
 
 
@@ -582,10 +609,23 @@ def _print_build_dashboard(vm: dict) -> dict:
     print_header("VM BUILD STATUS & TELEMETRY DASHBOARD", vm["instance"])
 
     status = data.get("status", "UNKNOWN")
-    is_active = ("RUNNING" in status.upper() and data.get("proc_count", 0) > 0) or ("RUNNING" in status.upper() and "ACTIVE" in data.get("watchdog", "").upper())
+    active_jobs = data.get("active_jobs") or []
+    soong_holder = data.get("soong_holder") or {}
+    is_active = bool(active_jobs) or ("RUNNING" in status.upper() and data.get("proc_count", 0) > 0) or ("RUNNING" in status.upper() and "ACTIVE" in data.get("watchdog", "").upper())
     data["active"] = is_active
     st_color = GREEN if "SUCCESS" in status.upper() else (RED if ("FAIL" in status.upper() or "STOPPED" in status.upper()) else (YELLOW if "RUNNING" in status.upper() else CYAN))
     print_kv("Build Status", status, st_color, width=16)
+    if active_jobs:
+        print(f"\n {BOLD}Active Jobs ({len(active_jobs)}):{NC}")
+        print_thin_divider()
+        for idx, job in enumerate(active_jobs, 1):
+            phase = str(job.get("phase") or "RUNNING")
+            ph_col = GREEN if phase == "BUILDING" else (YELLOW if "WAIT" in phase else CYAN)
+            loc = f"{job.get('disk')}@{job.get('mount_point')}" if job.get("disk") else ""
+            print(f"   {idx}) {BOLD}{job.get('label') or job.get('job_id')}{NC}  [{ph_col}{phase}{NC}]  {DIM}{loc}{NC}")
+        if soong_holder.get("label"):
+            print(f"   {DIM}Soong Lock: {soong_holder['label']}{NC}")
+        print_thin_divider()
     if data.get("target"):
         print_kv("Target Build", data["target"], BOLD, width=16)
     print_kv("Watchdog", data.get("watchdog", "INACTIVE"), GREEN if "BUSY" in data.get("watchdog", "") else YELLOW, width=16)
@@ -785,13 +825,40 @@ def submenu_stop_build(vm: dict) -> None:
     if not require_vm_running(vm, "stop build"):
         pause()
         return
+    jobs = list_active_jobs(vm)["jobs"]
+    if len(jobs) > 1:
+        print(f"{YELLOW}>>> {len(jobs)} active jobs running:{NC}\n")
+        for idx, job in enumerate(jobs, 1):
+            print(f"   {GREEN}{idx}){NC} {job.get('label') or job.get('job_id')} [{job.get('phase') or 'RUNNING'}] ({job.get('tmux_session')})")
+        print_menu_footer(extra_items=(("a", "Stop ALL jobs", RED),))
+        sel = read_input(f"\nSelect job to stop [1-{len(jobs)}, a=ALL, 0=abort, default: 0]: ").strip().lower() or "0"
+        if sel == "0":
+            print(">>> Aborted. Jobs continue running.")
+            pause()
+            return
+        if sel == "a":
+            if read_input("Confirm STOP ALL active jobs? [y/N]: ").strip().lower() in ("y", "yes"):
+                stop_active_build(vm, job_id="all")
+            pause()
+            return
+        if not sel.isdigit() or not (1 <= int(sel) <= len(jobs)):
+            print(f"{RED}Invalid choice.{NC}")
+            pause()
+            return
+        target_job = jobs[int(sel) - 1]
+        if read_input(f"Confirm STOP '{target_job.get('label') or target_job.get('job_id')}'? [y/N]: ").strip().lower() in ("y", "yes"):
+            stop_active_build(vm, job_id=str(target_job.get("job_id") or ""))
+        pause()
+        return
+
     print(f"{YELLOW}>>> Active build & compilation processes:{NC}")
     print("\n".join(get_running_build_processes(vm)) or "None (No active compiler processes).")
     if read_input("\nAre you sure you want to STOP and cancel the current build? [y/N, default: N, e=abort]: ").strip().lower() not in ("y", "yes"):
         print(">>> Aborted. Build continues running.")
         pause()
         return
-    if stop_active_build(vm):
+    target_id = str(jobs[0].get("job_id") or "") if len(jobs) == 1 and not jobs[0].get("legacy") else ""
+    if stop_active_build(vm, job_id=target_id):
         print(f"{GREEN}>>> Build has been terminated.{NC}")
     pause()
 

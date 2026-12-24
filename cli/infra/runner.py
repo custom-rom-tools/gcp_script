@@ -23,6 +23,7 @@ from cli.infra.disk import (
     format_disk_gcp,
     inspect_disks_on_vm,
     resolve_build_disk,
+    resolve_safe_mount_point,
 )
 from cli.infra.gcloud import REPO_ROOT
 from cli.infra.link import BUILD_RESULT_FILE, cache_upload_links, publish_upload_links, read_build_result
@@ -70,8 +71,16 @@ def _build_process_pattern() -> str:
     )
 
 
-def net_speed_setup_cmd() -> str:
+def _make_job_id(target_type: str, name: str, run_id: str) -> str:
+    t_slug = re.sub(r"[^a-z0-9]+", "-", (target_type or "job").lower()).strip("-")[:12] or "job"
+    n_slug = re.sub(r"[^a-z0-9]+", "-", (name or "").lower()).strip("-")[:16]
+    parts = [t_slug, *( [n_slug] if n_slug else [] ), (run_id or uuid4().hex)[:6]]
+    return "-".join(parts)
+
+
+def net_speed_setup_cmd(session_name: str = "rom-build") -> str:
     """Shell snippet installing vm_net_speed.sh V5 and tmux V26 styling on VM."""
+    q_sess = shlex.quote(session_name or "rom-build")
     net_b64 = base64.b64encode(_read_host_asset("vm_net_speed.sh").encode()).decode()
     tmux_b64 = base64.b64encode(_read_host_asset("tmux.conf").encode()).decode()
     return f"""if ! grep -q 'GCP-NET-SPEED-V5' /usr/local/bin/vm_net_speed.sh 2>/dev/null; then
@@ -97,13 +106,13 @@ if ! grep -q 'GCP-TMUX-STYLE-V26' /etc/tmux.conf 2>/dev/null; then
 fi
 tmux source-file /etc/tmux.conf 2>/dev/null || true
 for opt in "mouse on" "history-limit 20000" "status-interval 3" "status-style bg=colour235,fg=colour252" "status-left-length 95" "status-right-length 180"; do
-  tmux set-option -t rom-build $opt 2>/dev/null || true
+  tmux set-option -t {q_sess} $opt 2>/dev/null || true
 done
 tmux set-option -s escape-time 10 2>/dev/null || true
-tmux set-window-option -t rom-build window-status-current-format '' 2>/dev/null || true
-tmux set-window-option -t rom-build window-status-format '' 2>/dev/null || true
-tmux set-option -t rom-build status-left '#[bg=colour39,fg=colour232,bold] #{{?@build_icon,#{{@build_icon}},⚙}} #{{?@build_label,#{{@build_label}},BUILD}} #[bg=colour238,fg=colour255,bold] #{{?@build_detail,#{{@build_detail}},#W}} #{{?pane_in_mode,#[bg=colour214#,fg=colour232#,bold] ⏸ PAUSED (Enter/q=Live) ,}}#[bg=colour235] ' 2>/dev/null || true
-tmux set-option -t rom-build status-right '#[fg=colour245]Detach #[fg=colour82,bold]Ctrl+b d #[fg=colour242]| #(/usr/local/bin/vm_net_speed.sh --tmux) #[fg=colour242]| #[fg=colour117]#h #[fg=colour252]%I:%M %p %d-%b ' 2>/dev/null || true
+tmux set-window-option -t {q_sess} window-status-current-format '' 2>/dev/null || true
+tmux set-window-option -t {q_sess} window-status-format '' 2>/dev/null || true
+tmux set-option -t {q_sess} status-left '#[bg=colour39,fg=colour232,bold] #{{?@build_icon,#{{@build_icon}},⚙}} #{{?@build_label,#{{@build_label}},BUILD}} #[bg=colour238,fg=colour255,bold] #{{?@build_detail,#{{@build_detail}},#W}} #{{?pane_in_mode,#[bg=colour214#,fg=colour232#,bold] ⏸ PAUSED (Enter/q=Live) ,}}#[bg=colour235] ' 2>/dev/null || true
+tmux set-option -t {q_sess} status-right '#[fg=colour245]Detach #[fg=colour82,bold]Ctrl+b d #[fg=colour242]| #(/usr/local/bin/vm_net_speed.sh --tmux) #[fg=colour242]| #[fg=colour117]#h #[fg=colour252]%I:%M %p %d-%b ' 2>/dev/null || true
 """
 
 
@@ -112,8 +121,11 @@ def attach_tmux_session(
     on_complete: Callable[[], None] | None = None,
     *,
     op_label: str = "build",
+    session_name: str = "rom-build",
 ) -> int:
-    """Attach to live 'rom-build' tmux session, auto-reconnecting if SSH drops (e.g. Mac sleep)."""
+    """Attach to live build tmux session, auto-reconnecting if SSH drops (e.g. Mac sleep)."""
+    sess = (session_name or "rom-build").strip()
+    q_sess = shlex.quote(sess)
     op_lower = op_label.lower()
     op_cap = op_lower[:1].upper() + op_lower[1:]
 
@@ -126,10 +138,10 @@ def attach_tmux_session(
     poweroff_message = f"\n>>> {op_cap} session ended. Live session closed and VM '{vm.get('instance', '')}' is powering off."
     attach_cmd = (
         "stty -ixon -ixoff 2>/dev/null || true\n"
-        + net_speed_setup_cmd()
-        + "\nif tmux has-session -t rom-build 2>/dev/null; then "
-        "tmux attach-session -t rom-build; rc=$?; "
-        "if [ \"$rc\" -eq 0 ] && ! tmux has-session -t rom-build 2>/dev/null; then "
+        + net_speed_setup_cmd(sess)
+        + f"\nif tmux has-session -t {q_sess} 2>/dev/null; then "
+        f"tmux attach-session -t {q_sess}; rc=$?; "
+        f"if [ \"$rc\" -eq 0 ] && ! tmux has-session -t {q_sess} 2>/dev/null; then "
         "[ -f /run/gcp-build-poweroff ] && exit 43 || exit 42; "
         "fi; exit $rc; "
         "else [ -f /run/gcp-build-poweroff ] && exit 43; "
@@ -148,7 +160,7 @@ def attach_tmux_session(
         if rc == 43:
             return finish_session(poweroff_message)
         if rc == 42:
-            return finish_session(f">>> Live 'rom-build' tmux session has ended ({op_lower} finished or stopped).")
+            return finish_session(f">>> Live '{sess}' tmux session has ended ({op_lower} finished or stopped).")
 
         reset_ssh_control_sockets()
         if rc == 254 or is_mac_screen_locked():
@@ -169,7 +181,7 @@ def attach_tmux_session(
 
         status, payload = wait_for_ssh_reconnect(
             vm,
-            probe_cmd="tmux has-session -t rom-build 2>/dev/null && echo TMUX_ALIVE || ([ -f /run/gcp-build-poweroff ] && echo TMUX_POWEROFF || echo TMUX_GONE)",
+            probe_cmd=f"tmux has-session -t {q_sess} 2>/dev/null && echo TMUX_ALIVE || ([ -f /run/gcp-build-poweroff ] && echo TMUX_POWEROFF || echo TMUX_GONE)",
         )
         if status == "CANCELLED":
             print(f"\n>>> Reconnect cancelled. Your {op_lower} continues safely on the VM.", flush=True)
@@ -177,11 +189,11 @@ def attach_tmux_session(
         if status == "SHUTDOWN":
             return finish_session(f"\n>>> VM '{vm.get('instance', '')}' is now {payload} ({op_lower} finished/powered off).")
         if "TMUX_ALIVE" in payload:
-            print(">>> Reconnected! Re-attaching to live 'rom-build' session...\n", flush=True)
+            print(f">>> Reconnected! Re-attaching to live '{sess}' session...\n", flush=True)
             continue
         if "TMUX_POWEROFF" in payload:
             return finish_session(poweroff_message)
-        return finish_session(f">>> Live 'rom-build' tmux session already finished while disconnected.")
+        return finish_session(f">>> Live '{sess}' tmux session already finished while disconnected.")
 
 
 def check_build_slot(vm: dict) -> bool:
@@ -467,21 +479,38 @@ def _notify_target_desc_for_args(args: list[str]) -> str:
     return desc
 
 
-def _abort_launch_cmd(notify_target_desc: str) -> str:
+def _abort_launch_cmd(
+    notify_target_desc: str,
+    *,
+    job_id: str = "",
+    tmux_session: str = "rom-build",
+) -> str:
     """Stop a just-launched session while letting build.py finish its cancellation notification."""
+    q_sess = shlex.quote(tmux_session or "rom-build")
+    cancel_file = f"/run/gcp-build-cancel-{job_id}" if job_id else "/run/gcp-build-cancel-requested"
+    cancel_marker = f"/tmp/.gcp_cancel_notified_{job_id}" if job_id else "/tmp/.gcp_cancel_notified"
+    progress_file = f"/tmp/.gcp_notify_progress_{job_id}.json" if job_id else "/tmp/.gcp_notify_progress.json"
+    marker_file = f"/run/gcp-build-jobs/{job_id}.json" if job_id else ""
+    farm_dir = f"/tmp/gcp_farm_run_{job_id}" if job_id else ""
+    runner_file = f"/tmp/gcp_build_runner_{job_id}.sh" if job_id else ""
     return (
-        "had_active=0; [ -e /run/gcp-build-active ] && had_active=1; "
-        "sudo touch /run/gcp-build-cancel-requested 2>/dev/null || touch /run/gcp-build-cancel-requested 2>/dev/null || true; "
-        "tmux send-keys -t rom-build C-c 2>/dev/null || true; "
+        f"sudo touch {shlex.quote(cancel_file)} 2>/dev/null || touch {shlex.quote(cancel_file)} 2>/dev/null || true; "
+        f"tmux send-keys -t {q_sess} C-c 2>/dev/null || true; "
         "for _i in $(seq 1 15); do "
-        "[ -f /tmp/.gcp_cancel_notified ] && break; "
-        "tmux has-session -t rom-build 2>/dev/null || break; "
+        f"[ -f {shlex.quote(cancel_marker)} ] && break; "
+        f"tmux has-session -t {q_sess} 2>/dev/null || break; "
         "sleep 1; "
         "done; "
-        "tmux kill-session -t rom-build 2>/dev/null || true; "
+        f"tmux kill-session -t {q_sess} 2>/dev/null || true; "
+        + (f"sudo rm -f {shlex.quote(marker_file)} 2>/dev/null || true; " if marker_file else "")
+        + (f"sudo rm -rf {shlex.quote(farm_dir)} {shlex.quote(runner_file)} 2>/dev/null || true; " if farm_dir else "")
+        + "if [ -z \"$(ls -A /run/gcp-build-jobs/*.json 2>/dev/null)\" ]; then "
         "sudo rm -f /run/gcp-build-active /run/gcp-build-poweroff 2>/dev/null || true; "
         "date +%s | sudo tee /run/gcp-build-shutdown-pending >/dev/null 2>&1 || true; "
-        "if [ ! -f /tmp/.gcp_cancel_notified ] && { [ -f /tmp/.gcp_notify_progress.json ] || [ \"$had_active\" = \"1\" ]; }; then "
+        "fi; "
+        f"if [ ! -f {shlex.quote(cancel_marker)} ] && [ -f {shlex.quote(progress_file)} ]; then "
+        f"GCP_NOTIFY_PROGRESS_FILE={shlex.quote(progress_file)} "
+        f"GCP_CANCEL_NOTIFY_MARKER={shlex.quote(cancel_marker)} "
         f"GCP_BUILD_TARGET_DESC={shlex.quote(notify_target_desc)} "
         "PYTHONPATH=\"$HOME/.gcp_farm:$HOME/.gcp_farm/scripts:/tmp:/tmp/scripts\" timeout 25 python3 - <<'EOF_ABORT_NOTIFY' 2>/dev/null || true\n"
         "import os\n"
@@ -500,8 +529,11 @@ def _runner_script(command: str, branch: str, mount_point: str, variant: str,
                    target_label: str = "", detail_label: str = "", target_id: str = "", run_id: str = "",
                    log_subpath: str = "misc", target_disk: str = "",
                    *, is_reupload: bool = False, clean_workspace: bool = False,
-                   notify_target_desc: str = "") -> str:
-    net_setup = net_speed_setup_cmd()
+                   notify_target_desc: str = "", job_id: str = "", tmux_session: str = "rom-build",
+                   work_dir: str = "") -> str:
+    sess = tmux_session or "rom-build"
+    q_sess = shlex.quote(sess)
+    net_setup = net_speed_setup_cmd(sess)
     q_mp = shlex.quote(mount_point)
     q_target = shlex.quote(f"{mount_point}/.gcp_build_target")
     safe_log_sub = "/".join(p for p in log_subpath.strip("/").split("/") if p and p not in (".", "..")) or "misc"
@@ -512,13 +544,23 @@ def _runner_script(command: str, branch: str, mount_point: str, variant: str,
     marker = f"{target_id}|{target_label}" if target_id else (target_label or branch)
     op_lower = "re-upload" if is_reupload else "build"
     op_cap = "Re-upload" if is_reupload else "Build"
+    effective_job_id = job_id or f"job-{(run_id or 'legacy')[:8]}"
+    cancel_file = f"/run/gcp-build-cancel-{effective_job_id}"
+    job_file = f"/run/gcp-build-jobs/{effective_job_id}.json"
+    result_file = f"/tmp/gcp-build-result-{run_id}.json" if run_id else BUILD_RESULT_FILE
+    farm_run_dir = f"/tmp/gcp_farm_run_{effective_job_id}"
+    runner_self = f"/tmp/gcp_build_runner_{effective_job_id}.sh"
+    notify_prog = f"/tmp/.gcp_notify_progress_{effective_job_id}.json"
+    notify_queue = f"/tmp/.gcp_notify_batch_queue_{effective_job_id}.json"
+    cancel_marker = f"/tmp/.gcp_cancel_notified_{effective_job_id}"
 
     ccache_block = "" if is_reupload else """export CCACHE_MAXSIZE=15G
 readonly CCACHE_MAXSIZE 2>/dev/null || true
 ccache -M 15G >/dev/null 2>&1 || true
 ccache -o max_size=15G >/dev/null 2>&1 || true
 BOOT_AVAIL_MB=$(df -Pm / | awk 'NR==2{print $4}')
-if [ -n "$BOOT_AVAIL_MB" ] && [ "$BOOT_AVAIL_MB" -lt 3072 ] 2>/dev/null; then
+OTHER_JOBS=$(find /run/gcp-build-jobs -maxdepth 1 -name '*.json' ! -name "$(basename "$GCP_BUILD_JOB_FILE")" 2>/dev/null | wc -l)
+if [ -n "$BOOT_AVAIL_MB" ] && [ "$BOOT_AVAIL_MB" -lt 3072 ] 2>/dev/null && [ "${OTHER_JOBS:-0}" -eq 0 ]; then
     echo ">>> Boot disk only ${BOOT_AVAIL_MB}MB free: clearing ccache before build..."
     ccache -C >/dev/null 2>&1 || rm -rf "$HOME/.ccache"
 fi"""
@@ -543,6 +585,22 @@ fi"""
     fi
 done"""
 
+    job_meta_json = json.dumps({
+        "job_id": effective_job_id,
+        "run_id": run_id,
+        "tmux_session": sess,
+        "target_type": branch,
+        "label": target_label or detail_label or effective_job_id,
+        "device": device,
+        "disk": target_disk,
+        "mount_point": mount_point,
+        "work_dir": work_dir,
+        "log_dir": safe_log_sub,
+        "cancel_file": cancel_file,
+        "phase": "INITIALIZING",
+        "auto_shutdown": bool(auto_shutdown),
+    })
+
     return f"""#!/usr/bin/env bash
 export BUILD_VARIANT={shlex.quote(variant)}
 export DEFAULT_SF_UPLOAD={'true' if sf_upload else 'false'}
@@ -551,33 +609,65 @@ export DEFAULT_AUTO_SHUTDOWN=false
 export WRAPPER_SHUTDOWN={'true' if auto_shutdown else 'false'}
 export GCP_BUILD_CLEAN_WORKSPACE={'1' if (clean_workspace and not is_reupload) else '0'}
 export GCP_BUILD_DISK={shlex.quote(target_disk)}
+export GCP_BUILD_MOUNT_POINT={shlex.quote(mount_point)}
 export DEVICE={shlex.quote(device)}
-export PYTHONPATH="$HOME/.gcp_farm:$HOME/.gcp_farm/scripts:/tmp:/tmp/scripts:${{PYTHONPATH:-}}"
 export GCP_BUILD_RUN_ID={shlex.quote(run_id)}
+export GCP_BUILD_JOB_ID={shlex.quote(effective_job_id)}
+export GCP_BUILD_JOB_FILE={shlex.quote(job_file)}
+export GCP_BUILD_CANCEL_FILE={shlex.quote(cancel_file)}
+export GCP_BUILD_FARM_DIR={shlex.quote(farm_run_dir)}
 export GCP_BUILD_UPLOAD_LOG="/tmp/gcp-build-uploads-$GCP_BUILD_RUN_ID.log"
 export GCP_BUILD_UPLOAD_FAILURES="/tmp/gcp-build-upload-failures-$GCP_BUILD_RUN_ID.json"
+export GCP_BUILD_RESULT_FILE={shlex.quote(result_file)}
 export GCP_BUILD_LOG_DIR="{log_dir_expr}"
 export GCP_BUILD_LOG={q_log_expr}
 export GCP_BUILD_TARGET_DESC={shlex.quote(notify_target_desc)}
-export GCP_CANCEL_NOTIFY_MARKER="/tmp/.gcp_cancel_notified"
+export GCP_NOTIFY_PROGRESS_FILE={shlex.quote(notify_prog)}
+export GCP_NOTIFY_BATCH_QUEUE_FILE={shlex.quote(notify_queue)}
+export GCP_CANCEL_NOTIFY_MARKER={shlex.quote(cancel_marker)}
+export PYTHONPATH="$GCP_BUILD_FARM_DIR:$GCP_BUILD_FARM_DIR/scripts:$HOME/.gcp_farm:$HOME/.gcp_farm/scripts:${{PYTHONPATH:-}}"
 mkdir -p "$HOME/build" "$GCP_BUILD_LOG_DIR/archive"
 echo "$GCP_BUILD_LOG_DIR" > "$HOME/build/.active_dir"
+sudo mkdir -p /run/gcp-build-jobs 2>/dev/null || mkdir -p /run/gcp-build-jobs 2>/dev/null || true
+sudo chmod 0777 /run/gcp-build-jobs 2>/dev/null || true
+# Clear keep-online flag only when starting fresh with no other active jobs.
+if [ -z "$(ls -A /run/gcp-build-jobs/*.json 2>/dev/null)" ]; then
+    sudo rm -f /run/gcp-build-keep-online /run/gcp-build-cancel-requested 2>/dev/null || true
+fi
+sudo rm -f "$GCP_BUILD_CANCEL_FILE" 2>/dev/null || true
+python3 - "$GCP_BUILD_JOB_FILE" "$GCP_BUILD_LOG" {shlex.quote(f"{log_dir_expr}/build.status")} <<'EOF_REG_JOB' 2>/dev/null || true
+import json, os, sys, time
+from pathlib import Path
+data = json.loads({job_meta_json!r})
+data["pid"] = os.getpid()
+data["log_path"] = os.path.expandvars(sys.argv[2])
+data["status_file"] = os.path.expandvars(sys.argv[3])
+data["started_at"] = time.time()
+p = Path(sys.argv[1])
+tmp = p.with_name(p.name + ".tmp")
+tmp.write_text(json.dumps(data), encoding="utf-8")
+try:
+    os.chmod(tmp, 0o666)
+except OSError:
+    pass
+os.replace(tmp, p)
+EOF_REG_JOB
 # Keep the 15 most recent archived logs under ~/build so boot disk stays healthy.
 ls -t "$HOME"/build/*/*/archive/*.log "$HOME"/build/*/archive/*.log 2>/dev/null | tail -n +16 | xargs -r rm -f 2>/dev/null || true
-rm -f "$GCP_BUILD_UPLOAD_LOG" "$GCP_BUILD_UPLOAD_LOG.synced" "$GCP_BUILD_UPLOAD_FAILURES" {BUILD_RESULT_FILE}
-rm -f /tmp/.gcp_notify_progress.json /tmp/.gcp_notify_batch_queue.json "$GCP_CANCEL_NOTIFY_MARKER" 2>/dev/null || true
+rm -f "$GCP_BUILD_UPLOAD_LOG" "$GCP_BUILD_UPLOAD_LOG.synced" "$GCP_BUILD_UPLOAD_FAILURES" "$GCP_BUILD_RESULT_FILE"
+rm -f "$GCP_NOTIFY_PROGRESS_FILE" "$GCP_NOTIFY_BATCH_QUEUE_FILE" "$GCP_CANCEL_NOTIFY_MARKER" 2>/dev/null || true
 {net_setup}
 {ccache_block}
-tmux set-option -t rom-build @build_label {shlex.quote(build_label)} 2>/dev/null || true
-tmux set-option -t rom-build @build_detail {shlex.quote(detail_label)} 2>/dev/null || true
-tmux set-option -t rom-build @build_icon "⚙" 2>/dev/null || true
-tmux set-option -t rom-build status-left-length 95 2>/dev/null || true
-tmux set-window-option -t rom-build window-status-current-format "" 2>/dev/null || true
-tmux set-window-option -t rom-build window-status-format "" 2>/dev/null || true
-tmux set-option -t rom-build status-left "#[bg=colour39,fg=colour232,bold] ⚙ {build_label} #[bg=colour238,fg=colour255,bold] {detail_label} #{{?pane_in_mode,#[bg=colour214#,fg=colour232#,bold] ⏸ PAUSED (Enter/q=Live) ,}}#[bg=colour235] " 2>/dev/null || true
+tmux set-option -t {q_sess} @build_label {shlex.quote(build_label)} 2>/dev/null || true
+tmux set-option -t {q_sess} @build_detail {shlex.quote(detail_label)} 2>/dev/null || true
+tmux set-option -t {q_sess} @build_icon "⚙" 2>/dev/null || true
+tmux set-option -t {q_sess} status-left-length 95 2>/dev/null || true
+tmux set-window-option -t {q_sess} window-status-current-format "" 2>/dev/null || true
+tmux set-window-option -t {q_sess} window-status-format "" 2>/dev/null || true
+tmux set-option -t {q_sess} status-left "#[bg=colour39,fg=colour232,bold] ⚙ {build_label} #[bg=colour238,fg=colour255,bold] {detail_label} #{{?pane_in_mode,#[bg=colour214#,fg=colour232#,bold] ⏸ PAUSED (Enter/q=Live) ,}}#[bg=colour235] " 2>/dev/null || true
 tmux rename-window {shlex.quote(win_label)} 2>/dev/null || true
 sudo touch /run/gcp-build-active 2>/dev/null || true
-sudo rm -f /run/gcp-build-shutdown-pending /run/gcp-build-poweroff /run/gcp-build-cancel-requested 2>/dev/null || true
+sudo rm -f /run/gcp-build-shutdown-pending /run/gcp-build-poweroff 2>/dev/null || true
 sudo mkdir -p {q_mp}
 sudo chown $(id -u):$(id -g) {q_mp} 2>/dev/null || true
 {clean_block}
@@ -585,7 +675,9 @@ echo {q_mp} | sudo tee {q_mp}/.last_mount >/dev/null 2>&1 || true
 {target_marker_block}
 for _b in recovery kernel linux port_rom; do
     if [ {shlex.quote(branch)} = "$_b" ] && [ {q_mp} != "/mnt/$_b" ]; then
-        sudo mkdir -p {q_mp}/$_b && sudo ln -sfn {q_mp}/$_b "/mnt/$_b"
+        if ! mountpoint -q "/mnt/$_b" 2>/dev/null && {{ [ ! -e "/mnt/$_b" ] || [ -L "/mnt/$_b" ]; }}; then
+            sudo mkdir -p {q_mp}/$_b && sudo ln -sfn {q_mp}/$_b "/mnt/$_b"
+        fi
     fi
 done
 echo "BUILD_STATUS: RUNNING ($BUILD_VARIANT) - $(date)" > {q_status_expr}
@@ -597,14 +689,14 @@ stty -ixon -ixoff 2>/dev/null || true
 stty stop undef 2>/dev/null || true
 stty start undef 2>/dev/null || true
 
-BUILD_SCRIPT_TMP="/tmp/gcp_build_script.py"
+BUILD_SCRIPT_TMP="$GCP_BUILD_FARM_DIR/scripts/build.py"
 if [ -s ~/.gcp_farm/scripts/build.py ]; then
-    cp ~/.gcp_farm/scripts/build.py "$BUILD_SCRIPT_TMP"
-    mkdir -p /tmp/configs /tmp/scripts /tmp/patches /tmp/shared
-    cp -r ~/.gcp_farm/configs/* /tmp/configs/ 2>/dev/null || true
-    cp -r ~/.gcp_farm/scripts/* /tmp/scripts/ 2>/dev/null || true
-    cp -r ~/.gcp_farm/patches/* /tmp/patches/ 2>/dev/null || true
-    cp -r ~/.gcp_farm/shared/* /tmp/shared/ 2>/dev/null || true
+    rm -rf "$GCP_BUILD_FARM_DIR"
+    mkdir -p "$GCP_BUILD_FARM_DIR/configs" "$GCP_BUILD_FARM_DIR/scripts" "$GCP_BUILD_FARM_DIR/patches" "$GCP_BUILD_FARM_DIR/shared"
+    cp -r ~/.gcp_farm/configs/* "$GCP_BUILD_FARM_DIR/configs/" 2>/dev/null || true
+    cp -r ~/.gcp_farm/scripts/* "$GCP_BUILD_FARM_DIR/scripts/" 2>/dev/null || true
+    cp -r ~/.gcp_farm/patches/* "$GCP_BUILD_FARM_DIR/patches/" 2>/dev/null || true
+    cp -r ~/.gcp_farm/shared/* "$GCP_BUILD_FARM_DIR/shared/" 2>/dev/null || true
     BUILD_EXIT=0
 else
     echo ">>> [ERROR] Remote build engine ~/.gcp_farm/scripts/build.py is missing" | tee {q_log_expr}
@@ -625,13 +717,13 @@ if [ "$BUILD_EXIT" -eq 0 ]; then
         BUILD_EXIT=$?
     fi
     if [ -s {q_log_expr} ]; then
-        PYTHONPATH="$HOME/.gcp_farm:/tmp" python3 -m shared.log_clean --in-place {q_log_expr} 2>/dev/null || true
+        PYTHONPATH="$GCP_BUILD_FARM_DIR:$HOME/.gcp_farm" python3 -m shared.log_clean --in-place {q_log_expr} 2>/dev/null || true
     fi
 fi
 
-if [ "$BUILD_EXIT" -eq 130 ] || [ "$BUILD_EXIT" -eq 143 ] || [ -e /run/gcp-build-cancel-requested ]; then
+if [ "$BUILD_EXIT" -eq 130 ] || [ "$BUILD_EXIT" -eq 143 ] || [ -e "$GCP_BUILD_CANCEL_FILE" ] || [ -e /run/gcp-build-cancel-requested ]; then
     if [ ! -f "$GCP_CANCEL_NOTIFY_MARKER" ]; then
-        PYTHONPATH="$HOME/.gcp_farm:$HOME/.gcp_farm/scripts:/tmp:/tmp/scripts" timeout 25 python3 - <<'EOF_CANCEL_NOTIFY' 2>/dev/null || true
+        PYTHONPATH="$GCP_BUILD_FARM_DIR:$GCP_BUILD_FARM_DIR/scripts:$HOME/.gcp_farm:$HOME/.gcp_farm/scripts" timeout 25 python3 - <<'EOF_CANCEL_NOTIFY' 2>/dev/null || true
 import os
 from shared.notify import load_tg_progress_state, notify_build_result
 state = load_tg_progress_state()
@@ -639,24 +731,24 @@ target_desc = state.get("target_desc") or os.environ.get("GCP_BUILD_TARGET_DESC"
 notify_build_result([], [], cancelled=True, target_desc=target_desc)
 EOF_CANCEL_NOTIFY
     fi
-    tmux set-option -t rom-build @build_icon "⏹" 2>/dev/null || true
-    tmux set-option -t rom-build status-left "#[bg=colour214,fg=colour232,bold] ⏹ {build_label} #[bg=colour238,fg=colour255,bold] {detail_label} #{{?pane_in_mode,#[bg=colour214#,fg=colour232#,bold] ⏸ PAUSED (Enter/q=Live) ,}}#[bg=colour235] " 2>/dev/null || true
+    tmux set-option -t {q_sess} @build_icon "⏹" 2>/dev/null || true
+    tmux set-option -t {q_sess} status-left "#[bg=colour214,fg=colour232,bold] ⏹ {build_label} #[bg=colour238,fg=colour255,bold] {detail_label} #{{?pane_in_mode,#[bg=colour214#,fg=colour232#,bold] ⏸ PAUSED (Enter/q=Live) ,}}#[bg=colour235] " 2>/dev/null || true
     GCP_META_STATUS="CANCELLED ($BUILD_VARIANT) - $(date '+%Y-%m-%d %I:%M:%S %p %Z')"
     echo "BUILD_STATUS: $GCP_META_STATUS" > {q_status_expr}
     echo -e '\\n\\033[1;33m============================================================\\033[0m'
     echo -e '\\033[1;33m [CANCELLED] {op_cap} was stopped before completion.\\033[0m'
     echo -e '\\033[1;33m============================================================\\033[0m'
 elif [ "$BUILD_EXIT" -eq 0 ]; then
-    tmux set-option -t rom-build @build_icon "✓" 2>/dev/null || true
-    tmux set-option -t rom-build status-left "#[bg=colour82,fg=colour232,bold] ✓ {build_label} #[bg=colour238,fg=colour255,bold] {detail_label} #{{?pane_in_mode,#[bg=colour214#,fg=colour232#,bold] ⏸ PAUSED (Enter/q=Live) ,}}#[bg=colour235] " 2>/dev/null || true
+    tmux set-option -t {q_sess} @build_icon "✓" 2>/dev/null || true
+    tmux set-option -t {q_sess} status-left "#[bg=colour82,fg=colour232,bold] ✓ {build_label} #[bg=colour238,fg=colour255,bold] {detail_label} #{{?pane_in_mode,#[bg=colour214#,fg=colour232#,bold] ⏸ PAUSED (Enter/q=Live) ,}}#[bg=colour235] " 2>/dev/null || true
     GCP_META_STATUS="SUCCESS ($BUILD_VARIANT) - $(date '+%Y-%m-%d %I:%M:%S %p %Z')"
     echo "BUILD_STATUS: $GCP_META_STATUS" > {q_status_expr}
     echo -e '\\n\\033[1;32m============================================================\\033[0m'
     echo -e '\\033[1;32m [SUCCESS] {op_cap} completed successfully!\\033[0m'
     echo -e '\\033[1;32m============================================================\\033[0m'
 else
-    tmux set-option -t rom-build @build_icon "✗" 2>/dev/null || true
-    tmux set-option -t rom-build status-left "#[bg=colour196,fg=colour255,bold] ✗ {build_label} #[bg=colour238,fg=colour255,bold] {detail_label} #{{?pane_in_mode,#[bg=colour214#,fg=colour232#,bold] ⏸ PAUSED (Enter/q=Live) ,}}#[bg=colour235] " 2>/dev/null || true
+    tmux set-option -t {q_sess} @build_icon "✗" 2>/dev/null || true
+    tmux set-option -t {q_sess} status-left "#[bg=colour196,fg=colour255,bold] ✗ {build_label} #[bg=colour238,fg=colour255,bold] {detail_label} #{{?pane_in_mode,#[bg=colour214#,fg=colour232#,bold] ⏸ PAUSED (Enter/q=Live) ,}}#[bg=colour235] " 2>/dev/null || true
     GCP_META_STATUS="FAILED (Exit Code $BUILD_EXIT) - $(date '+%Y-%m-%d %I:%M:%S %p %Z')"
     echo "BUILD_STATUS: $GCP_META_STATUS" > {q_status_expr}
     FAIL_LOG="$GCP_BUILD_LOG_DIR/archive/build_failed_$(date +%Y%m%d_%H%M%S).log"
@@ -676,7 +768,6 @@ GCP_LINKS_PENDING=false
 BUILD_EXIT="$BUILD_EXIT" GCP_META_STATUS="$GCP_META_STATUS" python3 - <<'EOF_META' 2>/dev/null || GCP_LINKS_PENDING=true
 import json
 import os
-from collections import deque
 from pathlib import Path
 from uploader.metadata import _update_gcp_metadata_build_status
 
@@ -698,19 +789,28 @@ if os.environ["BUILD_EXIT"] != "0":
     except OSError:
         pass
 result["cloud_synced"] = _update_gcp_metadata_build_status(status, root_err, result=result)
-path = Path("{BUILD_RESULT_FILE}")
-try:
-    temporary = path.with_suffix(".tmp")
-    temporary.write_text(json.dumps(result), encoding="utf-8")
-    temporary.replace(path)
-except OSError:
-    pass
+for target_path in (Path(os.environ["GCP_BUILD_RESULT_FILE"]), Path("{BUILD_RESULT_FILE}")):
+    try:
+        temporary = target_path.with_suffix(".tmp")
+        temporary.write_text(json.dumps(result), encoding="utf-8")
+        temporary.replace(target_path)
+    except OSError:
+        pass
 if links and not result["cloud_synced"]:
     print(">>> [WARN] The VM could not sync its upload links. The launcher can retry using its Google Cloud account.")
     raise SystemExit(1)
 EOF_META
 
-sudo rm -f /run/gcp-build-active 2>/dev/null || true
+if [ "$BUILD_EXIT" -eq 0 ]; then
+    _BUILD_STATE="succeeded"
+elif [ "$BUILD_EXIT" -eq 130 ] || [ "$BUILD_EXIT" -eq 143 ] || [ -e "$GCP_BUILD_CANCEL_FILE" ] || [ -e /run/gcp-build-cancel-requested ]; then
+    _BUILD_STATE="cancelled"
+else
+    _BUILD_STATE="failed"
+fi
+
+sudo rm -f "$GCP_BUILD_JOB_FILE" "$GCP_BUILD_CANCEL_FILE" 2>/dev/null || rm -f "$GCP_BUILD_JOB_FILE" "$GCP_BUILD_CANCEL_FILE" 2>/dev/null || true
+rm -rf "$GCP_BUILD_FARM_DIR" 2>/dev/null || true
 
 _vm_notify() {{
     PYTHONPATH="$HOME/.gcp_farm:$HOME/.gcp_farm/scripts:/tmp:/tmp/scripts" timeout 15 python3 - "$1" "$2" <<'EOF_VM_NOTIFY' 2>/dev/null || true
@@ -720,15 +820,18 @@ notify_vm_status(sys.argv[1], reason=sys.argv[2])
 EOF_VM_NOTIFY
 }}
 
-if [ "$BUILD_EXIT" -eq 0 ]; then
-    _BUILD_STATE="succeeded"
-elif [ "$BUILD_EXIT" -eq 130 ] || [ "$BUILD_EXIT" -eq 143 ] || [ -e /run/gcp-build-cancel-requested ]; then
-    _BUILD_STATE="cancelled"
-else
-    _BUILD_STATE="failed"
+if [ "$_BUILD_STATE" != 'succeeded' ] || [ "$WRAPPER_SHUTDOWN" != 'true' ]; then
+    sudo touch /run/gcp-build-keep-online 2>/dev/null || true
 fi
 
-if [ "$_BUILD_STATE" = 'succeeded' ] && [ "$WRAPPER_SHUTDOWN" = 'true' ]; then
+REMAINING_JOBS=$(find /run/gcp-build-jobs -maxdepth 1 -name '*.json' 2>/dev/null | wc -l)
+if [ "${{REMAINING_JOBS:-0}}" -eq 0 ]; then
+    sudo rm -f /run/gcp-build-active 2>/dev/null || true
+fi
+
+if [ "${{REMAINING_JOBS:-0}}" -gt 0 ]; then
+    echo -e "\\n\\033[1;36m>>> Other active job(s) still running ($REMAINING_JOBS); skipping VM auto-shutdown.\\033[0m"
+elif [ "$_BUILD_STATE" = 'succeeded' ] && [ "$WRAPPER_SHUTDOWN" = 'true' ] && [ ! -e /run/gcp-build-keep-online ]; then
     sudo rm -f /run/gcp-build-shutdown-pending 2>/dev/null || true
     while IFS= read -r -t 0; do
         IFS= read -r -n 1 -s -t 0.02 _ || break
@@ -771,12 +874,15 @@ else
     elif [ "$_BUILD_STATE" = 'cancelled' ]; then
         _vm_notify ONLINE "{op_cap} cancelled. Keeping VM online for inspection; will auto-shutdown after 30 minutes of idle."
         echo -e '\\n\\033[1;33m>>> {op_cap} cancelled. Keeping VM online for inspection (powers off after 30 minutes of idle).\\033[0m'
+    elif [ -e /run/gcp-build-keep-online ]; then
+        _vm_notify ONLINE "A parallel job requested keep-online, failed, or was cancelled. Keeping VM online (30-min idle watchdog active)."
+        echo -e '\\n\\033[1;33m>>> Keeping VM online because an earlier parallel job had auto-shutdown disabled, failed, or was cancelled (30-min idle watchdog active).\\033[0m'
     else
         _vm_notify ONLINE "Auto-shutdown disabled for this {op_lower}. VM stays online and powers off after 30 minutes of idle."
         echo -e '\\033[1;36m>>> VM will remain alive and automatically power off after 30 minutes of idle.\\033[0m'
     fi
 fi
-rm -f "$GCP_BUILD_UPLOAD_LOG" "$GCP_BUILD_UPLOAD_LOG.synced" "$GCP_BUILD_UPLOAD_FAILURES"
+rm -f "$GCP_BUILD_UPLOAD_LOG" "$GCP_BUILD_UPLOAD_LOG.synced" "$GCP_BUILD_UPLOAD_FAILURES" {shlex.quote(runner_self)}
 
 echo -e '\\n\\033[1;36m============================================================\\033[0m'
 echo -e "\\033[1;36m {op_cap} session finished (Exit code: $BUILD_EXIT). Closing tmux session...\\033[0m"
@@ -1573,11 +1679,15 @@ def dispatch_build(
 ) -> bool:
     """Deploy and launch a build pipeline inside the remote tmux session."""
     target_type = (target_type or "rom").lower()
-    if not check_build_slot(vm):
-        return False
-
     is_reupload = bool(reupload_path)
     source_name = (name or "").strip()
+
+    from cli.infra.monitor import list_active_jobs
+
+    active_jobs = list_active_jobs(vm)["jobs"] if get_vm_state(vm)[0] == "RUNNING" else []
+    if is_reupload and active_jobs:
+        print(">>> [ERROR] Active build job(s) are running; wait for them to finish before starting a re-upload.")
+        return False
 
     # Re-upload mode: skip builder spec resolution, use inline spec
     if is_reupload:
@@ -1668,11 +1778,56 @@ def dispatch_build(
             return False
 
     if full_format_disk and not is_reupload:
+        busy_on_disk = next((j for j in active_jobs if j.get("disk") == target_disk), None)
+        if busy_on_disk:
+            print(
+                f">>> [ERROR] Cannot format '{target_disk}': active job "
+                f"'{busy_on_disk.get('label') or busy_on_disk.get('job_id')}' is using it."
+            )
+            return False
         if not format_disk_gcp(vm, target_disk):
             print(f">>> Error: Could not format '{target_disk}'.")
             return False
 
-    if not ensure_running(vm, target_disk, mount_point):
+    if not is_reupload:
+        mount_point = resolve_safe_mount_point(vm, target_disk, mount_point, active_jobs=active_jobs)
+        wf = _target_work_folder(target_type, name, str(version))
+        effective_work_dir = f"{mount_point.rstrip('/')}/{wf}" if wf else mount_point.rstrip("/")
+        collision = next(
+            (
+                j for j in active_jobs
+                if str(j.get("work_dir") or "").rstrip("/") == effective_work_dir.rstrip("/")
+                and effective_work_dir
+            ),
+            None,
+        )
+        if collision:
+            print("=" * 65)
+            print("                 WORKSPACE ALREADY IN USE")
+            print("=" * 65)
+            print(f" [ERROR] Workspace '{effective_work_dir}' is already active:")
+            print(f" Job     : {collision.get('label') or collision.get('job_id')} [{collision.get('phase') or 'RUNNING'}]")
+            print(f" Session : {collision.get('tmux_session')}")
+            print(" Tip     : Pick a different ROM/recovery/kernel or wait for this job to finish.")
+            print("=" * 65)
+            return False
+        same_disk = next((j for j in active_jobs if j.get("disk") == target_disk), None)
+        if same_disk:
+            print(
+                f">>> [WARN] Disk '{target_disk}' is already used by '{same_disk.get('label') or same_disk.get('job_id')}'. "
+                "Continuing because workspace paths differ — watch disk space & I/O."
+            )
+        elif active_jobs:
+            mode_note = (
+                "Kernel will sync & compile in parallel (gentle priority when Soong is busy)."
+                if target_type == "kernel"
+                else "Sources will sync in parallel; Soong compilation will wait for the active build lock."
+            )
+            print(f">>> [PARALLEL] {len(active_jobs)} active job(s) already running. {mode_note}")
+    else:
+        effective_work_dir = ""
+
+    if not ensure_running(vm, target_disk, mount_point, active_jobs=active_jobs):
         print(">>> Error: Could not prepare the VM or build disk.")
         return False
 
@@ -1718,6 +1873,9 @@ def dispatch_build(
 
     log_subpath = _build_log_subpath(target_type, name, str(version), is_reupload=is_reupload)
     run_id = uuid4().hex
+    job_id = _make_job_id(target_type, name or device, run_id)
+    tmux_session = f"build-{job_id}"
+    runner_path = f"/tmp/gcp_build_runner_{job_id}.sh"
     notify_target_desc = _notify_target_desc_for_args(args)
     runner = _runner_script(
         command=" ".join(shlex.quote(a) for a in args), branch=branch, mount_point=mount_point,
@@ -1728,41 +1886,38 @@ def dispatch_build(
         log_subpath=log_subpath, target_disk=target_disk,
         is_reupload=is_reupload, clean_workspace=clean_workspace,
         notify_target_desc=notify_target_desc,
+        job_id=job_id, tmux_session=tmux_session, work_dir=effective_work_dir,
     )
     runner_b64 = base64.b64encode(runner.encode()).decode()
 
     start_desc = f"re-upload ({name})" if is_reupload else f"{build_label} ({name})"
-    print(f"\n>>> Starting {start_desc} in tmux session 'rom-build' on VM...")
+    print(f"\n>>> Starting {start_desc} in tmux session '{tmux_session}' on VM...")
     print("Tip: Detach anytime with Ctrl+B then D.\n")
 
     launch_cmd = (
-        "if [ -e /run/gcp-build-active ] || pgrep -x soong_ui >/dev/null 2>&1 || "
-        "pgrep -x ninja >/dev/null 2>&1 || pgrep -x ckati >/dev/null 2>&1 || "
-        "pgrep -f '^bash /tmp/gcp_build_(runner|script)[.]sh$' >/dev/null 2>&1; then "
-        "echo 'An Android build became active before launch; refusing to replace it.' >&2; exit 1; fi; "
-        f"printf '%s' '{runner_b64}' | base64 -d > /tmp/gcp_build_runner.sh && "
-        "chmod +x /tmp/gcp_build_runner.sh && "
-        "{ tmux kill-session -t rom-build 2>/dev/null || true; } && "
-        "tmux new-session -d -s rom-build 'bash /tmp/gcp_build_runner.sh'"
+        f"printf '%s' '{runner_b64}' | base64 -d > {shlex.quote(runner_path)} && "
+        f"chmod +x {shlex.quote(runner_path)} && "
+        f"{{ tmux kill-session -t {shlex.quote(tmux_session)} 2>/dev/null || true; }} && "
+        f"tmux new-session -d -s {shlex.quote(tmux_session)} {shlex.quote(f'bash {runner_path}')}"
     )
     try:
         res = vm_exec(vm, launch_cmd, check=False, timeout=90)
     except KeyboardInterrupt:
         print(
-            "\n>>> [CANCELLED] Launch interrupted before handoff — cancelling remote 'rom-build' session...",
+            f"\n>>> [CANCELLED] Launch interrupted before handoff — cancelling remote '{tmux_session}' session...",
             flush=True,
         )
         cancelled_cleanly = False
         try:
             from cli.infra.monitor import stop_active_build
 
-            cancelled_cleanly = stop_active_build(vm)
+            cancelled_cleanly = stop_active_build(vm, job_id=job_id)
         except Exception as exc:
             print(f">>> [WARN] Graceful cancel failed: {exc}", flush=True)
         if cancelled_cleanly:
             print(">>> Remote launch cancelled cleanly.", flush=True)
             return False
-        abort_cmd = _abort_launch_cmd(notify_target_desc)
+        abort_cmd = _abort_launch_cmd(notify_target_desc, job_id=job_id, tmux_session=tmux_session)
         try:
             vm_exec(vm, abort_cmd, check=False, timeout=60)
             print(">>> Remote launch aborted cleanly.", flush=True)
@@ -1848,12 +2003,13 @@ def dispatch_build(
                 print(">>> Google Cloud sync failed. These links are available from this Mac's upload history.")
 
         threading.Thread(target=_capture_build_result, name="build-result", daemon=True).start()
-        print(f"\nConnecting to live {'re-upload' if is_reupload else 'build'} session in tmux... (Detach: Ctrl+B then D)\n")
+        print(f"\nConnecting to live {'re-upload' if is_reupload else 'build'} session '{tmux_session}' in tmux... (Detach: Ctrl+B then D)\n")
         try:
             attach_tmux_session(
                 vm,
                 on_complete=_show_build_links if auto_shutdown else None,
                 op_label="re-upload" if is_reupload else "build",
+                session_name=tmux_session,
             )
         finally:
             stop_watcher.set()

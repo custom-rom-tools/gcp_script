@@ -43,6 +43,7 @@ from builders.common import (
     load_env,
     upload_artifacts,
 )  # noqa: E402
+from builders.locks import is_job_cancelled, request_job_cancel  # noqa: E402
 from shared.notify import (  # noqa: E402
     BuildProgressReporter,
     clear_batch_queue_state,
@@ -151,7 +152,7 @@ def maybe_shutdown(
     # after metadata & upload logs finish and the 10-second cancel window expires.
     if "WRAPPER_SHUTDOWN" in os.environ:
         return
-    is_cancelled = cancelled or Path("/run/gcp-build-cancel-requested").exists()
+    is_cancelled = cancelled or is_job_cancelled()
     if is_cancelled or failures:
         _mark_idle_shutdown_pending()
         state = "cancelled" if is_cancelled else "finished with failures"
@@ -317,15 +318,7 @@ def _handle_build_cancel(
     tracked_tg: dict[str, int] | None = None,
 ) -> int:
     print(f"\n>>> [CANCELLED] {message}", flush=True)
-    subprocess.run(
-        [
-            "bash",
-            "-c",
-            "sudo touch /run/gcp-build-cancel-requested 2>/dev/null "
-            "|| touch /run/gcp-build-cancel-requested 2>/dev/null || true",
-        ],
-        check=False,
-    )
+    request_job_cancel()
     elapsed = time.monotonic() - start_ts
     is_reupload = bool(getattr(args, "reupload", None))
     if not args.dry_run:
@@ -489,7 +482,7 @@ def main(argv: list[str] | None = None) -> int:
         reporter.stop()
         tracked_tg = reporter.tracked_tg_ids
 
-        if Path("/run/gcp-build-cancel-requested").exists():
+        if is_job_cancelled():
             return _handle_build_cancel(
                 args,
                 target_desc,

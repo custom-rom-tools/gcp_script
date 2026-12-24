@@ -55,9 +55,22 @@ terminal_activity() {
 }
 
 is_busy() {
+    # Check per-job runtime markers (covers jobs syncing or queued on the Soong lock).
+    if [ -d /run/gcp-build-jobs ]; then
+        local jf j_tmux
+        for jf in /run/gcp-build-jobs/*.json; do
+            [ -f "$jf" ] || continue
+            j_tmux=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("tmux_session",""))' "$jf" 2>/dev/null || true)
+            if [ -n "$j_tmux" ] && tmux has-session -t "$j_tmux" 2>/dev/null; then
+                echo "BUILD_JOB_ACTIVE ($j_tmux)"
+                return 0
+            fi
+        done
+    fi
+
     # The runner clears this marker before it offers an interactive prompt.
     if [ -e /run/gcp-build-active ] &&
-        pgrep -f '^([^[:space:]]*/)?(bash|sh)[[:space:]]+/tmp/gcp_build_runner[.]sh([[:space:]]|$)' >/dev/null; then
+        pgrep -f '^([^[:space:]]*/)?(bash|sh)[[:space:]]+/tmp/gcp_build_runner([_][^[:space:]]+)?[.]sh([[:space:]]|$)' >/dev/null; then
         echo "BUILD_RUNNER_ACTIVE"
         return 0
     fi

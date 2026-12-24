@@ -23,6 +23,8 @@ from builders.common import (
     sync_sources,
     upload_artifacts,
 )
+from builders.locks import soong_build_lock
+from shared.config import rebase_work_dir
 from uploader.metadata import detect_recovery_version
 
 
@@ -172,7 +174,7 @@ def build_recovery_flavor(
     batch_offset: int = 0,
     batch_total: int = 1,
 ) -> tuple[list[str], list[str]]:
-    work_dir = Path(rec_cfg["work_dir"])
+    work_dir = rebase_work_dir(rec_cfg["work_dir"], rec_cfg["disk_mount"])
     work_dir.mkdir(parents=True, exist_ok=True)
     os.chdir(work_dir)
 
@@ -232,8 +234,9 @@ def build_recovery_flavor(
                                 stale.unlink()
 
                 lunch_targets = recovery_lunch_targets(rec_cfg, device, variant)
-                announce_stage("compile", f"Compile Recovery ({device})")
-                _compile_recovery(work_dir, rec_cfg, device, build_target, lunch_targets)
+                with soong_build_lock(f"{rec_name} ({device})", work_dir):
+                    announce_stage("compile", f"Compile Recovery ({device})")
+                    _compile_recovery(work_dir, rec_cfg, device, build_target, lunch_targets)
 
                 if not _recovery_outputs(out_dir, rec_cfg):
                     raise RuntimeError("no valid recovery image/zip was produced")
@@ -282,7 +285,7 @@ def run_cli(args, sf_upload: bool, gofile_upload: bool) -> tuple[list[str], list
             banner(f"=== [DRY-RUN] Recovery Configuration Valid: {cfg['name']} ===")
             print(f" Devices : {devices}")
             print(f" Variant : {variant}")
-            print(f" Work Dir: {cfg['work_dir']}")
+            print(f" Work Dir: {rebase_work_dir(cfg['work_dir'], cfg['disk_mount'])}")
             print(f" Base    : {cfg['base_manifest_url']} [{cfg['base_manifest_branch']}]")
             for device in devices:
                 print(f"  - {device}: {', '.join(recovery_lunch_targets(cfg, device, variant))}")

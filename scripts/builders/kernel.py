@@ -10,8 +10,9 @@ import subprocess
 import time
 from pathlib import Path
 
-from shared.config import resolve_kernel_flavors
+from shared.config import rebase_work_dir, resolve_kernel_flavors
 from builders.common import announce_batch_start, announce_stage, banner, build_disk_banner_line, build_target_session, invoke_helper, run_command, shell_join, upload_artifacts
+from builders.locks import kernel_parallel_budget
 
 def _sync_git_repo(
     repo_dir: Path,
@@ -224,7 +225,9 @@ def build_standalone_kernel(
     kout_dir.mkdir(parents=True, exist_ok=True)
     zips_dir.mkdir(parents=True, exist_ok=True)
 
-    nproc = os.cpu_count() or 16
+    nproc, prio_prefix = kernel_parallel_budget()
+    if prio_prefix:
+        print(f">>> [PARALLEL] Soong build active; running kernel compile in gentle lane (-j{nproc}, nice/ionice).", flush=True)
     cc_cmd = "ccache clang" if shutil.which("ccache") else "clang"
     build_env = {
         "PATH": f"{clang_dir / 'bin'}:{gcc_dir / 'bin'}:{os.environ.get('PATH', '')}",
@@ -246,7 +249,7 @@ def build_standalone_kernel(
     )
 
     compile_cmd = (
-        f"make -j{nproc} {make_common} CC={shlex.quote(cc_cmd)} "
+        f"{prio_prefix}make -j{nproc} {make_common} CC={shlex.quote(cc_cmd)} "
         "LD=ld.lld AR=llvm-ar NM=llvm-nm OBJCOPY=llvm-objcopy "
         "OBJDUMP=llvm-objdump STRIP=llvm-strip "
         "CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu-"
@@ -365,14 +368,14 @@ def run_cli(args, sf_upload: bool, gofile_upload: bool) -> tuple[list[str], list
         print(f" Kernel    : {kern_cfg['kernel_repo_url']}")
         print(f" Defconfig : {kern_cfg['defconfig']}")
         print(f" Devices   : {devices}")
-        print(f" Work Dir  : {ver_cfg['work_dir']}")
+        print(f" Work Dir  : {rebase_work_dir(ver_cfg['work_dir'], kern_cfg['disk_mount'])}")
         for f_key, f_cfg in flavors:
             print(f"  * Flavor [{f_key}]: {f_cfg['name']} | branch={f_cfg['kernel_branch']} | zip={kern_cfg['zip_prefix']}-<kernelver>-{f_cfg['zip_flavor']}-A{version}-*.zip")
         for device in devices:
             print(f"  - Upload {device} -> {device.upper()}/{ver_cfg['upload_subdir']}")
         return successes, failures, True
 
-    work_dir = Path(ver_cfg["work_dir"])
+    work_dir = rebase_work_dir(ver_cfg["work_dir"], kern_cfg["disk_mount"])
     batch_items = [f"{f_cfg['name']} (A{version}) • {d}" for _, f_cfg in flavors for d in devices]
     batch_total = len(batch_items)
     if batch_total > 1:

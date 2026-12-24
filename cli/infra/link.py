@@ -107,7 +107,13 @@ def read_build_result(vm: dict, run_id: str, *, cloud: bool = False) -> dict | N
     if cloud:
         return _parse_build_result(_metadata_state(vm).get("last-build-result", ""), run_id)
     try:
-        res = vm_exec(vm, f"cat {BUILD_RESULT_FILE} 2>/dev/null", check=False, timeout=3)
+        per_run = f"/tmp/gcp-build-result-{run_id}.json" if run_id else BUILD_RESULT_FILE
+        res = vm_exec(
+            vm,
+            f"if [ -f {shlex.quote(per_run)} ]; then cat {shlex.quote(per_run)}; else cat {BUILD_RESULT_FILE} 2>/dev/null; fi",
+            check=False,
+            timeout=3,
+        )
         return _parse_build_result(res.stdout, run_id) if res.returncode == 0 else None
     except OSError:
         return None

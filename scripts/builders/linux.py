@@ -25,6 +25,8 @@ from builders.common import (
     sync_sources,
     upload_artifacts,
 )
+from builders.locks import soong_build_lock
+from shared.config import rebase_work_dir
 
 LINUX_IMAGES = (
     "boot.img",
@@ -129,28 +131,30 @@ def _compile_linux(
         "set +e; source build/envsetup.sh; set -e",
         f"{{ {lunch_chain}; }}",
     ]
-    run_command(
-        shell_join([*env_cmds, "echo '>>> [SOONG_FINAL_BUILD]'", f"m -j{nproc} {target_args}"]),
-        cwd=work_dir,
-        label=f">>> Compiling {linux_cfg['name']} ({target_args}) [{lunch_targets[0]}]",
-        pty=True,
-    )
-
-    for opt in linux_cfg.get("optional_targets") or []:
-        if opt in targets:
-            continue
-        optional_path = linux_cfg.get("optional_target_paths", {}).get(opt)
-        if optional_path and not (work_dir / optional_path).is_dir():
-            continue
-        rc = run_command(
-            shell_join([*env_cmds, f"m -j{nproc} {shlex.quote(opt)}"]),
+    with soong_build_lock(f"{linux_cfg['name']} ({target_args})", work_dir):
+        announce_stage("compile", f"Compile {linux_cfg['name']} ({target_args})")
+        run_command(
+            shell_join([*env_cmds, "echo '>>> [SOONG_FINAL_BUILD]'", f"m -j{nproc} {target_args}"]),
             cwd=work_dir,
-            label=f">>> Building optional Linux target: {opt}",
-            check=False,
+            label=f">>> Compiling {linux_cfg['name']} ({target_args}) [{lunch_targets[0]}]",
             pty=True,
         )
-        if rc != 0:
-            print(f">>> [WARN] Optional target '{opt}' did not build cleanly; continuing.", flush=True)
+
+        for opt in linux_cfg.get("optional_targets") or []:
+            if opt in targets:
+                continue
+            optional_path = linux_cfg.get("optional_target_paths", {}).get(opt)
+            if optional_path and not (work_dir / optional_path).is_dir():
+                continue
+            rc = run_command(
+                shell_join([*env_cmds, f"m -j{nproc} {shlex.quote(opt)}"]),
+                cwd=work_dir,
+                label=f">>> Building optional Linux target: {opt}",
+                check=False,
+                pty=True,
+            )
+            if rc != 0:
+                print(f">>> [WARN] Optional target '{opt}' did not build cleanly; continuing.", flush=True)
 
 
 def _sha256_file(path: Path) -> str:
@@ -208,7 +212,7 @@ def build_linux(
     batch_total: int = 1,
 ) -> tuple[list[str], list[str]]:
     """Sync, patch, compile, package, and upload a Linux mobile OS build."""
-    work_dir = Path(linux_cfg["work_dir"])
+    work_dir = rebase_work_dir(linux_cfg["work_dir"], linux_cfg["disk_mount"])
     work_dir.mkdir(parents=True, exist_ok=True)
     os.chdir(work_dir)
 
@@ -270,7 +274,6 @@ def build_linux(
                                 stale_zip.unlink()
 
                 lunch_targets = linux_lunch_targets(linux_cfg, device, variant)
-                announce_stage("compile", f"Compile Linux OS ({device})")
                 _compile_linux(work_dir, linux_cfg, lunch_targets)
                 announce_stage("package", f"Package Linux Archive ({device})")
                 bundle = _package_linux_artifacts(work_dir, linux_cfg, device)
