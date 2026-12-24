@@ -135,7 +135,6 @@ def build_target_session(
 
     from shared.notify import BuildProgressReporter, clear_upload_failures, notify_build_result, notify_build_start, read_upload_failures
 
-    os.environ["GCP_FARM_PER_TARGET_NOTIFY"] = "1"
     os.environ["GCP_FARM_BATCH_TOTAL"] = str(max(1, batch_total))
     batch_info = f"[{batch_index}/{batch_total}]" if batch_total > 1 else ""
     auto_shut = env_truthy("GCP_BUILD_AUTO_SHUTDOWN", False)
@@ -162,19 +161,6 @@ def build_target_session(
             except Exception:
                 pass
 
-    notify_build_start(
-        target_desc,
-        variant=variant,
-        work_dir=str(work_dir),
-        auto_shutdown=auto_shut,
-        sf_upload=sf_up,
-        gofile_upload=gofile_up,
-        clean_workspace=clean_ws,
-        batch_info=batch_info,
-        batch_items=batch_items,
-        disk=os.environ.get("GCP_BUILD_DISK", ""),
-    )
-
     reporter = BuildProgressReporter(
         target_desc,
         start_ts,
@@ -182,11 +168,26 @@ def build_target_session(
         batch_info=batch_info,
         preset_stages=preset_stages,
     )
-    reporter.start()
     session_state: dict = {"label": label}
     err: Exception | None = None
     cancelled = False
+    os.environ["GCP_FARM_PER_TARGET_NOTIFY"] = "1"
     try:
+        # Include startup notifications/reporter inside the guarded scope so an
+        # early cancellation still finalizes the Telegram card as CANCELLED.
+        notify_build_start(
+            target_desc,
+            variant=variant,
+            work_dir=str(work_dir),
+            auto_shutdown=auto_shut,
+            sf_upload=sf_up,
+            gofile_upload=gofile_up,
+            clean_workspace=clean_ws,
+            batch_info=batch_info,
+            batch_items=batch_items,
+            disk=os.environ.get("GCP_BUILD_DISK", ""),
+        )
+        reporter.start()
         yield session_state
     except KeyboardInterrupt:
         cancelled = True

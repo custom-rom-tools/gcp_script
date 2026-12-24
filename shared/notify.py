@@ -146,6 +146,124 @@ _DEFAULT_UPLOAD_FAILURES_PATH = Path("/tmp/.gcp_upload_failures.json")
 _TELEMETRY_LOCK = threading.Lock()
 _PREV_CPU_SAMPLE: tuple[int, int] | None = None
 _PREV_NET_SAMPLE: tuple[float, int, int] | None = None
+_TG_PROGRESS_STATE_LOCK = threading.Lock()
+_DEFAULT_TG_PROGRESS_STATE_PATH = Path("/tmp/.gcp_notify_progress.json")
+_DEFAULT_CANCEL_NOTIFY_MARKER_PATH = Path("/tmp/.gcp_cancel_notified")
+
+
+def _tg_progress_state_path() -> Path:
+    raw = os.environ.get("GCP_NOTIFY_PROGRESS_FILE", "").strip()
+    return Path(raw) if raw else _DEFAULT_TG_PROGRESS_STATE_PATH
+
+
+def _cancel_notify_marker_path() -> Path:
+    raw = os.environ.get("GCP_CANCEL_NOTIFY_MARKER", "").strip()
+    return Path(raw) if raw else _DEFAULT_CANCEL_NOTIFY_MARKER_PATH
+
+
+def clear_cancel_notify_marker() -> None:
+    """Forget the previous target's cancellation notification marker."""
+    try:
+        _cancel_notify_marker_path().unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def mark_cancel_notified() -> None:
+    """Record that a cancellation notification was delivered (prevents duplicate fallback sends)."""
+    try:
+        path = _cancel_notify_marker_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(str(time.time()), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def cancel_notify_marked() -> bool:
+    try:
+        return _cancel_notify_marker_path().is_file()
+    except OSError:
+        return False
+
+
+def clear_tg_progress_state() -> None:
+    """Forget the active Telegram progress card (called on new target start/final result)."""
+    with _TG_PROGRESS_STATE_LOCK:
+        try:
+            _tg_progress_state_path().unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _valid_tracked_tg(tracked_tg: dict | None) -> dict[str, int]:
+    return {
+        str(k): int(v)
+        for k, v in (tracked_tg or {}).items()
+        if not str(k).startswith("_") and isinstance(v, int) and not isinstance(v, bool)
+    }
+
+
+def _resolve_final_tg(
+    target_desc: str,
+    tracked_tg: dict[str, int] | None,
+    *,
+    placeholder_target_desc: str = "",
+) -> tuple[str, dict[str, int]]:
+    """Merge live progress card IDs from disk so final edits never miss the tracked message."""
+    explicit = _valid_tracked_tg(tracked_tg)
+    state = load_tg_progress_state()
+    saved_tracked = state.get("tracked") if isinstance(state.get("tracked"), dict) else {}
+    merged = dict(_valid_tracked_tg(saved_tracked))
+    merged.update(explicit)
+    saved_desc = str(state.get("target_desc") or "")
+    desc = target_desc or ""
+    if saved_desc and (not desc or desc == placeholder_target_desc or not explicit):
+        desc = saved_desc
+    return desc, merged
+
+
+def save_tg_progress_state(target_desc: str, tracked_tg: dict | None) -> None:
+    """Persist the live Telegram card IDs so cancellation can edit the card from any process."""
+    tracked = _valid_tracked_tg(tracked_tg)
+    if not tracked:
+        return
+    path = _tg_progress_state_path()
+    payload = {
+        "target_desc": target_desc or "",
+        "tracked": tracked,
+        "updated_at": time.time(),
+    }
+    with _TG_PROGRESS_STATE_LOCK:
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+            tmp.write_text(json.dumps(payload), encoding="utf-8")
+            os.replace(tmp, path)
+        except OSError:
+            pass
+
+
+def load_tg_progress_state() -> dict:
+    """Load persisted live Telegram card state for the currently active target."""
+    path = _tg_progress_state_path()
+    with _TG_PROGRESS_STATE_LOCK:
+        try:
+            raw = path.read_text(encoding="utf-8")
+        except OSError:
+            return {}
+    try:
+        data = json.loads(raw)
+    except Exception:
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    tracked = _valid_tracked_tg(data.get("tracked") if isinstance(data.get("tracked"), dict) else {})
+    if not tracked:
+        return {}
+    return {
+        "target_desc": str(data.get("target_desc") or ""),
+        "tracked": tracked,
+    }
 
 
 def record_stage_event(stage_key: str, label: str = "") -> None:
@@ -1616,6 +1734,10 @@ def _deliver_final_telegram_card(msg_html: str, tracked_tg: dict[str, int] | Non
                 all_ok = False
             continue
         ok, missing, _ = edit_telegram_message(chat_id, msg_id, msg_html, retry_on_429=True)
+        if not ok and not missing:
+            # A 429/network failure leaves the original card stuck on "IN PROGRESS";
+            # retry the edit after the recorded cooldown before falling back to a new message.
+            ok, missing, _ = edit_telegram_message(chat_id, msg_id, msg_html, retry_on_429=True)
         if not ok:
             if not _send_telegram_to_chat(chat_id, msg_html):
                 all_ok = False
@@ -1754,6 +1876,8 @@ def notify_build_start(
 ) -> dict[str, bool]:
     """Send formatted build-started (or batch-started) notification to Telegram and Discord."""
     _load_runtime_env()
+    clear_tg_progress_state()
+    clear_cancel_notify_marker()
     disk_name = (disk or os.environ.get("GCP_BUILD_DISK", "")).strip()
     has_tg, has_dc = _has_telegram(), _has_discord()
     if not has_tg and not has_dc:
@@ -1919,6 +2043,7 @@ def notify_build_progress(
                 if retry_after > 0:
                     result_map["_retry_until"] = time.monotonic() + retry_after
                     break
+        save_tg_progress_state(target_desc, result_map)
 
     if has_dc and send_discord_milestone:
         dc_fields = [
@@ -1960,6 +2085,7 @@ class BuildProgressReporter:
         self.pct_step = pct_step
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
+        self._update_lock = threading.Lock()
         self._tracked_tg: dict[str, int] = {}
         self.stage_durations: dict[str, float] = {}
         self._stage_started_at: float = start_monotonic
@@ -2215,6 +2341,8 @@ class BuildProgressReporter:
 
     def start(self) -> None:
         _load_runtime_env()
+        clear_tg_progress_state()
+        clear_cancel_notify_marker()
         if not (_has_telegram() or _has_discord()):
             return
         self._thread = threading.Thread(target=self._run, name="build-progress-notify", daemon=True)
@@ -2225,6 +2353,12 @@ class BuildProgressReporter:
         _STAGE_WAKE_EVENT.set()
         if self._thread and self._thread.is_alive():
             self._thread.join(timeout=5)
+        # Wait for any in-flight progress edit to finish so it cannot overwrite the
+        # final cancelled/result card after stop() returns.
+        with self._update_lock:
+            pass
+        if self._thread and self._thread.is_alive():
+            self._thread.join(timeout=2)
         self._consume_stage_events()
         if self._active_stage_key:
             now = time.monotonic()
@@ -2311,34 +2445,37 @@ class BuildProgressReporter:
             else:
                 need_update = False
             if need_update:
-                cur_dc_quarter = int(float(pct) // 25) if pct is not None else -1
-                dc_milestone = stage_changed or (pct is not None and pct > 0 and cur_dc_quarter > last_dc_quarter)
-                tg_ids = {k: v for k, v in self._tracked_tg.items() if not str(k).startswith("_")} if isinstance(self._tracked_tg, dict) else {}
-                self._tracked_tg = notify_build_progress(
-                    self.target_desc,
-                    stage=stage,
-                    stage_key=stage_key,
-                    subphase=subphase,
-                    pct=pct,
-                    tasks=self._cur_tasks,
-                    upload_rows=upload_rows,
-                    elapsed_secs=now - self.start_monotonic,
-                    stage_elapsed_secs=stage_elapsed,
-                    stage_durations=self.stage_durations,
-                    preset_stages=self.preset_stages,
-                    work_dir=self.work_dir,
-                    batch_info=self.batch_info,
-                    tracked_tg=tg_ids,
-                    send_discord_milestone=dc_milestone,
-                )
-                last_stage_key = stage_key
-                last_subphase = subphase
-                last_upload_sig = upload_sig
-                if pct_bucket > last_pct_bucket:
-                    last_pct_bucket = pct_bucket
-                if cur_dc_quarter > last_dc_quarter:
-                    last_dc_quarter = cur_dc_quarter
-                last_sent_at = time.monotonic()
+                with self._update_lock:
+                    if self._stop.is_set():
+                        break
+                    cur_dc_quarter = int(float(pct) // 25) if pct is not None else -1
+                    dc_milestone = stage_changed or (pct is not None and pct > 0 and cur_dc_quarter > last_dc_quarter)
+                    tg_ids = {k: v for k, v in self._tracked_tg.items() if not str(k).startswith("_")} if isinstance(self._tracked_tg, dict) else {}
+                    self._tracked_tg = notify_build_progress(
+                        self.target_desc,
+                        stage=stage,
+                        stage_key=stage_key,
+                        subphase=subphase,
+                        pct=pct,
+                        tasks=self._cur_tasks,
+                        upload_rows=upload_rows,
+                        elapsed_secs=now - self.start_monotonic,
+                        stage_elapsed_secs=stage_elapsed,
+                        stage_durations=self.stage_durations,
+                        preset_stages=self.preset_stages,
+                        work_dir=self.work_dir,
+                        batch_info=self.batch_info,
+                        tracked_tg=tg_ids,
+                        send_discord_milestone=dc_milestone,
+                    )
+                    last_stage_key = stage_key
+                    last_subphase = subphase
+                    last_upload_sig = upload_sig
+                    if pct_bucket > last_pct_bucket:
+                        last_pct_bucket = pct_bucket
+                    if cur_dc_quarter > last_dc_quarter:
+                        last_dc_quarter = cur_dc_quarter
+                    last_sent_at = time.monotonic()
 
             _STAGE_WAKE_EVENT.wait(timeout=self.poll_secs)
 
@@ -2364,8 +2501,14 @@ def notify_build_result(
     _load_runtime_env()
     has_tg, has_dc = _has_telegram(), _has_discord()
     if not has_tg and not has_dc:
+        if cancelled:
+            clear_tg_progress_state()
+            mark_cancel_notified()
         return {"telegram": False, "discord": False}
 
+    target_desc, tracked_tg = _resolve_final_tg(
+        target_desc, tracked_tg, placeholder_target_desc="Manually stopped build",
+    )
     host_key, host = _host_label()
     parsed = _parse_target_details(target_desc)
     target_label = _target_display_label(target_desc, parsed=parsed)
@@ -2440,6 +2583,10 @@ def notify_build_result(
         dc_fields.append({"name": "Failed", "value": "\n".join(f"- {f}" for f in failures), "inline": False})
 
     tg_ok = _deliver_final_telegram_card("\n".join(tg_lines), tracked_tg) if has_tg else False
+    if cancelled and (not has_tg or tg_ok):
+        mark_cancel_notified()
+    if not has_tg or tg_ok:
+        clear_tg_progress_state()
     dc_ok = send_discord(
         f"{emoji} {status_title}",
         f"**Target:** `{target_label}`" if target_label else host,
@@ -2654,8 +2801,14 @@ def notify_upload_result(
     _load_runtime_env()
     has_tg, has_dc = _has_telegram(), _has_discord()
     if not has_tg and not has_dc:
+        if cancelled:
+            clear_tg_progress_state()
+            mark_cancel_notified()
         return {"telegram": False, "discord": False}
 
+    target_desc, tracked_tg = _resolve_final_tg(
+        target_desc, tracked_tg, placeholder_target_desc="Manually stopped build",
+    )
     host_key, host = _host_label()
     links = _clean_links(raw_links) if raw_links else []
     failed_uploads = list(upload_failures) if upload_failures is not None else read_upload_failures()
@@ -2686,16 +2839,18 @@ def notify_upload_result(
         dc_fields = [{"name": "Folder", "value": f"`{remote_subdir}`", "inline": True}] if remote_subdir else []
         if dur_str:
             dc_fields.append({"name": "Elapsed", "value": f"`{dur_str}`", "inline": True})
-        return {
-            "telegram": _deliver_final_telegram_card("\n".join(tg_lines), tracked_tg) if has_tg else False,
-            "discord": send_discord(
-                "⏹ UPLOAD CANCELLED",
-                f"**Target:** `{target_label}`\nUpload was stopped before completion.",
-                color=0xFEE75C,
-                fields=dc_fields,
-                footer=f"VM: {host}",
-            ) if has_dc else False,
-        }
+        tg_ok = _deliver_final_telegram_card("\n".join(tg_lines), tracked_tg) if has_tg else False
+        if not has_tg or tg_ok:
+            mark_cancel_notified()
+            clear_tg_progress_state()
+        dc_ok = send_discord(
+            "⏹ UPLOAD CANCELLED",
+            f"**Target:** `{target_label}`\nUpload was stopped before completion.",
+            color=0xFEE75C,
+            fields=dc_fields,
+            footer=f"VM: {host}",
+        ) if has_dc else False
+        return {"telegram": tg_ok, "discord": dc_ok}
 
     if failed or not links:
         dur_str = _format_duration(duration_secs)
@@ -2725,18 +2880,19 @@ def notify_upload_result(
             if failed_uploads
             else f"**Target:** `{target_label}`\nNo upload provider returned a download link."
         )
-        return {
-            "telegram": _deliver_final_telegram_card("\n".join(tg_lines), tracked_tg) if has_tg else False,
-            "discord": send_discord(
-                "❌ UPLOAD FAILED",
-                dc_desc,
-                color=0xED4245,
-                fields=dc_fields,
-                footer=f"VM: {host}",
-            ) if has_dc else False,
-        }
+        tg_ok = _deliver_final_telegram_card("\n".join(tg_lines), tracked_tg) if has_tg else False
+        if not has_tg or tg_ok:
+            clear_tg_progress_state()
+        dc_ok = send_discord(
+            "❌ UPLOAD FAILED",
+            dc_desc,
+            color=0xED4245,
+            fields=dc_fields,
+            footer=f"VM: {host}",
+        ) if has_dc else False
+        return {"telegram": tg_ok, "discord": dc_ok}
 
-    return _send_download_links_card(
+    result = _send_download_links_card(
         target_label,
         links,
         host=host,
@@ -2746,6 +2902,9 @@ def notify_upload_result(
         has_dc=has_dc,
         tracked_tg=tracked_tg,
     )
+    if not has_tg or result.get("telegram"):
+        clear_tg_progress_state()
+    return result
 
 
 def main(argv: list[str] | None = None) -> int:

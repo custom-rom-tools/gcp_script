@@ -451,12 +451,56 @@ def _build_log_subpath(
     return f"{t_part}/{folder}"
 
 
+def _notify_target_desc_for_args(args: list[str]) -> str:
+    """Reconstruct the CLI target description used by build.py notifications."""
+    target_flags = ("--rom", "--recovery", "--kernel", "--linux", "--port-rom", "--reupload")
+    desc = ""
+    for idx, tok in enumerate(args):
+        if tok in target_flags and idx + 1 < len(args):
+            desc = f"{tok} {args[idx + 1]}"
+            break
+    for flag in ("--ver", "--dev"):
+        for idx, tok in enumerate(args):
+            if tok == flag and idx + 1 < len(args):
+                desc += f" {flag} {args[idx + 1]}"
+                break
+    return desc
+
+
+def _abort_launch_cmd(notify_target_desc: str) -> str:
+    """Stop a just-launched session while letting build.py finish its cancellation notification."""
+    return (
+        "had_active=0; [ -e /run/gcp-build-active ] && had_active=1; "
+        "sudo touch /run/gcp-build-cancel-requested 2>/dev/null || touch /run/gcp-build-cancel-requested 2>/dev/null || true; "
+        "tmux send-keys -t rom-build C-c 2>/dev/null || true; "
+        "for _i in $(seq 1 15); do "
+        "[ -f /tmp/.gcp_cancel_notified ] && break; "
+        "tmux has-session -t rom-build 2>/dev/null || break; "
+        "sleep 1; "
+        "done; "
+        "tmux kill-session -t rom-build 2>/dev/null || true; "
+        "sudo rm -f /run/gcp-build-active /run/gcp-build-poweroff 2>/dev/null || true; "
+        "date +%s | sudo tee /run/gcp-build-shutdown-pending >/dev/null 2>&1 || true; "
+        "if [ ! -f /tmp/.gcp_cancel_notified ] && { [ -f /tmp/.gcp_notify_progress.json ] || [ \"$had_active\" = \"1\" ]; }; then "
+        f"GCP_BUILD_TARGET_DESC={shlex.quote(notify_target_desc)} "
+        "PYTHONPATH=\"$HOME/.gcp_farm:$HOME/.gcp_farm/scripts:/tmp:/tmp/scripts\" timeout 25 python3 - <<'EOF_ABORT_NOTIFY' 2>/dev/null || true\n"
+        "import os\n"
+        "from shared.notify import load_tg_progress_state, notify_build_result\n"
+        "state = load_tg_progress_state()\n"
+        "target_desc = state.get('target_desc') or os.environ.get('GCP_BUILD_TARGET_DESC', '') or 'Manually stopped build'\n"
+        "notify_build_result([], [], cancelled=True, target_desc=target_desc)\n"
+        "EOF_ABORT_NOTIFY\n"
+        "fi"
+    )
+
+
 def _runner_script(command: str, branch: str, mount_point: str, variant: str,
                    sf_upload: bool, gofile_upload: bool, auto_shutdown: bool,
                    build_label: str, win_label: str, device: str,
                    target_label: str = "", detail_label: str = "", target_id: str = "", run_id: str = "",
                    log_subpath: str = "misc", target_disk: str = "",
-                   *, is_reupload: bool = False, clean_workspace: bool = False) -> str:
+                   *, is_reupload: bool = False, clean_workspace: bool = False,
+                   notify_target_desc: str = "") -> str:
     net_setup = net_speed_setup_cmd()
     q_mp = shlex.quote(mount_point)
     q_target = shlex.quote(f"{mount_point}/.gcp_build_target")
@@ -514,11 +558,14 @@ export GCP_BUILD_UPLOAD_LOG="/tmp/gcp-build-uploads-$GCP_BUILD_RUN_ID.log"
 export GCP_BUILD_UPLOAD_FAILURES="/tmp/gcp-build-upload-failures-$GCP_BUILD_RUN_ID.json"
 export GCP_BUILD_LOG_DIR="{log_dir_expr}"
 export GCP_BUILD_LOG={q_log_expr}
+export GCP_BUILD_TARGET_DESC={shlex.quote(notify_target_desc)}
+export GCP_CANCEL_NOTIFY_MARKER="/tmp/.gcp_cancel_notified"
 mkdir -p "$HOME/build" "$GCP_BUILD_LOG_DIR/archive"
 echo "$GCP_BUILD_LOG_DIR" > "$HOME/build/.active_dir"
 # Keep the 15 most recent archived logs under ~/build so boot disk stays healthy.
 ls -t "$HOME"/build/*/*/archive/*.log "$HOME"/build/*/archive/*.log 2>/dev/null | tail -n +16 | xargs -r rm -f 2>/dev/null || true
 rm -f "$GCP_BUILD_UPLOAD_LOG" "$GCP_BUILD_UPLOAD_LOG.synced" "$GCP_BUILD_UPLOAD_FAILURES" {BUILD_RESULT_FILE}
+rm -f /tmp/.gcp_notify_progress.json "$GCP_CANCEL_NOTIFY_MARKER" 2>/dev/null || true
 {net_setup}
 {ccache_block}
 tmux set-option -t rom-build @build_label {shlex.quote(build_label)} 2>/dev/null || true
@@ -583,6 +630,15 @@ if [ "$BUILD_EXIT" -eq 0 ]; then
 fi
 
 if [ "$BUILD_EXIT" -eq 130 ] || [ "$BUILD_EXIT" -eq 143 ] || [ -e /run/gcp-build-cancel-requested ]; then
+    if [ ! -f "$GCP_CANCEL_NOTIFY_MARKER" ]; then
+        PYTHONPATH="$HOME/.gcp_farm:$HOME/.gcp_farm/scripts:/tmp:/tmp/scripts" timeout 25 python3 - <<'EOF_CANCEL_NOTIFY' 2>/dev/null || true
+import os
+from shared.notify import load_tg_progress_state, notify_build_result
+state = load_tg_progress_state()
+target_desc = state.get("target_desc") or os.environ.get("GCP_BUILD_TARGET_DESC", "") or "Manually stopped build"
+notify_build_result([], [], cancelled=True, target_desc=target_desc)
+EOF_CANCEL_NOTIFY
+    fi
     tmux set-option -t rom-build @build_icon "⏹" 2>/dev/null || true
     tmux set-option -t rom-build status-left "#[bg=colour214,fg=colour232,bold] ⏹ {build_label} #[bg=colour238,fg=colour255,bold] {detail_label} #{{?pane_in_mode,#[bg=colour214#,fg=colour232#,bold] ⏸ PAUSED (Enter/q=Live) ,}}#[bg=colour235] " 2>/dev/null || true
     GCP_META_STATUS="CANCELLED ($BUILD_VARIANT) - $(date '+%Y-%m-%d %I:%M:%S %p %Z')"
@@ -1662,6 +1718,7 @@ def dispatch_build(
 
     log_subpath = _build_log_subpath(target_type, name, str(version), is_reupload=is_reupload)
     run_id = uuid4().hex
+    notify_target_desc = _notify_target_desc_for_args(args)
     runner = _runner_script(
         command=" ".join(shlex.quote(a) for a in args), branch=branch, mount_point=mount_point,
         variant=variant, sf_upload=sf_upload, gofile_upload=gofile_upload,
@@ -1670,6 +1727,7 @@ def dispatch_build(
         detail_label=detail_label, target_id=target_id, run_id=run_id,
         log_subpath=log_subpath, target_disk=target_disk,
         is_reupload=is_reupload, clean_workspace=clean_workspace,
+        notify_target_desc=notify_target_desc,
     )
     runner_b64 = base64.b64encode(runner.encode()).decode()
 
@@ -1691,19 +1749,22 @@ def dispatch_build(
         res = vm_exec(vm, launch_cmd, check=False, timeout=90)
     except KeyboardInterrupt:
         print(
-            "\n>>> [CANCELLED] Launch interrupted before handoff — stopping remote 'rom-build' session...",
+            "\n>>> [CANCELLED] Launch interrupted before handoff — cancelling remote 'rom-build' session...",
             flush=True,
         )
-        abort_cmd = (
-            "sudo touch /run/gcp-build-cancel-requested 2>/dev/null || true; "
-            "tmux send-keys -t rom-build C-c 2>/dev/null || true; "
-            "sleep 2; "
-            "tmux kill-session -t rom-build 2>/dev/null || true; "
-            "sudo rm -f /run/gcp-build-active /run/gcp-build-poweroff 2>/dev/null || true; "
-            "date +%s | sudo tee /run/gcp-build-shutdown-pending >/dev/null 2>&1 || true"
-        )
+        cancelled_cleanly = False
         try:
-            vm_exec(vm, abort_cmd, check=False, timeout=20)
+            from cli.infra.monitor import stop_active_build
+
+            cancelled_cleanly = stop_active_build(vm)
+        except Exception as exc:
+            print(f">>> [WARN] Graceful cancel failed: {exc}", flush=True)
+        if cancelled_cleanly:
+            print(">>> Remote launch cancelled cleanly.", flush=True)
+            return False
+        abort_cmd = _abort_launch_cmd(notify_target_desc)
+        try:
+            vm_exec(vm, abort_cmd, check=False, timeout=60)
             print(">>> Remote launch aborted cleanly.", flush=True)
         except Exception:
             print(">>> [WARN] Could not confirm remote abort; check Dashboard option 10 (Stop Active Build).", flush=True)

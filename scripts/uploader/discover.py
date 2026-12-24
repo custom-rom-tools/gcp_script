@@ -124,66 +124,6 @@ def find_companions(artifact: Path) -> list[Path]:
     return companions
 
 
-ROM_EXTRA_ARTIFACT_NAMES = (
-    "boot.img",
-    "dtbo.img",
-    "vendor_boot.img",
-    "init_boot.img",
-    "recovery.img",
-    "vbmeta.img",
-    "vbmeta_system.img",
-    "vbmeta_vendor.img",
-)
-
-KERNEL_EXTRA_ARTIFACT_NAMES = (
-    "boot.img",
-    "dtbo.img",
-)
-
-
-def find_named_artifacts(search_dir: Path, names: tuple[str, ...] | list[str]) -> list[Path]:
-    """Return existing non-empty named files from ``search_dir``, preserving name order."""
-    extras: list[Path] = []
-    seen: set[str] = set()
-    for name in names:
-        if not name or name in seen:
-            continue
-        seen.add(name)
-        candidate = search_dir / name
-        try:
-            if candidate.is_file() and candidate.stat().st_size > 0:
-                extras.append(candidate)
-        except OSError:
-            continue
-    return extras
-
-
-def find_rom_extra_artifacts(search_dir: Path) -> list[Path]:
-    """Find additional small flashable outputs produced alongside a full ROM zip."""
-    return find_named_artifacts(search_dir, ROM_EXTRA_ARTIFACT_NAMES)
-
-
-def find_kernel_extra_artifacts(search_dir: Path) -> list[Path]:
-    """Find separate boot/dtbo images produced alongside a kernel zip."""
-    return find_named_artifacts(search_dir, KERNEL_EXTRA_ARTIFACT_NAMES)
-
-
-def linux_extra_artifact_names(linux_cfg: dict | None = None) -> tuple[str, ...]:
-    """Small flashable Linux images that are useful alongside the release archive."""
-    names: list[str] = []
-    for cfg in ([linux_cfg] if linux_cfg else list(load_config("linux").values())):
-        if not isinstance(cfg, dict):
-            continue
-        names.append(str(cfg.get("boot_image") or ""))
-    names.extend(("boot.img", "dtbo.img", "vbmeta.img"))
-    return tuple(dict.fromkeys(name for name in names if name))
-
-
-def find_linux_extra_artifacts(search_dir: Path, linux_cfg: dict | None = None) -> list[Path]:
-    """Find separate boot/dtbo/vbmeta images produced alongside a Linux OS archive."""
-    return find_named_artifacts(search_dir, linux_extra_artifact_names(linux_cfg))
-
-
 def find_related_artifacts(artifact: Path) -> list[Path]:
     """Find sibling flashable artifacts sharing the same stem (for example recovery .zip/.img pairs)."""
     if artifact.suffix.lower() not in {".zip", ".img"}:
@@ -312,7 +252,6 @@ def discover_candidates(search_dir: Path, build_type: str, remote_subdir: str = 
         if chosen_kernel_zips:
             chosen_kernel_zips.sort(key=get_build_sort_key, reverse=True)
             candidates.append(chosen_kernel_zips[0])
-            candidates.extend(find_kernel_extra_artifacts(search_dir))
         else:
             all_imgs = _glob_product_files(search_dir, ".img")
             imgs = [
@@ -341,7 +280,6 @@ def discover_candidates(search_dir: Path, build_type: str, remote_subdir: str = 
         if linux_zips:
             linux_zips.sort(key=get_build_sort_key, reverse=True)
             candidates.append(linux_zips[0])
-            candidates.extend(find_linux_extra_artifacts(search_dir))
         else:
             image_names = [
                 *(f"{cfg['os_type']}-boot.img" for cfg in load_config("linux").values()),
@@ -378,9 +316,6 @@ def discover_candidates(search_dir: Path, build_type: str, remote_subdir: str = 
             chosen = branded or zips
             chosen.sort(key=get_build_sort_key, reverse=True)
             candidates.append(chosen[0])
-        # Full ROM builds also emit boot/dtbo/vbmeta/recovery images next to the zip.
-        # Include those build-produced additional files; upload ordering keeps the ROM zip first.
-        candidates.extend(find_rom_extra_artifacts(search_dir))
 
     return candidates
 

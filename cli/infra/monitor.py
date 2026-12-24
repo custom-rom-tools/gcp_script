@@ -388,6 +388,31 @@ echo '-----------------------------------------------------------------'
     return output
 
 
+def _ensure_cancel_notification(vm: dict, *, timeout: int = 60) -> bool:
+    """Ensure the cancelled build's Telegram/DC card was updated, retrying once if needed."""
+    script = r"""
+if [ -f /tmp/.gcp_cancel_notified ]; then echo CANCEL_ALREADY; exit 0; fi
+PYTHONPATH="$HOME/.gcp_farm:$HOME/.gcp_farm/scripts:/tmp:/tmp/scripts" timeout 45 python3 - <<'EOF_CANCEL_ENSURE'
+import os
+from shared.notify import cancel_notify_marked, load_tg_progress_state, notify_build_result
+state = load_tg_progress_state()
+target_desc = state.get("target_desc") or os.environ.get("GCP_BUILD_TARGET_DESC", "") or "Manually stopped build"
+notify_build_result([], [], cancelled=True, target_desc=target_desc)
+raise SystemExit(0 if cancel_notify_marked() else 1)
+EOF_CANCEL_ENSURE
+rc=$?
+if [ "$rc" -eq 0 ] || [ -f /tmp/.gcp_cancel_notified ]; then echo CANCEL_NOTIFIED; exit 0; fi
+echo CANCEL_NOTIFY_FAILED
+exit 1
+"""
+    try:
+        res = vm_exec(vm, script, check=False, timeout=timeout)
+    except Exception:
+        return False
+    output = (res.stdout or "").strip()
+    return res.returncode == 0 and ("CANCEL_ALREADY" in output or "CANCEL_NOTIFIED" in output)
+
+
 def stop_active_build(vm: dict) -> bool:
     if not is_vm_running(vm):
         print(">>> VM is offline.")
@@ -421,7 +446,10 @@ echo "BUILD_CANCEL_TIMEOUT:$status_file"
     res = vm_exec(vm, cmd, check=False, timeout=75)
     output = (res.stdout or "").strip()
     if "BUILD_CANCELLED" in output:
-        print(">>> Build cancelled; runner completed its cancellation notification.")
+        if _ensure_cancel_notification(vm):
+            print(">>> Build cancelled; cancellation notification delivered.")
+        else:
+            print(">>> Build cancelled, but the cancellation notification could not be delivered.")
         return True
     if "BUILD_NOT_RUNNING" in output:
         print(">>> No active build was found.")
@@ -451,16 +479,15 @@ echo "BUILD_CANCEL_TIMEOUT:$status_file"
         "pkill -9 -x ninja 2>/dev/null || true; "
         "pkill -9 -x ckati 2>/dev/null || true; "
         "pkill -9 -x repo 2>/dev/null || true; "
-        "pkill -9 -x aria2c 2>/dev/null || true; "
-        "PYTHONPATH=\"$HOME/.gcp_farm:$HOME/.gcp_farm/scripts:/tmp:/tmp/scripts\" "
-        "python3 -c 'from shared.notify import notify_build_result; "
-        "notify_build_result([], [], cancelled=True, target_desc=\"Manually stopped build\")'"
+        "pkill -9 -x aria2c 2>/dev/null || true"
     )
     fallback_res = vm_exec(vm, fallback, check=False, timeout=45)
     if fallback_res.returncode != 0:
-        print(f">>> Warning: build was stopped, but cancellation notification failed: {(fallback_res.stderr or fallback_res.stdout).strip()}")
-    else:
+        print(f">>> Warning: build was stopped, but cleanup reported: {(fallback_res.stderr or fallback_res.stdout).strip()}")
+    if _ensure_cancel_notification(vm):
         print(">>> Build forcibly stopped; cancellation status and notification sent.")
+    else:
+        print(">>> Warning: build was forcibly stopped, but cancellation notification failed.")
     return True
 
 
