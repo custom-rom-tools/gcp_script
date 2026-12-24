@@ -160,6 +160,8 @@ def build_standalone_kernel(
     flavor_cfg: dict | None = None,
     sf_upload: bool,
     gofile_upload: bool,
+    gofile_folder_state: Path | None = None,
+    gofile_folder_name: str = "",
 ) -> Path:
     """Compile the configured kernel standalone and package a flashable AnyKernel3 zip."""
     work_dir.mkdir(parents=True, exist_ok=True)
@@ -325,6 +327,7 @@ def build_standalone_kernel(
     if not upload_artifacts(
         work_dir, remote_subdir, device, "kernel",
         sf_upload=sf_upload, gofile_upload=gofile_upload, artifact_path=zip_path,
+        gofile_folder_state=gofile_folder_state, gofile_folder_name=gofile_folder_name,
     ):
         raise RuntimeError(f"Upload failed for {zip_name}")
 
@@ -379,29 +382,46 @@ def run_cli(args, sf_upload: bool, gofile_upload: bool) -> tuple[list[str], list
             work_dir=work_dir,
         )
 
-    batch_idx = 0
-    for f_key, f_cfg in flavors:
+    batch_stamp = time.strftime("%Y%m%d")
+    gofile_states: dict[str, tuple[Path, str]] = {}
+    if gofile_upload and len(flavors) > 1:
+        run_ts = int(time.time())
         for device in devices:
-            batch_idx += 1
-            target_desc = f"--kernel {args.kernel} --ver {version} --dev {device} --kernel-flavor {f_key}"
-            label = f"{f_cfg['name']} A{version} - {device}"
-            try:
-                with build_target_session(
-                    target_desc,
-                    display_label=label,
-                    work_dir=work_dir,
-                    batch_index=batch_idx,
-                    batch_total=batch_total,
-                ):
-                    build_standalone_kernel(
-                        work_dir, kern_cfg, ver_cfg, version, device,
-                        flavor_key=f_key, flavor_cfg=f_cfg, sf_upload=sf_upload, gofile_upload=gofile_upload,
-                    )
-                successes.append(label)
-            except Exception as exc:
-                failures.append(f"{label} ({exc})")
-                print(f"\n>>> [ERROR] Failed to build {f_cfg['name']} for {device}: {exc}", flush=True)
+            dev_tag = devices_cfg[device].get("artifact_tag", device.upper())
+            state_path = work_dir / "out" / "kernel" / f".gofile_batch_{device.upper()}_A{version}_{run_ts}.json"
+            state_path.unlink(missing_ok=True)
+            folder_name = f"{kern_cfg['zip_prefix']}-A{version}-{dev_tag}-{batch_stamp}"
+            gofile_states[device] = (state_path, folder_name)
+
+    batch_idx = 0
+    try:
+        for f_key, f_cfg in flavors:
+            for device in devices:
+                batch_idx += 1
+                target_desc = f"--kernel {args.kernel} --ver {version} --dev {device} --kernel-flavor {f_key}"
+                label = f"{f_cfg['name']} A{version} - {device}"
+                gf_state, gf_folder = gofile_states.get(device, (None, ""))
+                try:
+                    with build_target_session(
+                        target_desc,
+                        display_label=label,
+                        work_dir=work_dir,
+                        batch_index=batch_idx,
+                        batch_total=batch_total,
+                    ):
+                        build_standalone_kernel(
+                            work_dir, kern_cfg, ver_cfg, version, device,
+                            flavor_key=f_key, flavor_cfg=f_cfg, sf_upload=sf_upload, gofile_upload=gofile_upload,
+                            gofile_folder_state=gf_state, gofile_folder_name=gf_folder,
+                        )
+                    successes.append(label)
+                except Exception as exc:
+                    failures.append(f"{label} ({exc})")
+                    print(f"\n>>> [ERROR] Failed to build {f_cfg['name']} for {device}: {exc}", flush=True)
+                    break
+            if failures:
                 break
-        if failures:
-            break
+    finally:
+        for state_path, _ in gofile_states.values():
+            state_path.unlink(missing_ok=True)
     return successes, failures, False

@@ -500,6 +500,25 @@ def get_gofile_server() -> str:
     return "store3"
 
 
+def _load_gofile_folder_state(state_path: Path | None) -> dict:
+    if not state_path or not state_path.is_file():
+        return {}
+    try:
+        data = json.loads(state_path.read_text(encoding="utf-8", errors="replace"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _save_gofile_folder_state(state_path: Path, state: dict) -> None:
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = state_path.with_name(f".{state_path.name}.tmp")
+    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        json.dump(state, fh)
+    tmp_path.replace(state_path)
+
+
 def upload_fallback(
     files: list[Path],
     remote_subdir: str = "",
@@ -515,12 +534,27 @@ def upload_fallback(
     results: list[tuple[str, str, str]] = []
     last_gf_err = ""
 
-    main_art = next((f for f in files if f.suffix.lower() in {".zip", ".img"}), files[0])
-    folder_name = main_art.stem
+    raw_state_path = os.environ.get("GOFILE_FOLDER_STATE", "").strip()
+    state_path = Path(raw_state_path) if raw_state_path else None
+    folder_state = _load_gofile_folder_state(state_path)
 
-    gofile_folder_id: str | None = None
-    gofile_folder_link: str | None = None
-    gofile_token: str | None = os.environ.get("GOFILE_TOKEN", "").strip() or None
+    main_art = next((f for f in files if f.suffix.lower() in {".zip", ".img"}), files[0])
+    folder_name = (
+        str(folder_state.get("folder_name") or "").strip()
+        or os.environ.get("GOFILE_FOLDER_NAME", "").strip()
+        or main_art.stem
+    )
+
+    gofile_folder_id: str | None = str(folder_state.get("folder_id") or "").strip() or None
+    gofile_folder_link: str | None = str(folder_state.get("folder_link") or "").strip() or None
+    gofile_token: str | None = (
+        str(folder_state.get("token") or "").strip()
+        or os.environ.get("GOFILE_TOKEN", "").strip()
+        or None
+    )
+    prior_files: list[str] = [str(name) for name in (folder_state.get("files") or []) if name]
+    if gofile_folder_id and gofile_folder_link:
+        print(f">>> [GOFILE] Reusing shared folder '{folder_name}' ({gofile_folder_link})")
     gofile_uploaded: list[Path] = []
     failed_files: list[Path] = []
     sizes = _file_sizes(files)
@@ -635,14 +669,27 @@ def upload_fallback(
             errors_out["Gofile"] = f"{len(failed_files)}/{total_files} file(s) failed ({detail})"
 
     if gofile_uploaded and gofile_folder_link:
+        all_folder_files = list(dict.fromkeys([*prior_files, *(uf.name for uf in gofile_uploaded)]))
+        if state_path and gofile_folder_id:
+            try:
+                _save_gofile_folder_state(state_path, {
+                    "folder_id": gofile_folder_id,
+                    "folder_link": gofile_folder_link,
+                    "token": gofile_token or "",
+                    "folder_name": folder_name,
+                    "files": all_folder_files,
+                })
+            except Exception as exc:
+                print(f">>> [WARN] Could not persist Gofile shared folder state: {exc}")
+        total_in_folder = len(all_folder_files)
         print("\n" + "=" * 64)
         print("✅ [GOFILE SINGLE LINK] All build files uploaded to:")
         print(f"   {gofile_folder_link}")
-        print(f"   Folder: {folder_name} ({len(gofile_uploaded)} files)")
+        print(f"   Folder: {folder_name} ({total_in_folder} files)" if total_in_folder > 1 else f"   Folder: {folder_name} (1 file)")
         for uf in gofile_uploaded:
             print(f"     - {uf.name} ({uf.stat().st_size / (1024 * 1024):.2f} MB)")
         print("=" * 64)
-        batch_label = f"{folder_name} ({len(gofile_uploaded)} files)" if len(gofile_uploaded) > 1 else folder_name
+        batch_label = f"{folder_name} ({total_in_folder} files)" if total_in_folder > 1 else folder_name
         results.append(("Gofile", batch_label, gofile_folder_link))
 
     if failed_files:

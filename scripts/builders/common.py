@@ -383,6 +383,8 @@ def upload_artifacts(
     gofile_fallback_on_sf_fail: bool = True,
     artifact_path: Path | None = None,
     artifact_paths: list[Path] | None = None,
+    gofile_folder_state: Path | None = None,
+    gofile_folder_name: str = "",
 ) -> bool:
     candidates = [
         SCRIPT_DIR / "upload.py",
@@ -428,6 +430,10 @@ def upload_artifacts(
         "DEFAULT_SF_UPLOAD": "true" if sf_upload else "false",
         "DEFAULT_GOFILE_UPLOAD": "true" if gofile_upload else "false",
     }
+    if gofile_folder_state:
+        env["GOFILE_FOLDER_STATE"] = str(gofile_folder_state)
+    if gofile_folder_name:
+        env["GOFILE_FOLDER_NAME"] = gofile_folder_name
     announce_stage("upload", f"Upload Release ({remote_subdir})")
     try:
         from shared.notify import clear_upload_progress
