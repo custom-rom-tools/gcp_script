@@ -6,7 +6,10 @@ import re
 import time
 from pathlib import Path
 
-from shared.config import collect_configured_devices, load_config, load_rom_flavor_names
+from shared.config import (
+    collect_configured_devices, kernel_legacy_zip_prefixes, load_config,
+    load_rom_flavor_names,
+)
 from uploader.metadata import detect_recovery_version, get_workspace_roots
 
 
@@ -20,12 +23,21 @@ def _kernel_artifact_tokens() -> set[str]:
     for key, cfg in load_config("kernel").items():
         tokens.update((key.lower(), str(cfg.get("name", "")).lower()))
         tokens.update(str(alias).lower() for alias in cfg.get("aliases", []))
+        base = str(cfg.get("zip_prefix") or "").strip().lower()
+        if base:
+            tokens.add(base)
         for version in (cfg.get("versions") or {}).values():
             for flavor_key, flavor in (version.get("flavors") or {}).items():
                 tokens.update((flavor_key.lower(), str(flavor.get("name", "")).lower()))
                 tokens.update(str(alias).lower() for alias in flavor.get("aliases", []))
+                flavor_tag = str(flavor.get("zip_flavor") or "").strip().lower()
+                if flavor_tag:
+                    tokens.add(flavor_tag)
                 if flavor.get("zip_prefix"):
                     tokens.add(str(flavor["zip_prefix"]).lower())
+                tokens.update(
+                    prefix.lower() for prefix in kernel_legacy_zip_prefixes(base, flavor_tag)
+                )
     return {token for token in tokens if token}
 
 

@@ -14,8 +14,8 @@ from cli.ui.prompts import (
     prompt_build_options, read_input,
 )
 from shared.config import (
-    get_display_name, load_config, load_kernel_config, resolve_device, resolve_entry,
-    resolve_kernel_flavors,
+    get_display_name, kernel_legacy_zip_prefixes, load_config, load_kernel_config,
+    resolve_device, resolve_entry, resolve_kernel_flavors,
 )
 
 
@@ -23,13 +23,19 @@ CLI_COMMANDS = ("kernel", "build-kernel")
 
 
 def _kernel_artifact_patterns() -> list[str]:
-    prefixes = {
-        str(flavor.get("zip_prefix", "")).strip()
-        for kernel_cfg in load_config("kernel").values()
-        for version_cfg in (kernel_cfg.get("versions") or {}).values()
-        for flavor in (version_cfg.get("flavors") or {}).values()
-        if flavor.get("zip_prefix")
-    }
+    prefixes: set[str] = set()
+    for kernel_cfg in load_config("kernel").values():
+        base = str(kernel_cfg.get("zip_prefix", "")).strip()
+        if base:
+            prefixes.add(base)
+        for version_cfg in (kernel_cfg.get("versions") or {}).values():
+            for flavor in (version_cfg.get("flavors") or {}).values():
+                legacy = str(flavor.get("zip_prefix", "")).strip()
+                if legacy:
+                    prefixes.add(legacy)
+                base = str(kernel_cfg.get("zip_prefix", "")).strip()
+                flavor_tag = str(flavor.get("zip_flavor", "")).strip()
+                prefixes.update(kernel_legacy_zip_prefixes(base, flavor_tag))
     zips = [f"{prefix}*.zip" for prefix in sorted(prefixes)] or ["*.zip"]
     return [*zips, "boot.img", "dtbo.img", "*sha256*", "*md5*"]
 

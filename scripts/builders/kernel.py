@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -59,6 +60,24 @@ def _sync_git_repo(
             f"git -C {shlex.quote(str(repo_dir))} clean -fdx",
             label=f">>> Cleaning {repo_dir.name}",
         )
+
+
+def _read_kernel_version(src_dir: Path) -> str:
+    """Read the kernel version (VERSION.PATCHLEVEL.SUBLEVEL) from the source Makefile."""
+    values: dict[str, str] = {}
+    try:
+        lines = (src_dir / "Makefile").read_text(encoding="utf-8", errors="ignore").splitlines()
+    except OSError:
+        lines = []
+    for line in lines:
+        match = re.match(r"^(VERSION|PATCHLEVEL|SUBLEVEL)\s*=\s*(\d+)\s*$", line)
+        if match:
+            values[match.group(1)] = match.group(2)
+        if len(values) == 3:
+            break
+    if all(key in values for key in ("VERSION", "PATCHLEVEL", "SUBLEVEL")):
+        return f"{values['VERSION']}.{values['PATCHLEVEL']}.{values['SUBLEVEL']}"
+    return "unknown"
 
 
 def _ensure_kernel_host_tools() -> None:
@@ -119,7 +138,7 @@ PATCH_VBMETA_FLAG=auto;
 
 split_boot;
 flash_boot;
-flash_dtbo;
+flash_generic dtbo;
 """
     ak_sh = stage_dir / "anykernel.sh"
     ak_sh.write_text(script, encoding="utf-8")
@@ -158,7 +177,8 @@ def build_standalone_kernel(
     f_cfg = flavor_cfg or {}
     kernel_branch = f_cfg.get("kernel_branch") or ver_cfg["kernel_branch"]
     flavor_name = f_cfg.get("name") or kern_cfg["name"]
-    zip_prefix = f_cfg["zip_prefix"]
+    zip_prefix = kern_cfg["zip_prefix"]
+    flavor_tag = f_cfg["zip_flavor"]
     defconfig = kern_cfg["defconfig"]
     page_size = int(kern_cfg["page_size"])
 
@@ -196,6 +216,7 @@ def build_standalone_kernel(
         capture_output=True, text=True, check=False,
     )
     short_sha = (sha_res.stdout or "").strip() or "unknown"
+    kernel_version = _read_kernel_version(src_dir)
 
     shutil.rmtree(kout_dir, ignore_errors=True)
     kout_dir.mkdir(parents=True, exist_ok=True)
@@ -277,16 +298,16 @@ def build_standalone_kernel(
         stage_dir,
         kernel_name=anykernel_cfg["title"],
         device_names=kern_cfg.get("device_names") or list(device_configs),
-        supported_versions=anykernel_cfg["supported_versions"],
+        supported_versions=ver_cfg.get("supported_versions", anykernel_cfg["supported_versions"]),
         flavor_name=flavor_name,
         version=version,
         short_sha=short_sha,
     )
 
-    stamp = time.strftime("%Y%m%d-%H%M")
     device_cfg = device_configs[device]
     dev_tag = device_cfg.get("artifact_tag", device.upper())
-    zip_name = f"{zip_prefix}-A{version}-{dev_tag}-{stamp}-{short_sha}.zip"
+    stamp = time.strftime("%Y%m%d")
+    zip_name = f"{zip_prefix}-{kernel_version}-{flavor_tag}-A{version}-{dev_tag}-{stamp}.zip"
     zip_path = zips_dir / zip_name
     zip_path.unlink(missing_ok=True)
 
@@ -343,7 +364,7 @@ def run_cli(args, sf_upload: bool, gofile_upload: bool) -> tuple[list[str], list
         print(f" Devices   : {devices}")
         print(f" Work Dir  : {ver_cfg['work_dir']}")
         for f_key, f_cfg in flavors:
-            print(f"  * Flavor [{f_key}]: {f_cfg['name']} | branch={f_cfg['kernel_branch']} | zip={f_cfg['zip_prefix']}-A{version}-*.zip")
+            print(f"  * Flavor [{f_key}]: {f_cfg['name']} | branch={f_cfg['kernel_branch']} | zip={kern_cfg['zip_prefix']}-<kernelver>-{f_cfg['zip_flavor']}-A{version}-*.zip")
         for device in devices:
             print(f"  - Upload {device} -> {device.upper()}/{ver_cfg['upload_subdir']}")
         return successes, failures, True

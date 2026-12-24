@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from copy import deepcopy
 from pathlib import Path
 
@@ -417,22 +418,69 @@ def resolve_kernel_flavors(ver_cfg: dict, kern_cfg: dict, raw_flavor: str | None
     return [(k, flavors_cfg[k]) for k in keys]
 
 
+def kernel_legacy_zip_prefixes(kernel_prefix: str, flavor_tag: str) -> list[str]:
+    """Return legacy zip prefixes for pre-versioned kernel artifact names."""
+    base = str(kernel_prefix or "").strip()
+    tag = str(flavor_tag or "").strip()
+    if not base:
+        return []
+    if tag.lower() == "stock":
+        return [base]
+    root = base[:-len("-kernel")] if base.lower().endswith("-kernel") else base
+    return [f"{root}-{tag}"] if tag else []
+
+
 def kernel_artifact_target(filename: str) -> tuple[str, str] | None:
-    """Match the packager's prefix, version and device before the timestamp and Git hash."""
+    """Match kernel zip names to their configured device and upload subdir.
+
+    Supports both the current
+    <prefix>-<kernel_version>-<flavor>-A<version>-<device>-<date>.zip
+    and legacy
+    <prefix>-<flavor>-A<version>-<device>-<date>-<sha>.zip
+    naming schemes.
+    """
     name = filename.lower()
     if not name.endswith(".zip"):
         return None
     for kernel in load_kernel_config().values():
+        kernel_prefix = str(kernel.get("zip_prefix") or "").strip().lower()
         for version, cfg in kernel.get("versions", {}).items():
             subdir = cfg.get("upload_subdir")
             if not subdir:
                 continue
+            devices = cfg.get("devices", kernel.get("devices", {}))
             for flavor in cfg.get("flavors", {}).values():
-                prefix = f"{flavor['zip_prefix']}-A{version}-".lower()
-                if not name.startswith(prefix):
-                    continue
-                for device, metadata in cfg.get("devices", kernel.get("devices", {})).items():
-                    tag = metadata.get("artifact_tag", device)
-                    if name.startswith(prefix + tag.lower() + "-"):
-                        return device, subdir
+                flavor_tag = str(flavor.get("zip_flavor") or "").strip().lower()
+                devices_by_tag = {
+                    str(metadata.get("artifact_tag", device)).lower(): device
+                    for device, metadata in devices.items()
+                }
+
+                # Current naming:
+                # Atoll-Kernel-4.14.357-BakaSU-A16-SM7125-20261224.zip
+                if kernel_prefix and flavor_tag:
+                    ver_tag = str(version).lower()
+                    for tag, device in devices_by_tag.items():
+                        pattern = (
+                            rf"^{re.escape(kernel_prefix)}-\d+\.\d+(?:\.\d+)?-"
+                            rf"{re.escape(flavor_tag)}-a{re.escape(ver_tag)}-"
+                            rf"{re.escape(tag)}-\d{{8}}(?:-[^.]+)?\.zip$"
+                        )
+                        if re.fullmatch(pattern, name):
+                            return device, subdir
+
+                # Legacy naming:
+                # Atoll-BakaSU-A16-SM7125-20261224-0843-cc2aaa5.zip
+                legacy_prefixes = {str(flavor.get("zip_prefix") or "").strip().lower()}
+                legacy_prefixes.update(
+                    prefix.lower() for prefix in kernel_legacy_zip_prefixes(kernel_prefix, flavor_tag)
+                )
+                legacy_prefixes.discard("")
+                for prefix_base in legacy_prefixes:
+                    prefix = f"{prefix_base}-A{version}-".lower()
+                    if not name.startswith(prefix):
+                        continue
+                    for tag, device in devices_by_tag.items():
+                        if name.startswith(prefix + tag + "-"):
+                            return device, subdir
     return None

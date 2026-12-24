@@ -6,6 +6,7 @@
   },
   "atoll": {
     "name": "Realme Atoll Kernel",
+    "zip_prefix": "Atoll-Kernel",
     "build_mode": "standalone_anykernel3",
     "patch_key": "atoll",
     "custom_flavors": ["ksu", "sukisu", "bakasu", "mambosu"],
@@ -36,7 +37,7 @@
     "gcc_branch": "lineage-23.0",
     "libufdt_url": "https://github.com/LineageOS/android_system_libufdt.git",
     "libufdt_branch": "lineage-23.2",
-    "anykernel_url": "https://github.com/theshaenix/AnyKernel3.git",
+    "anykernel_url": "https://github.com/realme-atoll/AnyKernel3.git",
     "anykernel_branch": "master",
     "versions": {
       "16": {
@@ -44,38 +45,39 @@
         "all_devices": ["sm7125"],
         "work_dir": "/mnt/kernel/atoll",
         "kernel_branch": "android/16",
+        "supported_versions": "16",
         "upload_subdir": "Kernel/16",
         "flavors": {
           "ksu": {
             "name": "Atoll-KSU (KernelSU-Next)",
             "kernel_branch": "ksu/16",
-            "zip_prefix": "Atoll-KSU"
+            "zip_flavor": "KSU"
           },
           "sukisu": {
             "name": "Atoll-SukiSU (SukiSU-Ultra)",
             "kernel_branch": "sukisu/16",
-            "zip_prefix": "Atoll-SukiSU"
+            "zip_flavor": "SukiSU"
           },
           "bakasu": {
             "name": "Atoll-BakaSU",
             "kernel_branch": "bakasu/16",
-            "zip_prefix": "Atoll-BakaSU"
+            "zip_flavor": "BakaSU"
           },
           "mambosu": {
             "name": "Atoll-MamboSU",
             "kernel_branch": "mambosu/16",
-            "zip_prefix": "Atoll-MamboSU"
+            "zip_flavor": "MamboSU"
           },
           "stock": {
             "name": "Atoll Stock (Non-KSU)",
             "kernel_branch": "android/16",
-            "zip_prefix": "Atoll-Kernel"
+            "zip_flavor": "Stock"
           }
         },
         "devices": {
           "sm7125": {
             "name": "Realme Atoll Unified (RMX2061/RMX2170/RMX3081)",
-            "artifact_tag": "sm7125"
+            "artifact_tag": "SM7125"
           },
           "RMX2170": {
             "name": "Realme 7 Pro"
@@ -93,38 +95,39 @@
         "all_devices": ["sm7125"],
         "work_dir": "/mnt/kernel/atoll",
         "kernel_branch": "android/17",
+        "supported_versions": "17",
         "upload_subdir": "Kernel/17",
         "flavors": {
           "ksu": {
             "name": "Atoll-KSU (KernelSU-Next)",
             "kernel_branch": "ksu/17",
-            "zip_prefix": "Atoll-KSU"
+            "zip_flavor": "KSU"
           },
           "sukisu": {
             "name": "Atoll-SukiSU (SukiSU-Ultra)",
             "kernel_branch": "sukisu/17",
-            "zip_prefix": "Atoll-SukiSU"
+            "zip_flavor": "SukiSU"
           },
           "bakasu": {
             "name": "Atoll-BakaSU",
             "kernel_branch": "bakasu/17",
-            "zip_prefix": "Atoll-BakaSU"
+            "zip_flavor": "BakaSU"
           },
           "mambosu": {
             "name": "Atoll-MamboSU",
             "kernel_branch": "mambosu/17",
-            "zip_prefix": "Atoll-MamboSU"
+            "zip_flavor": "MamboSU"
           },
           "stock": {
             "name": "Atoll Stock (Non-KSU)",
             "kernel_branch": "android/17",
-            "zip_prefix": "Atoll-Kernel"
+            "zip_flavor": "Stock"
           }
         },
         "devices": {
           "sm7125": {
             "name": "Realme Atoll Unified (RMX2061/RMX2170/RMX3081)",
-            "artifact_tag": "sm7125"
+            "artifact_tag": "SM7125"
           },
           "RMX2170": {
             "name": "Realme 7 Pro"
