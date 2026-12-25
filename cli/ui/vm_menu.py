@@ -39,6 +39,7 @@ from cli.infra.vm import (
     stop_vm,
 )
 from cli.ui.ops_menu import submenu_gcloud_auth
+from cli.ui.tg_post import submenu_tg_post
 from cli.ui.prompts import (
     BOLD, CYAN, GREEN, NC, RED, YELLOW,
     clear_screen, ensure_gcloud_authenticated, pause, print_divider,
@@ -613,11 +614,11 @@ def run_cluster_menu() -> dict | None:
             print()
 
         print_thin_divider()
-        print(f" Actions:\n {GREEN}1){NC} Select VM\n {GREEN}2){NC} Create VM\n {GREEN}3){NC} Delete VM\n {GREEN}4){NC} Start, Stop or Restart VM\n {GREEN}5){NC} Google Account\n {GREEN}6){NC} Billing & Credits")
+        print(f" Actions:\n {GREEN}1){NC} Select VM\n {GREEN}2){NC} Create VM\n {GREEN}3){NC} Delete VM\n {GREEN}4){NC} Start, Stop or Restart VM\n {GREEN}5){NC} Google Account\n {GREEN}6){NC} Billing & Credits\n {GREEN}7){NC} Post Release to Telegram")
         print_menu_footer(show_reload=True)
         print_divider()
 
-        choice = read_input(" Select 1-6, 0, r or q [default: 0]: ").strip().lower()
+        choice = read_input(" Select 1-7, 0, r or q [default: 0]: ").strip().lower()
         if choice in ("", "0"):
             if count == 0:
                 return None
@@ -643,6 +644,8 @@ def run_cluster_menu() -> dict | None:
             submenu_gcloud_auth()
         elif choice == "6":
             submenu_billing(project)
+        elif choice == "7":
+            submenu_tg_post()
         else:
             print(f"{RED}Invalid choice.{NC}")
             pause()

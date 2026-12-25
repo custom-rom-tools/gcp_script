@@ -1,0 +1,23 @@
+Subject: [PATCH] OrangeFox: Show standard data backup warning without OF_WORKAROUND_BACKUP_BUG
+
+With OF_WORKAROUND_BACKUP_BUG disabled to keep /data/data in backups,
+partition.cpp falls into the #else branch and prints the legacy 14.1
+"Backups of Data are currently BROKEN" error even though backup,
+restore, and Android boot all succeed cleanly. Always emit the normal
+backup_storage_warning about internal storage instead.
+
+diff --git a/partition.cpp b/partition.cpp
+--- a/partition.cpp
++++ b/partition.cpp
+@@ -2906,11 +2906,7 @@ bool TWPartition::Backup_Tar(partition_settings *part_settings, pid_t *tar_fork_
+ 	Backup_FileName = Backup_Name + "." + Current_File_System + ".win";
+ 	Full_FileName = part_settings->Backup_Folder + "/" + Backup_FileName;
+ 	if (Has_Data_Media) {
+-		#ifdef OF_WORKAROUND_BACKUP_BUG
+ 		gui_msg(Msg(msg::kWarning, "backup_storage_warning=Backups of {1} do not include any files in internal storage such as pictures or downloads.")(Display_Name));
+-		#else
+-		LOGERR("Backups of %s are currently BROKEN in the 14.1 branch. There is little point in making backups of %s\n\n", Display_Name.c_str(), Display_Name.c_str());
+-		#endif
+ 	}
+ 	if (Mount_Point == "/data" && DataManager::GetIntValue(TW_IS_FBE)) {
+ 		std::vector<users_struct>::iterator iter;

@@ -290,10 +290,10 @@ def prompt_build_variant(default: str = "userdebug") -> str:
 
 
 def _ask_yes_no_quit(label: str, default: bool) -> bool | None:
-    """Prompt for yes/no with optional ``q`` to abort; Enter selects ``default``."""
+    """Prompt for yes/no with ``e`` to abort back to the menu (and ``q`` to quit)."""
     yn = "Y/n, default: Y" if default else "y/N, default: N"
     while True:
-        raw = read_input(f" {label} [{yn}, q=quit]: ").strip().lower()
+        raw = read_input(f" {label} [{yn}, e=abort, q=quit]: ").strip().lower()
         if raw in ("q", "quit", "exit"):
             return None
         if not raw:
@@ -302,7 +302,7 @@ def _ask_yes_no_quit(label: str, default: bool) -> bool | None:
             return True
         if raw in ("n", "no"):
             return False
-        print(f"{RED}Enter y, n, or q.{NC}")
+        print(f"{RED}Enter y, n, e, or q.{NC}")
 
 
 def prompt_auto_shutdown(when_label: str = "build ends", default: bool | None = None) -> bool | None:

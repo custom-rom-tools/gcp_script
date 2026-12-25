@@ -227,6 +227,11 @@ def main() -> None:
         gcloud.login_gcloud()
         return
 
+    if command in ("post-tg", "tg-post", "post"):
+        from cli.ui import tg_post
+        tg_post.submenu_tg_post()
+        return
+
     vm = vm_svc.get_active_vm()
 
     if command in ("cluster", "menu-cluster", "vms", "switch-vm", "select-vm"):
