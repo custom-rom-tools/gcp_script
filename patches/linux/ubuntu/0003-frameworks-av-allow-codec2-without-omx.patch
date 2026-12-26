@@ -1,0 +1,30 @@
+From: Build Farm <build@local>
+Subject: [PATCH] frameworks/av: Allow Codec2 enumeration when IOmxStore is absent
+
+On Codec2-only devices (no android.hardware.media.omx@1.0::IOmxStore in VINTF),
+OmxInfoBuilder::buildMediaCodecList() returns NO_INIT, which makes
+MediaCodecList break out of its builder loop before invoking
+Codec2InfoBuilder. As a result, StagefrightRecorder sees zero video encoders
+and fails with "Failed to create video encoder" even though c2.qti.avc.encoder
+is running and listed in media_codecs_c2.xml.
+
+Return OK when no IOmxStore service is registered so MediaCodecList proceeds
+to Codec2InfoBuilder.
+
+---
+ frameworks/av/media/libstagefright/OmxInfoBuilder.cpp | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/frameworks/av/media/libstagefright/OmxInfoBuilder.cpp b/frameworks/av/media/libstagefright/OmxInfoBuilder.cpp
+index 1111111..2222222 100644
+--- a/frameworks/av/media/libstagefright/OmxInfoBuilder.cpp
++++ b/frameworks/av/media/libstagefright/OmxInfoBuilder.cpp
+@@ -96,7 +96,7 @@ status_t OmxInfoBuilder::buildMediaCodecList(MediaCodecListWriter* writer) {
+     sp<IOmxStore> omxStore = IOmxStore::getService();
+     if (omxStore == nullptr) {
+         ALOGE("Cannot find an IOmxStore service.");
+-        return NO_INIT;
++        return OK;
+     }
+ 
+     // List service attributes (global settings)

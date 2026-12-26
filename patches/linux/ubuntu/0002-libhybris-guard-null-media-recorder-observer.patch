@@ -1,0 +1,49 @@
+From: Build Farm <build@local>
+Subject: [PATCH] libhybris: Guard null IMediaRecorderObserver in camera_service
+
+On Ubuntu Touch 24.04 (Halium 11.0), qtubuntu-camera does not register
+IMediaRecorderObserver, so service_manager->getService() returns null.
+Without null guards, BpMediaRecorderObserver::recordingStarted() /
+recordingStopped() dereference null remote() and crash camera_service
+with SIGSEGV when starting video recording.
+
+---
+ vendor/halium/libhybris/compat/media/media_recorder_client.cpp | 2 +-
+ vendor/halium/libhybris/compat/media/media_recorder_observer.h | 4 ++--
+ 2 files changed, 3 insertions(+), 3 deletions(-)
+
+diff --git a/vendor/halium/libhybris/compat/media/media_recorder_client.cpp b/vendor/halium/libhybris/compat/media/media_recorder_client.cpp
+index 6e07d7b..9b2218f 100644
+--- a/vendor/halium/libhybris/compat/media/media_recorder_client.cpp
++++ b/vendor/halium/libhybris/compat/media/media_recorder_client.cpp
+@@ -40,7 +40,7 @@ MediaRecorderClient::MediaRecorderClient()
+     sp<IBinder> service = service_manager->getService(
+         String16(IMediaRecorderObserver::exported_service_name()));
+ 
+-    media_recorder_observer = new BpMediaRecorderObserver(service);
++    if (service != nullptr) media_recorder_observer = new BpMediaRecorderObserver(service);
+ 
+ #if ANDROID_VERSION_MAJOR>=12
+     AttributionSourceState attributionSource;
+diff --git a/vendor/halium/libhybris/compat/media/media_recorder_observer.h b/vendor/halium/libhybris/compat/media/media_recorder_observer.h
+index 6a6c988..f5fda91 100644
+--- a/vendor/halium/libhybris/compat/media/media_recorder_observer.h
++++ b/vendor/halium/libhybris/compat/media/media_recorder_observer.h
+@@ -63,7 +63,7 @@ public:
+     {
+         Parcel data, reply;
+         data.writeInterfaceToken(IMediaRecorderObserver::getInterfaceDescriptor());
+-        remote()->transact(RECORDING_STARTED, data, &reply);
++        if (remote() != nullptr) remote()->transact(RECORDING_STARTED, data, &reply);
+         return;
+     }
+ 
+@@ -71,7 +71,7 @@ public:
+     {
+         Parcel data, reply;
+         data.writeInterfaceToken(IMediaRecorderObserver::getInterfaceDescriptor());
+-        remote()->transact(RECORDING_STOPPED, data, &reply);
++        if (remote() != nullptr) remote()->transact(RECORDING_STOPPED, data, &reply);
+         return;
+     }
+ };

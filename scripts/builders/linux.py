@@ -6,6 +6,7 @@ import hashlib
 import os
 import shlex
 import shutil
+import struct
 import time
 import zipfile
 from pathlib import Path
@@ -159,8 +160,304 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def _package_linux_artifacts(work_dir: Path, linux_cfg: dict, device: str) -> Path:
-    """Bundle built boot/dtbo/system/vendor/odm images and metadata into a flashable zip."""
+def _parse_deviceinfo(path: Path) -> dict[str, str]:
+    """Parse simple key=\"value\" entries from a UBports deviceinfo file."""
+    info: dict[str, str] = {}
+    if not path.is_file():
+        return info
+    for raw in path.read_text(encoding="utf-8", errors="ignore").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        info[k.strip()] = v.strip().strip('"').strip("'")
+    return info
+
+
+def _download_cached(url: str, dest: Path, label: str) -> Path:
+    """Download a file into the cache directory if not already present."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if dest.is_file() and dest.stat().st_size > 0:
+        print(f">>> Using cached {label}: {dest}", flush=True)
+        return dest
+    tmp = dest.with_suffix(dest.suffix + ".part")
+    run_command(f"curl -sSL --fail -o {shlex.quote(str(tmp))} {shlex.quote(url)}", cwd=dest.parent, label=f">>> Downloading {label}")
+    tmp.replace(dest)
+    return dest
+
+
+def _build_halium_bootimg(
+    work_dir: Path,
+    out_dir: Path,
+    linux_cfg: dict,
+    deviceinfo: dict[str, str],
+    dev_tree: Path,
+    cache_dir: Path,
+    stage_dir: Path,
+) -> Path:
+    """Repack kernel + official Halium dynparts initrd (+ ramdisk-overlay) + dtb into boot.img."""
+    initrd_url = deviceinfo.get("deviceinfo_prebuilt_boot_ramdisk_source") or linux_cfg["halium_initrd_url"]
+    initrd_name = "halium-boot-ramdisk-lvm.img" if "dynparts-lvm" in initrd_url else "halium-boot-ramdisk.img"
+    initrd = _download_cached(initrd_url, cache_dir / initrd_name, "Halium dynparts initrd")
+    ramdisk_for_boot = initrd
+    ramdisk_overlay = dev_tree / "halium" / "ramdisk-overlay"
+    if ramdisk_overlay.is_dir():
+        ramdisk_for_boot = stage_dir / "halium-boot-ramdisk-merged.img"
+        run_command(
+            f"cp {shlex.quote(str(initrd))} {shlex.quote(str(ramdisk_for_boot))} && "
+            f"(cd {shlex.quote(str(ramdisk_overlay))} && find . | cpio -o -H newc | gzip -9 >> {shlex.quote(str(ramdisk_for_boot))})",
+            cwd=stage_dir,
+            label=">>> Applying halium/ramdisk-overlay to initrd (official cpio append)",
+        )
+    kernel = out_dir / "obj" / "KERNEL_OBJ" / "arch" / "arm64" / "boot" / "Image.gz"
+    dtb = out_dir / "dtb.img"
+    mkbootimg = work_dir / "out" / "host" / "linux-x86" / "bin" / "mkbootimg"
+    for req in (kernel, dtb, mkbootimg):
+        if not req.is_file():
+            raise RuntimeError(f"missing required file for Halium boot.img: {req}")
+
+    dest = stage_dir / "boot.img"
+    cmdline = deviceinfo.get("deviceinfo_kernel_cmdline", "")
+    args = [
+        str(mkbootimg),
+        "--kernel", str(kernel),
+        "--ramdisk", str(ramdisk_for_boot),
+        "--dtb", str(dtb),
+        "--header_version", deviceinfo.get("deviceinfo_bootimg_header_version", "2"),
+        "--pagesize", deviceinfo.get("deviceinfo_flash_pagesize") or deviceinfo.get("deviceinfo_bootimg_pagesize", "4096"),
+        "--base", deviceinfo.get("deviceinfo_flash_offset_base") or deviceinfo.get("deviceinfo_bootimg_base", "0x00000000"),
+        "--kernel_offset", deviceinfo.get("deviceinfo_flash_offset_kernel") or deviceinfo.get("deviceinfo_bootimg_kernel_offset", "0x00008000"),
+        "--ramdisk_offset", deviceinfo.get("deviceinfo_flash_offset_ramdisk") or deviceinfo.get("deviceinfo_bootimg_ramdisk_offset", "0x01000000"),
+        "--tags_offset", deviceinfo.get("deviceinfo_flash_offset_tags") or deviceinfo.get("deviceinfo_bootimg_tags_offset", "0x00000100"),
+        "--dtb_offset", deviceinfo.get("deviceinfo_flash_offset_dtb") or deviceinfo.get("deviceinfo_bootimg_dtb_offset", "0x01f00000"),
+        "--os_version", str(linux_cfg.get("boot_os_version") or deviceinfo.get("deviceinfo_bootimg_os_version", "11.0.0")),
+        "--os_patch_level", str(linux_cfg.get("boot_patch_level") or deviceinfo.get("deviceinfo_bootimg_os_patch_level", "2024-02")),
+        "--board", deviceinfo.get("deviceinfo_bootimg_board", ""),
+        "--cmdline", cmdline,
+        "-o", str(dest),
+    ]
+    run_command(" ".join(shlex.quote(a) for a in args), cwd=stage_dir, label=">>> Building bootable Halium boot.img")
+    max_bytes = int(deviceinfo.get("deviceinfo_bootimg_partition_size") or 0)
+    if max_bytes and dest.stat().st_size > max_bytes:
+        raise RuntimeError(f"Halium boot.img ({dest.stat().st_size} bytes) exceeds partition size ({max_bytes} bytes)")
+    return dest
+
+
+def _build_ut_rootfs_img(
+    out_dir: Path,
+    linux_cfg: dict,
+    device: str,
+    deviceinfo_path: Path,
+    cache_dir: Path,
+    stage_dir: Path,
+) -> Path:
+    """Create sparse ext4 Ubuntu Touch system.img containing android-rootfs.img."""
+    rootfs_tar = _download_cached(linux_cfg["rootfs_url"], cache_dir / Path(linux_cfg["rootfs_url"]).name, "Ubuntu Touch rootfs")
+    android_sys = out_dir / "system.img"
+    if not android_sys.is_file():
+        raise RuntimeError(f"missing Android container image: {android_sys}")
+
+    size_mb = int(linux_cfg.get("rootfs_size_mb") or 5120)
+    ota_channel = str(linux_cfg.get("ota_channel") or "24.04-2.x/arm64/android9plus/daily")
+    raw_img = stage_dir / "ubuntu-raw.img"
+    sparse_img = stage_dir / "system.img"
+    mnt = stage_dir / "mnt_rootfs"
+    script = "\n".join([
+        "set -euo pipefail",
+        f"rm -f {shlex.quote(str(raw_img))} {shlex.quote(str(sparse_img))}",
+        f"truncate -s {size_mb}M {shlex.quote(str(raw_img))}",
+        f"mkfs.ext4 -F -b 4096 -L ubuntu {shlex.quote(str(raw_img))} >/dev/null",
+        f"if dumpe2fs -h {shlex.quote(str(raw_img))} 2>/dev/null | grep -q orphan_file; then tune2fs -O '^orphan_file' {shlex.quote(str(raw_img))} >/dev/null; fi",
+        f"sudo mkdir -p {shlex.quote(str(mnt))}",
+        f"sudo mount -o loop {shlex.quote(str(raw_img))} {shlex.quote(str(mnt))}",
+        f"trap 'sudo umount {shlex.quote(str(mnt))} 2>/dev/null || true' EXIT",
+        f"sudo tar --numeric-owner -xpf {shlex.quote(str(rootfs_tar))} -C {shlex.quote(str(mnt))}",
+        f"sudo mkdir -p {shlex.quote(str(mnt))}/var/lib/lxc/android {shlex.quote(str(mnt))}/etc/default {shlex.quote(str(mnt))}/etc/system-image/config.d {shlex.quote(str(mnt))}/etc/deviceinfo",
+        f"sudo cp {shlex.quote(str(android_sys))} {shlex.quote(str(mnt))}/var/lib/lxc/android/android-rootfs.img",
+        f"sudo chmod 0644 {shlex.quote(str(mnt))}/var/lib/lxc/android/android-rootfs.img",
+        f"printf 'ADBD_SECURE=0\\n' | sudo tee {shlex.quote(str(mnt))}/etc/default/adbd >/dev/null",
+        f"printf '[service]\\nbase: system-image.ubports.com\\nhttp_port: 80\\nhttps_port: 443\\nchannel: {ota_channel}\\ndevice: {device}\\nbuild_number: 1\\n' | sudo tee {shlex.quote(str(mnt))}/etc/system-image/channel.ini >/dev/null",
+        f"sudo ln -sf ../client.ini {shlex.quote(str(mnt))}/etc/system-image/config.d/00_default.ini",
+        f"sudo ln -sf ../channel.ini {shlex.quote(str(mnt))}/etc/system-image/config.d/01_channel.ini",
+        f"if [ -f {shlex.quote(str(mnt))}/usr/lib/python3/dist-packages/systemimage/helpers.py ]; then sudo sed -i 's/delta = timedelta(seconds=get_android_offset())/delta = timedelta(seconds=get_android_offset()) if timestamp.year < 2020 else timedelta(0)/' {shlex.quote(str(mnt))}/usr/lib/python3/dist-packages/systemimage/helpers.py; fi",
+        f"sudo cp {shlex.quote(str(deviceinfo_path))} {shlex.quote(str(mnt))}/etc/deviceinfo/halium.deviceinfo",
+        f"OVERLAY_SRC={shlex.quote(str(deviceinfo_path.parent / 'overlay' / 'system'))}; "
+        f"if [ -d \"$OVERLAY_SRC\" ]; then "
+        f"if grep -q '^deviceinfo_use_overlaystore=\"true\"' {shlex.quote(str(deviceinfo_path))}; then "
+        f"sudo mkdir -p {shlex.quote(str(mnt))}/opt/halium-overlay && sudo cp -a \"$OVERLAY_SRC\"/. {shlex.quote(str(mnt))}/opt/halium-overlay/ && sudo chown -R root:root {shlex.quote(str(mnt))}/opt/halium-overlay; "
+        f"else "
+        f"sudo tar -C \"$OVERLAY_SRC\" -cf - . | sudo tar --keep-directory-symlink -C {shlex.quote(str(mnt))} -xpf -; "
+        f"fi; fi",
+        "sync",
+        f"sudo umount {shlex.quote(str(mnt))}",
+        "trap - EXIT",
+        f"e2fsck -fy {shlex.quote(str(raw_img))} >/dev/null 2>&1 || true",
+        f"img2simg {shlex.quote(str(raw_img))} {shlex.quote(str(sparse_img))}",
+        f"rm -f {shlex.quote(str(raw_img))}",
+    ])
+    run_command(f"bash -c {shlex.quote(script)}", cwd=stage_dir, label=f">>> Building bootable Ubuntu Touch rootfs system.img ({size_mb}M)")
+    return sparse_img
+
+
+def _raw_image_size(path: Path) -> int:
+    """Return uncompressed byte size for Android sparse or raw partition images."""
+    with path.open("rb") as fh:
+        hdr = fh.read(28)
+    if len(hdr) == 28:
+        magic, _maj, _min, _file_hdr_sz, _chunk_hdr_sz, blk_sz, total_blks = struct.unpack("<IHHHHII", hdr[:20])
+        if magic == 0xED26FF3A:
+            return int(blk_sz) * int(total_blks)
+    return path.stat().st_size
+
+
+def _build_recovery_update_binary(
+    linux_cfg: dict,
+    device: str,
+    image_sizes: dict[str, int],
+    *,
+    boot_img_name: str,
+    max_file_bytes: int | None = None,
+) -> str:
+    """Generate a POSIX shell update-binary for OrangeFox/TWRP dynamic-partition flashing."""
+    logical_parts = [p for p in ("system", "vendor", "odm") if f"{p}.img" in image_sizes]
+    size_vars = "\n".join(f"SIZE_{p.upper()}={image_sizes[f'{p}.img']}" for p in logical_parts)
+    scratch_bytes = max_file_bytes if max_file_bytes is not None else max((s for s in image_sizes.values()), default=0)
+    max_file_mb = scratch_bytes // (1024 * 1024) + 256
+    # Use the largest single compressed/sparse entry for scratch space requirement
+    # (exact check uses actual zip size at runtime too).
+    flash_logical_cmds = []
+    for part in logical_parts:
+        flash_logical_cmds.append(f'flash_img "images/{part}.img" "/dev/block/mapper/{part}" "{part}"')
+    flash_logical_block = "\n".join(flash_logical_cmds)
+
+    raw_part_cmds = []
+    if boot_img_name in image_sizes:
+        raw_part_cmds.append(f'flash_img "images/{boot_img_name}" "/dev/block/by-name/boot" "boot"')
+    for raw_name, target in (("dtbo.img", "dtbo"), ("vbmeta.img", "vbmeta")):
+        if raw_name in image_sizes:
+            raw_part_cmds.append(
+                f'if [ -e "/dev/block/by-name/{target}" ]; then '
+                f'flash_img "images/{raw_name}" "/dev/block/by-name/{target}" "{target}"; fi'
+            )
+    flash_raw_block = "\n".join(raw_part_cmds)
+
+    resize_cmds = []
+    for part in logical_parts:
+        var = f"$SIZE_{part.upper()}"
+        resize_cmds.extend([
+            f'lptools remove "{part}" >/dev/null 2>&1 || true',
+            f'lptools create "{part}" {var} || abort "Failed to create logical partition {part} ({var} bytes)"',
+            f'[ -e "/dev/block/mapper/{part}" ] || lptools map "{part}" || abort "Failed to map logical partition {part}"',
+            f'[ -e "/dev/block/mapper/{part}" ] || abort "Mapped device /dev/block/mapper/{part} missing"',
+        ])
+    resize_block = "\n".join(resize_cmds)
+
+    return f"""#!/sbin/sh
+OUTFD="$2"
+ZIPFILE="$3"
+
+ui_print() {{
+    echo "ui_print $1" >> "/proc/self/fd/$OUTFD"
+    echo "ui_print" >> "/proc/self/fd/$OUTFD"
+}}
+
+abort() {{
+    ui_print "ERROR: $1"
+    cleanup
+    exit 1
+}}
+
+WORK=""
+cleanup() {{
+    if [ -n "$WORK" ] && [ -d "$WORK" ]; then
+        rm -rf "$WORK"
+    fi
+}}
+trap cleanup EXIT
+
+ui_print "========================================"
+ui_print " {linux_cfg['name']}"
+ui_print " Device: {device} (Recovery Installer)"
+ui_print "========================================"
+
+for tool in unzip dd lptools simg2img od df; do
+    command -v "$tool" >/dev/null 2>&1 || abort "Missing required recovery tool: $tool"
+done
+
+[ -e "/dev/block/by-name/boot" ] || abort "Missing /dev/block/by-name/boot"
+[ -e "/dev/block/by-name/super" ] || abort "Missing /dev/block/by-name/super (dynamic partitions required)"
+
+# Pick a writable staging directory with enough free space for extracting one image at a time.
+MIN_KB={max(1024 * 512, min(max_file_mb, 6144) * 1024)}
+for cand in /tmp /data/local/tmp /cache /sdcard; do
+    mkdir -p "$cand" 2>/dev/null || continue
+    AVAIL_KB=$(df -k "$cand" 2>/dev/null | awk 'NR==2 {{print $4}}')
+    case "$AVAIL_KB" in
+        ''|*[!0-9]*) continue ;;
+    esac
+    if [ "$AVAIL_KB" -ge "$MIN_KB" ]; then
+        WORK="$cand/.linux_flash_$$"
+        break
+    fi
+done
+[ -n "$WORK" ] || abort "Need at least $((MIN_KB / 1024)) MB free in /tmp, /data/local/tmp, /cache, or /sdcard"
+mkdir -p "$WORK" || abort "Failed to create staging dir $WORK"
+ui_print "- Staging dir: $WORK"
+
+{size_vars}
+
+ui_print "- Unmounting partitions..."
+for mp in /system_root /system /vendor /odm /product /system_ext /my_product /my_engineering /my_stock /my_heytap /my_company /my_carrier /my_region /my_preload; do
+    umount "$mp" >/dev/null 2>&1 || true
+done
+
+if [ -n "{ ' '.join(logical_parts) }" ]; then
+    ui_print "- Preparing dynamic super partition layout..."
+    for p in system system_ext product vendor odm my_product my_engineering my_stock my_heytap my_company my_carrier my_region my_preload; do
+        lptools unmap "$p" >/dev/null 2>&1 || true
+    done
+    # Remove extra Android dynamic partitions so Linux rootfs fits inside super.
+    for p in product system_ext my_product my_engineering my_stock my_heytap my_company my_carrier my_region my_preload; do
+        lptools remove "$p" >/dev/null 2>&1 || true
+    done
+    {resize_block}
+fi
+
+flash_img() {{
+    ARC="$1"
+    DEST="$2"
+    LABEL="$3"
+    TMP_IMG="$WORK/$(basename "$ARC")"
+    rm -f "$TMP_IMG"
+    ui_print "- Extracting $LABEL..."
+    unzip -p "$ZIPFILE" "$ARC" > "$TMP_IMG" || abort "Failed to extract $ARC"
+    MAGIC=$(od -An -tx4 -N4 "$TMP_IMG" 2>/dev/null | tr -d ' \\n')
+    if [ "$MAGIC" = "ed26ff3a" ]; then
+        ui_print "- Flashing sparse $LABEL -> $DEST..."
+        simg2img "$TMP_IMG" "$DEST" || abort "simg2img failed for $LABEL"
+    else
+        ui_print "- Flashing raw $LABEL -> $DEST..."
+        dd if="$TMP_IMG" of="$DEST" bs=4M conv=fsync || abort "dd failed for $LABEL"
+    fi
+    rm -f "$TMP_IMG"
+    sync
+}}
+
+{flash_logical_block}
+{flash_raw_block}
+
+ui_print "========================================"
+ui_print " Install complete!"
+ui_print " Note: First install from Android?"
+ui_print "       Format Data (type 'yes') before reboot."
+ui_print "       Updates over same OS keep user data."
+ui_print "========================================"
+exit 0
+"""
+
+
+def _package_linux_artifacts(work_dir: Path, linux_cfg: dict, device: str) -> list[Path]:
+    """Bundle built images into both a fastboot zip and a recovery-flashable zip."""
     out_dir = work_dir / "out" / "target" / "product" / device
     if not out_dir.is_dir():
         raise RuntimeError(f"Output directory not found: {out_dir}")
@@ -173,25 +470,112 @@ def _package_linux_artifacts(work_dir: Path, linux_cfg: dict, device: str) -> Pa
     if not any(p.name in (linux_cfg["boot_image"], "boot.img") for p in built_images):
         raise RuntimeError("no boot image was produced")
 
+    dev_tree = work_dir / "device" / linux_cfg["device_vendor"] / device
+    deviceinfo_path = dev_tree / "halium" / "deviceinfo"
+    stage_dir: Path | None = None
+    extra_files: list[tuple[Path, str]] = []
+    final_images = list(built_images)
+
+    if linux_cfg.get("halium_initrd_url") and linux_cfg.get("rootfs_url") and deviceinfo_path.is_file():
+        cache_dir = work_dir.parent / "ut-cache"
+        stage_dir = work_dir.parent / f"ut-stage-{device.lower()}"
+        shutil.rmtree(stage_dir, ignore_errors=True)
+        stage_dir.mkdir(parents=True, exist_ok=True)
+        deviceinfo = _parse_deviceinfo(deviceinfo_path)
+
+        halium_boot = _build_halium_bootimg(work_dir, out_dir, linux_cfg, deviceinfo, dev_tree, cache_dir, stage_dir)
+        ut_system = _build_ut_rootfs_img(out_dir, linux_cfg, device, deviceinfo_path, cache_dir, stage_dir)
+
+        size_mb = int(linux_cfg.get("rootfs_size_mb") or 5120)
+        size_bytes = size_mb * 1024 * 1024
+        flash_notes = stage_dir / "FLASH_INSTRUCTIONS.txt"
+        flash_notes.write_text(
+            f"{linux_cfg['name']} - {device}\n"
+            f"Bootable package built with Halium dynparts initrd and UBports rootfs.\n\n"
+            f"Option 1 - Recovery (OrangeFox / TWRP with lptools):\n"
+            f"  Flash the *-recovery.zip file directly in recovery.\n"
+            f"  First install from Android: Format Data (type 'yes') before rebooting.\n"
+            f"  Updating same OS: no data wipe required.\n\n"
+            f"Option 2 - Fastboot (unlocked bootloader):\n"
+            f"  fastboot flash boot boot.img\n"
+            f"  fastboot flash dtbo dtbo.img\n"
+            f"  fastboot reboot fastboot\n"
+            f"  fastboot delete-logical-partition product\n"
+            f"  fastboot delete-logical-partition system_ext\n"
+            f"  fastboot resize-logical-partition system {size_bytes}\n"
+            f"  fastboot flash system system.img\n"
+            f"  fastboot flash vendor vendor.img\n"
+            f"  fastboot flash odm odm.img\n"
+            f"  fastboot -w   # first install only (wipes userdata)\n"
+            f"  fastboot reboot\n",
+            encoding="utf-8",
+        )
+        extra_files.append((flash_notes, "FLASH_INSTRUCTIONS.txt"))
+        replaced = {"boot.img": halium_boot, "halium-boot.img": halium_boot, "system.img": ut_system}
+        final_images = []
+        seen_names: set[str] = set()
+        for img in built_images:
+            cand = replaced.get(img.name, img)
+            if cand.name not in seen_names:
+                seen_names.add(cand.name)
+                final_images.append(cand)
+
     prefix = linux_cfg["archive_prefix"]
     stamp = time.strftime("%Y%m%d-%H%M")
-    bundle_path = out_dir / f"{prefix}-{device.upper()}-{stamp}.zip"
+    fastboot_zip = out_dir / f"{prefix}-{device.upper()}-{stamp}-fastboot.zip"
+    recovery_zip = out_dir / f"{prefix}-{device.upper()}-{stamp}-recovery.zip"
 
-    print(f">>> Packaging {len(built_images)} Linux OS image(s) into {bundle_path.name}...", flush=True)
-    sha_lines: list[str] = []
-    with zipfile.ZipFile(bundle_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=3, allowZip64=True) as zf:
-        for img in built_images:
-            sha_lines.append(f"{_sha256_file(img)}  {img.name}")
-            zf.write(img, arcname=img.name)
+    meta_entries: list[tuple[Path, str]] = []
+    for meta_rel in linux_cfg.get("metadata_files", []):
+        meta_path = dev_tree / meta_rel
+        if meta_path.is_file():
+            meta_entries.append((meta_path, f"{meta_path.parent.name}/{meta_path.name}"))
 
-        dev_tree = work_dir / "device" / linux_cfg["device_vendor"] / device
-        for meta_rel in linux_cfg.get("metadata_files", []):
-            meta_path = dev_tree / meta_rel
-            if meta_path.is_file():
-                zf.write(meta_path, arcname=f"{meta_path.parent.name}/{meta_path.name}")
+    sha_map = {img.name: _sha256_file(img) for img in final_images}
+    meta_sha = {arc: _sha256_file(src) for src, arc in meta_entries}
+    image_raw_sizes = {img.name: _raw_image_size(img) for img in final_images}
+    boot_img_name = "boot.img" if "boot.img" in image_raw_sizes else linux_cfg["boot_image"]
 
-        zf.writestr("SHA256SUMS", "\n".join(sha_lines) + "\n")
-    return bundle_path
+    try:
+        print(f">>> Packaging fastboot bundle: {fastboot_zip.name}...", flush=True)
+        fb_sha_lines = [f"{sha_map[img.name]}  {img.name}" for img in final_images]
+        fb_sha_lines.extend(f"{meta_sha[arc]}  {arc}" for _, arc in meta_entries)
+        with zipfile.ZipFile(fastboot_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=3, allowZip64=True) as zf:
+            for img in final_images:
+                zf.write(img, arcname=img.name)
+            for src, arc in meta_entries:
+                zf.write(src, arcname=arc)
+            for src, arc in extra_files:
+                zf.write(src, arcname=arc)
+            zf.writestr("SHA256SUMS", "\n".join(fb_sha_lines) + "\n")
+
+        print(f">>> Packaging recovery-flashable zip: {recovery_zip.name}...", flush=True)
+        rec_sha_lines = [f"{sha_map[img.name]}  images/{img.name}" for img in final_images]
+        rec_sha_lines.extend(f"{meta_sha[arc]}  {arc}" for _, arc in meta_entries)
+        max_packed_bytes = max((img.stat().st_size for img in final_images), default=0)
+        update_binary = _build_recovery_update_binary(
+            linux_cfg,
+            device,
+            image_raw_sizes,
+            boot_img_name=boot_img_name,
+            max_file_bytes=max_packed_bytes,
+        )
+        with zipfile.ZipFile(recovery_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=3, allowZip64=True) as zf:
+            zi = zipfile.ZipInfo("META-INF/com/google/android/update-binary")
+            zi.external_attr = 0o755 << 16
+            zf.writestr(zi, update_binary)
+            zf.writestr("META-INF/com/google/android/updater-script", "# Linux OS Recovery Installer\n")
+            for img in final_images:
+                zf.write(img, arcname=f"images/{img.name}")
+            for src, arc in meta_entries:
+                zf.write(src, arcname=arc)
+            for src, arc in extra_files:
+                zf.write(src, arcname=arc)
+            zf.writestr("SHA256SUMS", "\n".join(rec_sha_lines) + "\n")
+    finally:
+        if stage_dir is not None:
+            shutil.rmtree(stage_dir, ignore_errors=True)
+    return [recovery_zip, fastboot_zip]
 
 
 def build_linux(
@@ -269,13 +653,13 @@ def build_linux(
 
                 lunch_targets = linux_lunch_targets(linux_cfg, device, variant)
                 _compile_linux(work_dir, linux_cfg, lunch_targets)
-                announce_stage("package", f"Package Linux Archive ({device})")
-                bundle = _package_linux_artifacts(work_dir, linux_cfg, device)
+                announce_stage("package", f"Package Linux Archives ({device})")
+                bundles = _package_linux_artifacts(work_dir, linux_cfg, device)
 
                 remote_subdir = f"{device.upper()}/{linux_cfg['upload_subdir']}"
                 if not upload_artifacts(
                     work_dir, remote_subdir, device, "linux",
-                    sf_upload=sf_upload, gofile_upload=gofile_upload, artifact_path=bundle,
+                    sf_upload=sf_upload, gofile_upload=gofile_upload, artifact_paths=bundles,
                 ):
                     raise RuntimeError("upload failed")
 
