@@ -1,0 +1,46 @@
+From: Build Farm <build@local>
+Subject: [PATCH] frameworks/av: Disable slowJpegMode to keep JPEG stream attached during flash precapture
+
+On high-resolution CamX devices (e.g. IMX682 12MP/16MP binned at 24fps / 41.67ms
+and 64MP QCFA at 15fps / 66.7ms), minFrameDurationNs exceeds both
+kSlowJpegModeThreshold (33.4ms) in Parameters::initialize() and the
+previewFpsRange check in Parameters::set(), forcing slowJpegMode = true.
+
+With slowJpegMode = true, Camera2Client defers createJpegStreamL() until
+after triggerPrecaptureMetering() completes inside
+CaptureSequencer::manageStandardCapture(). Calling createJpegStreamL() +
+stopStream() tears down the active CamX session (PrepareForRecovery /
+InitializeOverrideSession reset to frame 0), dropping flash state so the
+flash fires before capture while the JPEG captures frame 0 with flash off
+(EXIF 0x9209 = 0x18 / "With Flash: No").
+
+Disable slowJpegMode in both Parameters::initialize() and Parameters::set()
+so the JPEG stream stays attached from preview start and precapture + flash
++ still capture run on the same live CamX session.
+
+---
+ frameworks/av/services/camera/libcameraservice/api1/client2/Parameters.cpp | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/frameworks/av/services/camera/libcameraservice/api1/client2/Parameters.cpp b/frameworks/av/services/camera/libcameraservice/api1/client2/Parameters.cpp
+index 1111111..2222222 100644
+--- a/frameworks/av/services/camera/libcameraservice/api1/client2/Parameters.cpp
++++ b/frameworks/av/services/camera/libcameraservice/api1/client2/Parameters.cpp
+@@ -948,7 +948,7 @@ status_t Parameters::initialize(CameraDeviceBase *device, int deviceVersion) {
+     int64_t minFrameDurationNs = getJpegStreamMinFrameDurationNs(maxJpegSize);
+ 
+     slowJpegMode = false;
+-    if (minFrameDurationNs > kSlowJpegModeThreshold) {
++    if (false && minFrameDurationNs > kSlowJpegModeThreshold) {
+         slowJpegMode = true;
+         // Slow jpeg devices does not support video snapshot without
+         // slowing down preview.
+@@ -2047,7 +2047,7 @@ status_t Parameters::set(const String8& paramString) {
+     slowJpegMode = false;
+     Size pictureSize = { pictureWidth, pictureHeight };
+     int64_t minFrameDurationNs = getJpegStreamMinFrameDurationNs(pictureSize);
+-    if (previewFpsRange[1] > 1e9/minFrameDurationNs + FPS_MARGIN) {
++    if (false && previewFpsRange[1] > 1e9/minFrameDurationNs + FPS_MARGIN) {
+         slowJpegMode = true;
+     }
+     if (isDeviceZslSupported || slowJpegMode ||
