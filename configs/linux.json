@@ -26,7 +26,7 @@
     "upload_subdir": "Linux/UbuntuTouch-11.0",
     "archive_prefix": "UbuntuTouch-Halium11",
     "lunch_targets": ["halium_{device}-{variant}", "lineage_{device}-{variant}"],
-    "build_targets": ["halium-boot", "dtboimage", "systemimage", "vendorimage", "odmimage"],
+    "build_targets": ["bootimage", "dtboimage", "systemimage", "vendorimage", "odmimage"],
     "optional_targets": ["vbmetaimage"],
     "devices": {
       "RMX2170": {

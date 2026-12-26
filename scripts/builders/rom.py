@@ -26,7 +26,7 @@ from builders.common import (
     upload_artifacts,
 )
 from builders.locks import soong_build_lock
-from shared.config import active_disk_mount, rebase_work_dir
+from shared.config import active_disk_mount, ccache_shell_commands, rebase_work_dir
 
 
 def rom_lunch_targets(ver_cfg: dict, device: str, variant: str) -> list[str]:
@@ -82,13 +82,7 @@ def compile_rom(
     commands = [
         "set -o pipefail",
         "source build/envsetup.sh",
-        "export USE_CCACHE=1",
-        'export CCACHE_DIR="$HOME/.ccache"',
-        'export CCACHE_EXEC="$(which ccache)"',
-        'export CCACHE_MAXSIZE="15G"',
-        'readonly CCACHE_MAXSIZE="15G" 2>/dev/null || true',
-        'ccache -M 15G >/dev/null 2>&1 || true',
-        'ccache -o max_size=15G >/dev/null 2>&1 || true',
+        *ccache_shell_commands(),
         "export SOONG_INCREMENTAL_ANALYSIS=true",
         f"{{ {lunch_step}; }}",
     ]

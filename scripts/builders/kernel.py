@@ -10,7 +10,7 @@ import subprocess
 import time
 from pathlib import Path
 
-from shared.config import rebase_work_dir, resolve_kernel_flavors
+from shared.config import get_ccache_size, rebase_work_dir, resolve_kernel_flavors
 from builders.common import announce_batch_start, announce_stage, banner, build_disk_banner_line, build_target_session, invoke_helper, run_command, shell_join, upload_artifacts
 from builders.locks import kernel_parallel_budget
 
@@ -229,6 +229,7 @@ def build_standalone_kernel(
     if prio_prefix:
         print(f">>> [PARALLEL] Soong build active; running kernel compile in gentle lane (-j{nproc}, nice/ionice).", flush=True)
     cc_cmd = "ccache clang" if shutil.which("ccache") else "clang"
+    ccache_cap = get_ccache_size()
     build_env = {
         "PATH": f"{clang_dir / 'bin'}:{gcc_dir / 'bin'}:{os.environ.get('PATH', '')}",
         "ARCH": "arm64",
@@ -237,12 +238,15 @@ def build_standalone_kernel(
         "CROSS_COMPILE": "aarch64-linux-gnu-",
         "USE_CCACHE": "1",
         "CCACHE_DIR": str(Path.home() / ".ccache"),
+        "CCACHE_MAXSIZE": ccache_cap,
     }
 
     make_common = f"O={shlex.quote(str(kout_dir))} ARCH=arm64 LLVM=1 LLVM_IAS=1"
     announce_stage("compile", f"Compile Kernel ({kernel_branch})")
     run_command(
-        f"ccache -M 15G >/dev/null 2>&1 || true; clang --version | head -n 1 && make {make_common} {shlex.quote(defconfig)}",
+        f"ccache -M {shlex.quote(ccache_cap)} >/dev/null 2>&1 || true; "
+        f"ccache -o max_size={shlex.quote(ccache_cap)} >/dev/null 2>&1 || true; "
+        f"clang --version | head -n 1 && make {make_common} {shlex.quote(defconfig)}",
         cwd=src_dir,
         env=build_env,
         label=f">>> Configuring {defconfig}",

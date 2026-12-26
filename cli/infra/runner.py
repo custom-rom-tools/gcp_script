@@ -29,7 +29,7 @@ from cli.infra.gcloud import REPO_ROOT
 from cli.infra.link import BUILD_RESULT_FILE, cache_upload_links, publish_upload_links, read_build_result
 from cli.infra.ssh import VM_SHUTDOWN_STATES, get_vm_state, is_mac_screen_locked, reset_ssh_control_sockets, vm_exec, vm_exec_tty, vm_push, wait_for_ssh_reconnect, wait_while_mac_locked
 from cli.infra.vm import ensure_running, ensure_vm_online
-from shared.config import get_work_folder, kernel_artifact_target, load_config, load_config_tokens, resolve_entry, resolve_kernel_flavors
+from shared.config import ccache_shell_commands, get_ccache_size, get_work_folder, kernel_artifact_target, load_config, load_config_tokens, resolve_entry, resolve_kernel_flavors
 
 REMOTE_FARM = "~/.gcp_farm"
 _HOST_DIR = REPO_ROOT / "scripts" / "host"
@@ -554,14 +554,12 @@ def _runner_script(command: str, branch: str, mount_point: str, variant: str,
     notify_queue = f"/tmp/.gcp_notify_batch_queue_{effective_job_id}.json"
     cancel_marker = f"/tmp/.gcp_cancel_notified_{effective_job_id}"
 
-    ccache_block = "" if is_reupload else """export CCACHE_MAXSIZE=15G
-readonly CCACHE_MAXSIZE 2>/dev/null || true
-ccache -M 15G >/dev/null 2>&1 || true
-ccache -o max_size=15G >/dev/null 2>&1 || true
-BOOT_AVAIL_MB=$(df -Pm / | awk 'NR==2{print $4}')
+    ccache_lines = "\n".join(ccache_shell_commands())
+    ccache_block = "" if is_reupload else f"""{ccache_lines}
+BOOT_AVAIL_MB=$(df -Pm / | awk 'NR==2{{print $4}}')
 OTHER_JOBS=$(find /run/gcp-build-jobs -maxdepth 1 -name '*.json' ! -name "$(basename "$GCP_BUILD_JOB_FILE")" 2>/dev/null | wc -l)
-if [ -n "$BOOT_AVAIL_MB" ] && [ "$BOOT_AVAIL_MB" -lt 3072 ] 2>/dev/null && [ "${OTHER_JOBS:-0}" -eq 0 ]; then
-    echo ">>> Boot disk only ${BOOT_AVAIL_MB}MB free: clearing ccache before build..."
+if [ -n "$BOOT_AVAIL_MB" ] && [ "$BOOT_AVAIL_MB" -lt 3072 ] 2>/dev/null && [ "${{OTHER_JOBS:-0}}" -eq 0 ]; then
+    echo ">>> Boot disk only ${{BOOT_AVAIL_MB}}MB free: clearing ccache before build..."
     ccache -C >/dev/null 2>&1 || rm -rf "$HOME/.ccache"
 fi"""
 

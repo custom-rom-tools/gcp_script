@@ -26,7 +26,7 @@ from builders.common import (
     upload_artifacts,
 )
 from builders.locks import soong_build_lock
-from shared.config import rebase_work_dir
+from shared.config import ccache_shell_commands, rebase_work_dir
 
 LINUX_IMAGES = (
     "boot.img",
@@ -121,13 +121,7 @@ def _compile_linux(
         "set -o pipefail",
         "export ALLOW_MISSING_DEPENDENCIES=true",
         'export LC_ALL="C.UTF-8"',
-        "export USE_CCACHE=1",
-        'export CCACHE_DIR="$HOME/.ccache"',
-        'export CCACHE_EXEC="$(which ccache)"',
-        'export CCACHE_MAXSIZE="15G"',
-        'readonly CCACHE_MAXSIZE="15G" 2>/dev/null || true',
-        'ccache -M 15G >/dev/null 2>&1 || true',
-        'ccache -o max_size=15G >/dev/null 2>&1 || true',
+        *ccache_shell_commands(),
         "set +e; source build/envsetup.sh; set -e",
         f"{{ {lunch_chain}; }}",
     ]

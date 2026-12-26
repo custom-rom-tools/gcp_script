@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
 from copy import deepcopy
 from pathlib import Path
 
@@ -214,6 +215,36 @@ def get_device_order() -> list[str]:
         return list(load_config("vm_preset").get("device_order", []))
     except FileNotFoundError:
         return []
+
+
+def get_ccache_size(default: str = "20G") -> str:
+    """Return configured ccache cap (e.g. '20G') from configs/vm_preset.json."""
+    try:
+        raw = load_config("vm_preset").get("ccache_size", "")
+    except Exception:
+        raw = ""
+    val = str(raw).strip()
+    if not val:
+        return default
+    m = re.fullmatch(r"(\d+(?:\.\d+)?)\s*(?:([kKmMgGtT])[iI]?[bB]?)?", val)
+    if not m:
+        return val
+    num, unit = m.group(1), (m.group(2) or "G").upper()
+    return f"{num}{unit}"
+
+
+def ccache_shell_commands() -> list[str]:
+    """Return shell commands enabling ccache with the configured max size."""
+    size = shlex.quote(get_ccache_size())
+    return [
+        "export USE_CCACHE=1",
+        'export CCACHE_DIR="$HOME/.ccache"',
+        'export CCACHE_EXEC="$(which ccache)"',
+        f"export CCACHE_MAXSIZE={size}",
+        f"readonly CCACHE_MAXSIZE={size} 2>/dev/null || true",
+        f"ccache -M {size} >/dev/null 2>&1 || true",
+        f"ccache -o max_size={size} >/dev/null 2>&1 || true",
+    ]
 
 
 DEVICE_ORDER = get_device_order()

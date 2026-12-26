@@ -83,33 +83,64 @@ if [ -z "$(git config --global user.email 2>/dev/null)" ]; then
 fi
 git config --global color.ui auto
 
-# Persistent ccache on the boot disk (enforced 15 GB cap, system-wide)
+# Persistent ccache on the boot disk (cap configured via configs/vm_preset.json)
+CCACHE_CAP=""
+for _preset in "$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/configs/vm_preset.json" \
+               "$HOME/.gcp_farm/configs/vm_preset.json" \
+               "$HOME/vm_preset.json"; do
+    if [ -f "$_preset" ]; then
+        CCACHE_CAP=$(python3 - "$_preset" <<'EOF_CC' 2>/dev/null || true
+import json, re, sys
+try:
+    raw = str(json.load(open(sys.argv[1], encoding="utf-8")).get("ccache_size", "")).strip()
+    m = re.fullmatch(r"(\d+(?:\.\d+)?)\s*(?:([kKmMgGtT])[iI]?[bB]?)?", raw)
+    if m:
+        print(f"{m.group(1)}{(m.group(2) or 'G').upper()}")
+    elif raw:
+        print(raw)
+except Exception:
+    pass
+EOF_CC
+)
+        [ -n "$CCACHE_CAP" ] && break
+    fi
+done
+CCACHE_CAP="${CCACHE_CAP:-20G}"
+CCACHE_CAP_CONF=$(python3 - "$CCACHE_CAP" <<'EOF_CONF' 2>/dev/null || echo "$CCACHE_CAP"
+import re, sys
+v = sys.argv[1].strip()
+m = re.fullmatch(r"(\d+)([KMGT])", v, re.I)
+print(f"{m.group(1)}.0{m.group(2).upper()}" if m else v)
+EOF_CONF
+)
+echo "Configuring ccache max_size=${CCACHE_CAP}..."
+
 mkdir -p "$HOME/.ccache"
-ccache -M 15G
-ccache -o max_size=15G
+ccache -M "$CCACHE_CAP"
+ccache -o max_size="$CCACHE_CAP"
 ccache -o compression=true
 
 # Enforce in ~/.ccache/ccache.conf
-cat << 'EOF' > "$HOME/.ccache/ccache.conf"
-max_size = 15.0G
+cat << EOF > "$HOME/.ccache/ccache.conf"
+max_size = ${CCACHE_CAP_CONF}
 compression = true
 EOF
 
 # Enforce OS-level default in /etc/ccache.conf
 sudo mkdir -p /etc
-sudo tee /etc/ccache.conf > /dev/null << 'EOF'
-max_size = 15.0G
+sudo tee /etc/ccache.conf > /dev/null << EOF
+max_size = ${CCACHE_CAP_CONF}
 compression = true
 EOF
 
 # Enforce system-wide in /etc/profile.d/ccache.sh (no override allowed)
-sudo tee /etc/profile.d/ccache.sh > /dev/null << 'EOF'
-export CCACHE_DIR="${HOME}/.ccache"
-export CCACHE_MAXSIZE="15G"
+sudo tee /etc/profile.d/ccache.sh > /dev/null << EOF
+export CCACHE_DIR="\${HOME}/.ccache"
+export CCACHE_MAXSIZE="${CCACHE_CAP}"
 readonly CCACHE_MAXSIZE
 export USE_CCACHE=1
-export CCACHE_EXEC="$(which ccache 2>/dev/null || echo /usr/bin/ccache)"
-export PATH="/usr/lib/ccache:${PATH}"
+export CCACHE_EXEC="\$(which ccache 2>/dev/null || echo /usr/bin/ccache)"
+export PATH="/usr/lib/ccache:\${PATH}"
 EOF
 sudo chmod 644 /etc/profile.d/ccache.sh
 
@@ -118,15 +149,15 @@ sed -i '/# Android Build Environment (CCache on Boot Disk)/,/ANDROID_JACK_VM_ARG
 sed -i '/USE_CCACHE/d' "$HOME/.bashrc" 2>/dev/null || true
 sed -i '/CCACHE_MAXSIZE/d' "$HOME/.bashrc" 2>/dev/null || true
 
-cat << 'EOF' >> "$HOME/.bashrc"
+cat << EOF >> "$HOME/.bashrc"
 
-# Android Build Environment (CCache on Boot Disk - 15GB cap enforced)
+# Android Build Environment (CCache on Boot Disk - ${CCACHE_CAP} cap enforced)
 export USE_CCACHE=1
-export CCACHE_DIR="$HOME/.ccache"
-export CCACHE_EXEC="$(which ccache 2>/dev/null || echo /usr/bin/ccache)"
-export CCACHE_MAXSIZE="15G"
+export CCACHE_DIR="\$HOME/.ccache"
+export CCACHE_EXEC="\$(which ccache 2>/dev/null || echo /usr/bin/ccache)"
+export CCACHE_MAXSIZE="${CCACHE_CAP}"
 readonly CCACHE_MAXSIZE
-export PATH="/usr/lib/ccache:$PATH"
+export PATH="/usr/lib/ccache:\$PATH"
 export ANDROID_JACK_VM_ARGS="-Dfile.encoding=UTF-8 -XX:+TieredCompilation -Xmx4G"
 EOF
 

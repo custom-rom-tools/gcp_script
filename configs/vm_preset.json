@@ -3,6 +3,7 @@
   "default_machine_type": "t2d-standard-16",
   "default_timezone": "Asia/Kolkata",
   "default_instance_name": "rom-build-farm",
+  "ccache_size": "20G",
   "device_order": [
     "RMX2170",
     "RMX2061",

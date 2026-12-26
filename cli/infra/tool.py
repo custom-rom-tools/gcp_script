@@ -281,6 +281,7 @@ def setup_environment(vm: dict) -> bool:
         REPO_ROOT / "scripts" / "idle_watchdog.sh",
         REPO_ROOT / "scripts" / "host" / "vm_net_speed.sh",
         REPO_ROOT / "scripts" / "host" / "tmux.conf",
+        REPO_ROOT / "configs" / "vm_preset.json",
     ]
     missing = [str(p) for p in local_assets if not p.is_file()]
     if missing:
