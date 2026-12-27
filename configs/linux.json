@@ -17,21 +17,30 @@
     "work_dir": "/mnt/linux/halium-11.0",
     "base_manifest_url": "https://github.com/Halium/android.git",
     "base_manifest_branch": "halium-11.0",
-    "device_manifest_url": "https://github.com/realme-atoll/RMX2170-manifest.git",
+    "device_manifest_url": "https://github.com/realme-atoll/{device}-manifest.git",
     "device_manifest_branch": "halium/11.0",
     "device_vendor": "realme",
     "shared_device": "sm7125",
     "shared_common_device": "sm7125-common",
     "kernel_config_path": "kernel/{vendor}/{shared_device}/arch/arm64/configs/{config}",
-    "upload_subdir": "Linux/UbuntuTouch-11.0",
-    "archive_prefix": "UbuntuTouch-Halium11",
-    "lunch_targets": ["halium_{device}-{variant}", "lineage_{device}-{variant}"],
+    "upload_subdir": "Linux/UbuntuTouch",
+    "lunch_targets": ["halium_{device}-{variant}"],
     "build_targets": ["bootimage", "dtboimage", "systemimage", "vendorimage", "odmimage"],
     "optional_targets": ["vbmetaimage"],
     "devices": {
+      "RMX2061": {
+        "name": "Realme 6 Pro",
+        "codename": "RMX2061",
+        "kernel_config": "atoll_defconfig"
+      },
       "RMX2170": {
         "name": "Realme 7 Pro",
         "codename": "RMX2170",
+        "kernel_config": "atoll_defconfig"
+      },
+      "RMX3081": {
+        "name": "Realme 8 Pro",
+        "codename": "RMX3081",
         "kernel_config": "atoll_defconfig"
       }
     }
@@ -55,8 +64,7 @@
     "shared_device": "sm7125",
     "shared_common_device": "sm7125-common",
     "kernel_config_path": "kernel/{vendor}/{shared_device}/arch/arm64/configs/{config}",
-    "upload_subdir": "Linux/SailfishOS-18.1",
-    "archive_prefix": "SailfishOS-Hybris18.1",
+    "upload_subdir": "Linux/SailfishOS",
     "lunch_targets": ["lineage_{device}-{variant}"],
     "build_targets": ["hybris-hal", "hybris-boot", "dtboimage"],
     "optional_targets": ["systemimage", "vendorimage", "odmimage", "droidmedia", "libui_compat_layer"],
