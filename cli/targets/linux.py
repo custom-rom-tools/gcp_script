@@ -9,7 +9,7 @@ import sys
 from cli.infra.disk import MOUNT_POINTS, resolve_build_disk
 from cli.infra.runner import dispatch_build
 from cli.ui.prompts import (
-    CYAN, DEVICE_ACTION_DOWNLOAD, DEVICE_ACTION_REUPLOAD, GREEN, NC, RED, YELLOW,
+    CYAN, DEVICE_ACTION_DOWNLOAD, DEVICE_ACTION_REUPLOAD, GREEN, NC, RED,
     clear_screen, pause, print_divider, print_header,
     prompt_build_options, prompt_build_variant, prompt_simple_device, read_input,
 )
@@ -34,10 +34,14 @@ def _linux_archive_pattern(target: str | None = None) -> str:
 
 
 def _linux_download_specs() -> dict[str, dict]:
+    boot_imgs = list(dict.fromkeys(
+        str(cfg.get("boot_image") or f"{cfg['os_type']}-boot.img")
+        for cfg in LINUX_CONFIG.values()
+    ))
     shared_patterns = [
         *_linux_archive_pattern().split(),
         "*.zip",
-        *(f"{cfg['os_type']}-boot.img" for cfg in LINUX_CONFIG.values()),
+        *boot_imgs,
         "boot.img", "dtbo.img", "system.img", "vendor.img", "odm.img",
         "*sha256*", "*md5*",
     ]
@@ -50,17 +54,20 @@ def _linux_download_specs() -> dict[str, dict]:
             "name_filter": "-not -iname '*target_files*' -not -iname '*symbols*' -not -iname 'ota*'",
         }
     }
+    prefix_hints = {"ubuntu": "UbuntuTouch", "sailfish": "SailfishOS", "droidian": "Droidian"}
     for key, cfg in LINUX_CONFIG.items():
         os_type = cfg["os_type"]
+        boot_img = str(cfg.get("boot_image") or f"{os_type}-boot.img")
+        hint = prefix_hints.get(key, key)
         specs[f"linux-{key}"] = {
             "label": f"{cfg['name']} Builds",
             "patterns": [
                 *_linux_archive_pattern(key).split(),
-                f"*{os_type}*.zip", f"{os_type}-boot.img", "boot.img", "dtbo.img",
+                f"*{hint}*.zip", f"*{key}*.zip", boot_img, "boot.img", "dtbo.img",
                 "system.img", "vendor.img", "odm.img", "*sha256*", "*md5*",
             ],
             "roots": f"{MOUNT_POINTS['linux']} {MOUNT_POINTS['rom']} /tmp",
-            "path_filter": f"-path '*/{key}*'",
+            "path_filter": f"\\( -ipath '*/{hint}*' -o -ipath '*/{key}*' \\)",
             "name_filter": "-not -iname '*target_files*' -not -iname '*symbols*' -not -iname 'ota*'",
         }
     return specs
@@ -129,37 +136,14 @@ def submenu_linux_builds(vm: dict) -> None:
         for idx, (_key, cfg) in enumerate(entries, 1):
             branch = cfg.get("device_manifest_branch", "")
             print(f"   {GREEN}{idx}){NC} {cfg['name']}  {CYAN}[{branch}]{NC}")
-        all_num = len(entries) + 1
-        if len(entries) > 1:
-            print(f"   {GREEN}{all_num}){NC} {YELLOW}Batch Sequential ({names}){NC}")
         print(f"\n   {CYAN}0){NC} Back\n   {RED}q){NC} Quit")
         print_divider()
 
-        max_opt = all_num if len(entries) > 1 else len(entries)
+        max_opt = len(entries)
         choice = read_input(f" Select option [0-{max_opt}, q, default: 1]: ").strip().lower() or "1"
         if choice == "0":
             return
-        if len(entries) > 1 and choice == str(all_num):
-            first_key = entries[0][0]
-            while True:
-                device = prompt_linux_device(names, first_key, show_artifact_actions=True)
-                if device in (DEVICE_ACTION_REUPLOAD, DEVICE_ACTION_DOWNLOAD):
-                    from cli.ui.ops_menu import run_existing_artifact_action
-
-                    action = "reupload" if device == DEVICE_ACTION_REUPLOAD else "download"
-                    run_existing_artifact_action(
-                        vm,
-                        "linux",
-                        action,
-                        "Linux OS",
-                        lambda: prompt_linux_device(names, first_key),
-                    )
-                    continue
-                if not device:
-                    break
-                _run_linux_build(vm, "all", f"All Linux OS ({device})", device)
-                break
-        elif choice.isdigit() and 1 <= int(choice) <= len(entries):
+        if choice.isdigit() and 1 <= int(choice) <= len(entries):
             l_key, l_cfg = entries[int(choice) - 1]
             while True:
                 device = prompt_linux_device(l_cfg["name"], l_key, show_artifact_actions=True)
@@ -244,18 +228,18 @@ def run_cli(vm: dict, add_upload_args, dispatch_options, forced_target: str = ""
     default_dev = def_devs[0] if def_devs else ""
 
     parser = argparse.ArgumentParser(prog="./gcp_menu.sh linux")
-    parser.add_argument("--linux", "--os", dest="linux", default=forced_target or default_linux, help=f"Linux OS target: {', '.join(linux_data)}, all")
+    parser.add_argument("--linux", "--os", dest="linux", default=forced_target or default_linux, help=f"Linux OS target: {', '.join(linux_data)}")
     parser.add_argument("--dev", "--device", default=default_dev, help="Target device")
     parser.add_argument("--type", "--variant", default="", help="Variant: userdebug, user, eng")
     add_upload_args(parser)
     args = parser.parse_args(sys.argv[2:])
 
     l_key = str(args.linux).lower()
-    if l_key != "all" and "," not in l_key:
+    if "," not in l_key:
         try:
             l_key = resolve_entry(linux_data, l_key, "Linux OS")
         except KeyError:
-            sys.exit(f"Unknown Linux OS '{args.linux}'. Choose from: {', '.join(linux_data)}, all")
+            sys.exit(f"Unknown Linux OS '{args.linux}'. Choose from: {', '.join(linux_data)}")
 
     cfg = linux_data.get(l_key, linux_data.get(default_linux, {}))
     variant = args.type or os.environ.get("BUILD_VARIANT", "").strip().lower() or cfg["default_variant"]

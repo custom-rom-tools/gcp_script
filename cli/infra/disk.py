@@ -678,6 +678,12 @@ if mountpoint -q {mp}; then
 fi
 if ! mountpoint -q {mp}; then
     sudo mount -o discard,defaults,noatime,nofail "$REAL_DEV" {mp}
+elif findmnt -rn -M {mp} -o OPTIONS 2>/dev/null | tr ',' '\\n' | grep -qx 'ro'; then
+    sudo mount -o remount,rw,discard,noatime {mp} || {{
+        sudo swapoff {mp}/swapfile 2>/dev/null || true
+        sudo umount {mp} 2>/dev/null || sudo umount -l {mp} 2>/dev/null || true
+        sudo mount -o discard,defaults,noatime,nofail "$REAL_DEV" {mp}
+    }}
 fi
 sudo resize2fs "$REAL_DEV" 2>/dev/null || true
 sudo chown $USER:$USER {mp} 2>/dev/null || true

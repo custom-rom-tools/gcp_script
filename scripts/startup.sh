@@ -14,6 +14,8 @@ mount_secondary_disk() {
             mkdir -p "$mount_pt"
             if ! mountpoint -q "$mount_pt"; then
                 mount -o discard,defaults,noatime,nofail "$dev" "$mount_pt" 2>/dev/null || true
+            elif findmnt -rn -M "$mount_pt" -o OPTIONS 2>/dev/null | tr ',' '\n' | grep -qx 'ro'; then
+                mount -o remount,rw,discard,noatime "$mount_pt" 2>/dev/null || true
             fi
             resize2fs "$dev" 2>/dev/null || true
             break

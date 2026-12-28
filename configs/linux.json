@@ -7,6 +7,7 @@
   "ubuntu": {
     "name": "Ubuntu Touch 24.04 (Halium 11.0)",
     "os_type": "halium",
+    "adaptation_repo": "ubuntu-touch-{vendor}-{common}",
     "boot_image": "halium-boot.img",
     "metadata_files": ["halium/deviceinfo"],
     "patch_script": "hybris-patches/apply-patches.sh",
@@ -48,6 +49,7 @@
   "sailfish": {
     "name": "Sailfish OS (Hybris 18.1)",
     "os_type": "hybris",
+    "adaptation_repo": "droid-config-{vendor}-{common}",
     "boot_image": "hybris-boot.img",
     "metadata_files": ["hybris/hadk.env"],
     "patch_script": "hybris-patches/apply-patches.sh",
@@ -58,7 +60,7 @@
     "work_dir": "/mnt/linux/hybris-18.1",
     "base_manifest_url": "https://github.com/mer-hybris/android.git",
     "base_manifest_branch": "hybris-18.1",
-    "device_manifest_url": "https://github.com/realme-atoll/RMX2170-manifest.git",
+    "device_manifest_url": "https://github.com/realme-atoll/{device}-manifest.git",
     "device_manifest_branch": "hybris/18.1",
     "device_vendor": "realme",
     "shared_device": "sm7125",
@@ -67,15 +69,89 @@
     "upload_subdir": "Linux/SailfishOS",
     "lunch_targets": ["lineage_{device}-{variant}"],
     "build_targets": ["hybris-hal", "hybris-boot", "dtboimage"],
-    "optional_targets": ["systemimage", "vendorimage", "odmimage", "droidmedia", "libui_compat_layer"],
+    "sailfish_release": "5.2.0.23",
+    "platform_sdk_root": "/mnt/linux/sailfishos",
+    "vendor_hal_targets": [
+      "android.hardware.audio.service",
+      "android.hardware.biometrics.fingerprint@2.1-service.realme_sm7125",
+      "android.hardware.camera.provider@2.4-service_64",
+      "android.hardware.graphics.composer@2.4-service",
+      "android.hardware.light@2.0-service.realme_sm7125",
+      "android.hardware.sensors@2.0-service.multihal",
+      "android.hardware.usb@1.0-service",
+      "android.hardware.vibrator@1.0-service",
+      "android.hardware.nfc@1.2-service",
+      "android.hardware.cas@1.2-service",
+      "android.hardware.drm@1.3-service.clearkey",
+      "android.hardware.media.omx@1.0-service",
+      "hostapd",
+      "wpa_supplicant"
+    ],
+    "optional_targets": ["vendorimage-nodeps", "odmimage", "droidmedia", "libui_compat_layer"],
     "optional_target_paths": {
       "droidmedia": "external/droidmedia",
       "libui_compat_layer": "external/libui_compat_layer"
     },
     "devices": {
+      "RMX2061": {
+        "name": "Realme 6 Pro",
+        "codename": "RMX2061",
+        "kernel_config": "atoll_defconfig"
+      },
       "RMX2170": {
         "name": "Realme 7 Pro",
         "codename": "RMX2170",
+        "kernel_config": "atoll_defconfig"
+      },
+      "RMX3081": {
+        "name": "Realme 8 Pro",
+        "codename": "RMX3081",
+        "kernel_config": "atoll_defconfig"
+      }
+    }
+  },
+  "droidian": {
+    "name": "Droidian 101 (Halium 11.0)",
+    "os_type": "droidian",
+    "adaptation_repo": "adaptation-droidian-{vendor}-{common}",
+    "boot_image": "halium-boot.img",
+    "api_level": 30,
+    "rootfs_version": "101.20261023",
+    "rootfs_release_api": "https://api.github.com/repos/droidian-images/droidian/releases/tags/droidian/101.20261023",
+    "rootfs_url": "https://github.com/droidian-images/droidian/releases/download/droidian/101.20261023/droidian-OFFICIAL-phosh-phone-rootfs-api30-arm64-101.20261023_20261022.zip",
+    "metadata_files": ["halium/deviceinfo"],
+    "patch_script": "hybris-patches/apply-patches.sh",
+    "kernel_config_verifiers": [
+      "halium/halium-boot/check-kernel-config",
+      "mer-kernel-check/mer_verify_kernel_config"
+    ],
+    "work_dir": "/mnt/linux/halium-11.0",
+    "base_manifest_url": "https://github.com/Halium/android.git",
+    "base_manifest_branch": "halium-11.0",
+    "device_manifest_url": "https://github.com/realme-atoll/{device}-manifest.git",
+    "device_manifest_branch": "halium/11.0",
+    "device_vendor": "realme",
+    "shared_device": "sm7125",
+    "shared_common_device": "sm7125-common",
+    "kernel_config_path": "kernel/{vendor}/{shared_device}/arch/arm64/configs/{config}",
+    "upload_subdir": "Linux/Droidian",
+    "lunch_targets": ["halium_{device}-{variant}"],
+    "build_targets": ["bootimage", "dtboimage", "systemimage", "vendorimage", "odmimage"],
+    "optional_targets": ["vbmetaimage"],
+    "devices": {
+      "RMX2061": {
+        "name": "Realme 6 Pro",
+        "codename": "RMX2061",
+        "kernel_config": "atoll_defconfig"
+      },
+      "RMX2170": {
+        "name": "Realme 7 Pro",
+        "codename": "RMX2170",
+        "kernel_config": "atoll_defconfig"
+      },
+      "RMX3081": {
+        "name": "Realme 8 Pro",
+        "codename": "RMX3081",
         "kernel_config": "atoll_defconfig"
       }
     }

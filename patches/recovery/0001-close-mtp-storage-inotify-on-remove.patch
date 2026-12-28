@@ -1,0 +1,39 @@
+Subject: [PATCH] recovery/mtp: Destroy removed MtpStorage to stop leaking inotify watches on /data
+
+MtpServer::removeStorage() only erases the pointer from mStorages without
+deleting the MtpStorage instance, so ~MtpStorage() never runs to stop
+inotify_thread, remove watches, or close inotify_fd. In addition,
+MTP_MESSAGE_ADD_STORAGE appends a new MtpStorage without removing an
+existing entry for the same storage_id, leaking extra inotify watches on
+/data/media across Format Data and Mount cycles in both OrangeFox and TWRP.
+
+Delete each removed MtpStorage outside MtpServer::mMutex and replace any
+existing entry for the same non-zero storage_id before adding a new one.
+
+diff --git a/mtp/ffs/mtp_MtpServer.cpp b/mtp/ffs/mtp_MtpServer.cpp
+--- a/mtp/ffs/mtp_MtpServer.cpp
++++ b/mtp/ffs/mtp_MtpServer.cpp
+@@ -169,11 +169,12 @@ void twmtp_MtpServer::remove_storage(int storageId)
+ 	android::Mutex sMutex;
+ 	android::Mutex::Autolock autoLock(sMutex);
+ 
+-	if (server) {
+-		MtpStorage* storage = server->getStorage(storageId);
+-		if (storage) {
++	if (server && storageId != 0) {
++		MtpStorage* storage = nullptr;
++		while ((storage = server->getStorage(storageId)) != nullptr) {
+ 			MTPD("twmtp_MtpServer::remove_storage calling removeStorage\n");
+ 			server->removeStorage(storage);
++			delete storage;
+ 		}
+ 	} else
+ 		MTPD("server is null in remove_storage");
+@@ -196,6 +197,7 @@ int twmtp_MtpServer::mtppipe_thread(void)
+ 			if (mtp_message.message_type == MTP_MESSAGE_ADD_STORAGE) {
+ 				MTPI("mtppipe add storage %i '%s'\n", mtp_message.storage_id, mtp_message.path);
+ 				if (mtp_message.storage_id) {
++					remove_storage(mtp_message.storage_id);
+ 					bool removable = false;
+ 					MtpStorage* storage = new MtpStorage(mtp_message.storage_id, &mtp_message.path[0], &mtp_message.display[0], removable, mtp_message.maxFileSize, refserver);
+ 					server->addStorage(storage);

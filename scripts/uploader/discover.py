@@ -294,7 +294,10 @@ def discover_candidates(search_dir: Path, build_type: str, remote_subdir: str = 
             candidates.append(linux_zips[0])
         else:
             image_names = [
-                *(f"{cfg['os_type']}-boot.img" for cfg in load_config("linux").values()),
+                *dict.fromkeys(
+                    str(cfg.get("boot_image") or f"{cfg['os_type']}-boot.img")
+                    for cfg in load_config("linux").values()
+                ),
                 "boot.img", "dtbo.img",
             ]
             for img_name in image_names:

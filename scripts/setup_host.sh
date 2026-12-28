@@ -191,6 +191,8 @@ mount_secondary_disk() {
             sudo mkdir -p "$mount_pt"
             if ! mountpoint -q "$mount_pt"; then
                 sudo mount -o discard,defaults,noatime,nofail "$real_dev" "$mount_pt"
+            elif findmnt -rn -M "$mount_pt" -o OPTIONS 2>/dev/null | tr ',' '\n' | grep -qx 'ro'; then
+                sudo mount -o remount,rw,discard,noatime "$mount_pt"
             fi
             sudo resize2fs "$real_dev" 2>/dev/null || true
             sudo chown "$USER:$USER" "$mount_pt"
