@@ -381,14 +381,6 @@ def load_port_rom_names() -> list[str]:
     return load_config_tokens("port_rom.json", include_display=False)
 
 
-def load_port_rom_keys() -> list[str]:
-    """Return canonical Port ROM keys from port_rom.json."""
-    try:
-        return [k.lower() for k, v in load_config("port_rom.json").items() if isinstance(v, dict)]
-    except Exception:
-        return []
-
-
 def build_alias_map(cfg_name: str, extra_map: dict[str, str] | None = None) -> dict[str, str]:
     """Build {alias/key/name_lower -> canonical_key} from a config file."""
     mapping: dict[str, str] = {}
@@ -407,16 +399,6 @@ def build_alias_map(cfg_name: str, extra_map: dict[str, str] | None = None) -> d
         for alias in cfg.get("aliases", []):
             mapping[str(alias).strip().lower()] = canonical
     return mapping
-
-
-def get_device_label_map() -> dict[str, str]:
-    """Collect ``{device_code: codename}`` across all target configs."""
-    labels: dict[str, str] = {}
-    for cfg_name in TARGET_CONFIGS:
-        for dev, dcfg in _iter_config_devices(cfg_name):
-            if dev not in labels and isinstance(dcfg, dict) and dcfg.get("codename"):
-                labels[dev] = str(dcfg["codename"])
-    return labels
 
 
 def load_rom_options() -> list[tuple[str, str, dict]]:

@@ -16,10 +16,7 @@ CYAN = "\033[1;36m"
 GREEN = "\033[1;32m"
 YELLOW = "\033[1;33m"
 RED = "\033[1;31m"
-BLUE = "\033[1;34m"
 CATEGORY_BLUE = "\033[38;5;33m"
-MAGENTA = "\033[1;35m"
-WHITE = "\033[97m"
 BOLD = "\033[1m"
 DIM = "\033[2m"
 NC = "\033[0m"
@@ -29,7 +26,6 @@ DEVICE_ACTION_DOWNLOAD = "__download__"
 DIVIDER = "=" * 65
 THIN_DIVIDER = "-" * 65
 ANSI_ESCAPE = re.compile(r"\033\[[0-?]*[ -/]*[@-~]")
-PREFERRED_DEVICE_ORDER = tuple(DEVICE_ORDER[:2])
 
 
 def clear_screen() -> None:
@@ -182,10 +178,6 @@ def pause(message: str = "Press Enter to continue...") -> None:
     read_input(f"\n{message}")
 
 
-def is_interactive() -> bool:
-    return sys.stdin.isatty()
-
-
 def ensure_gcloud_authenticated() -> bool:
     if check_gcloud_auth():
         return True
@@ -198,14 +190,6 @@ def ensure_gcloud_authenticated() -> bool:
     if choice not in ("n", "no"):
         return login_gcloud()
     return False
-
-
-def confirm_action(prompt_text: str, default_yes: bool = False) -> bool:
-    suffix = "Y/n, e=abort" if default_yes else "y/N, e=abort"
-    ans = read_input(f"{prompt_text} [{suffix}]: ").strip().lower()
-    if ans in ("q", "quit", "exit"):
-        return False
-    return default_yes if not ans else ans in ("y", "yes")
 
 
 def ordered_device_items(devices: dict) -> list[tuple[str, dict]]:

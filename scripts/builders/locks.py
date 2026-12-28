@@ -14,7 +14,6 @@ from typing import Iterator
 JOBS_DIR = Path("/run/gcp-build-jobs")
 SOONG_LOCK_FILE = JOBS_DIR / ".soong.lock"
 SOONG_HOLDER_FILE = JOBS_DIR / ".soong.holder"
-KEEP_ONLINE_FILE = Path("/run/gcp-build-keep-online")
 LEGACY_CANCEL_FILE = Path("/run/gcp-build-cancel-requested")
 
 

@@ -386,30 +386,6 @@ def run_existing_artifact_action(
     pause()
 
 
-def submenu_download_rom(vm: dict) -> None:
-    _download_with_pause(vm, "rom", "cooked ROMs")
-
-
-def submenu_download_recovery(vm: dict) -> None:
-    _download_with_pause(vm, "recovery", "recovery builds")
-
-
-def submenu_download_kernel(vm: dict) -> None:
-    _download_with_pause(vm, "kernel", "kernel builds")
-
-
-def submenu_download_port_rom(vm: dict) -> None:
-    _download_with_pause(vm, "port_rom", "Port ROM builds")
-
-
-def submenu_download_linux(vm: dict) -> None:
-    from cli.targets.linux import submenu_download_linux as _linux_dl
-    _linux_dl(vm, _download_with_pause)
-
-
-submenu_download_port = submenu_download_linux
-
-
 def submenu_download_log(vm: dict) -> None:
     _download_with_pause(vm, "log", "build logs")
 
@@ -449,73 +425,6 @@ def submenu_live_tmux(vm: dict) -> None:
     print(f">>> Attaching to '{sess}'... (Detach: Ctrl+B then D)\n")
     if attach_tmux_session(vm, session_name=sess) != 0:
         pause()
-
-
-def run_downloads_menu(vm: dict) -> None:
-    recovery_names = " / ".join(
-        str(cfg["name"]) for cfg in load_config("recovery").values()
-    )
-    linux_names = " / ".join(
-        str(cfg["name"]) for cfg in load_config("linux").values()
-    )
-    while True:
-        clear_screen()
-        print_header("DOWNLOAD ARTIFACTS & LOGS TO LOCAL")
-        print(" Download built ROMs, recoveries, kernels, or build logs from VM:\n")
-        print(f"   {GREEN}1){NC} Download Cooked ROMs (.zip)")
-        print(f"   {GREEN}2){NC} Download Port ROMs (.zip)")
-        print(f"   {GREEN}3){NC} Download Recoveries ({recovery_names} .zip/.img)")
-        print(f"   {GREEN}4){NC} Download Standalone Kernels (AnyKernel3 / boot / dtbo)")
-        print(f"   {GREEN}5){NC} Download Linux OS ({linux_names})")
-        print(f"   {GREEN}6){NC} Download Build Logs (.log)")
-        print_menu_footer()
-        print_divider()
-
-        choice = read_input(" Select option [0-6, q, default: 0]: ").strip().lower() or "0"
-        if choice == "0":
-            return
-        if choice == "1" and _ensure_vm_online(vm, "download cooked ROMs"):
-            download_artifacts(vm, "rom", prompt_shutdown=True)
-            pause()
-        elif choice == "2" and _ensure_vm_online(vm, "download Port ROMs"):
-            download_artifacts(vm, "port_rom", prompt_shutdown=True)
-            pause()
-        elif choice == "3" and _ensure_vm_online(vm, "download recovery builds"):
-            download_artifacts(vm, "recovery", prompt_shutdown=True)
-            pause()
-        elif choice == "4" and _ensure_vm_online(vm, "download kernel builds"):
-            download_artifacts(vm, "kernel", prompt_shutdown=True)
-            pause()
-        elif choice == "5":
-            submenu_download_linux(vm)
-        elif choice == "6" and _ensure_vm_online(vm, "download build logs"):
-            logs = list_available_build_logs(vm)
-            if not logs:
-                download_artifacts(vm, "log", prompt_shutdown=True)
-                pause()
-                continue
-            print("\nAvailable build logs on VM:")
-            for idx, entry in enumerate(logs, 1):
-                sz = f"{entry['size'] / 1024:.1f}KB" if entry["size"] < 1024 * 1024 else f"{entry['size'] / (1024 * 1024):.1f}MB"
-                print(f"  {idx}) [{sz}] {entry['path']}")
-            print_menu_footer(extra_items=(("a", "All", GREEN),))
-            sel = read_input(f"\nSelect logs [1-{len(logs)}, comma-separated, 'a' for ALL, default: 1]: ").strip() or "1"
-            if sel != "0":
-                picked = parse_selection(sel, len(logs))
-                if not picked:
-                    print(">>> No matching selection.")
-                else:
-                    auto_shutdown = prompt_auto_shutdown("download ends")
-                    if auto_shutdown is not None:
-                        run_download_with_lifecycle(
-                            vm,
-                            lambda: all(download_single_log(vm, logs[i]["path"]) for i in picked),
-                            auto_shutdown=auto_shutdown,
-                        )
-            pause()
-        elif choice not in ("1", "2", "3", "4", "5", "6"):
-            print(f"{RED}Invalid choice.{NC}")
-            pause()
 
 
 def _print_upload_history(links: list[str]) -> None:
