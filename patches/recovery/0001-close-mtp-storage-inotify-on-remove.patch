@@ -1,15 +1,32 @@
-Subject: [PATCH] recovery/mtp: Destroy removed MtpStorage to stop leaking inotify watches on /data
+Subject: [PATCH] recovery/mtp: Fix MtpStorage inotify leak and unmount race on Format Data
 
-MtpServer::removeStorage() only erases the pointer from mStorages without
-deleting the MtpStorage instance, so ~MtpStorage() never runs to stop
-inotify_thread, remove watches, or close inotify_fd. In addition,
-MTP_MESSAGE_ADD_STORAGE appends a new MtpStorage without removing an
-existing entry for the same storage_id, leaking extra inotify watches on
-/data/media across Format Data and Mount cycles in both OrangeFox and TWRP.
+1. MtpServer::removeStorage() only erases the pointer from mStorages without
+   deleting the MtpStorage instance, so ~MtpStorage() never runs to stop
+   inotify_thread, remove watches, or close inotify_fd. Also replace any
+   existing entry for the same non-zero storage_id before adding a new one.
+2. Always close inotify_fd in ~MtpStorage() if it is >= 0 even when
+   inotify_thread is 0, so no empty inotify fd is leaked.
+3. Because Remove_MTP_Storage() is asynchronous over mtppipe, wait for
+   umount2() to clear EBUSY (up to 1.5s) after removing MTP storage instead
+   of immediately failing or falling back to a lazy unmount (which leaves
+   /dev/block/sda12 busy and makes make_f2fs fail with "In use by the system!").
 
-Delete each removed MtpStorage outside MtpServer::mMutex and replace any
-existing entry for the same non-zero storage_id before adding a new one.
-
+diff --git a/mtp/ffs/MtpStorage.cpp b/mtp/ffs/MtpStorage.cpp
+--- a/mtp/ffs/MtpStorage.cpp
++++ b/mtp/ffs/MtpStorage.cpp
+@@ -74,8 +74,11 @@ MtpStorage::~MtpStorage() {
+ 			for (std::map<int, Tree*>::iterator i = inotifymap.begin(); i != inotifymap.end(); i++) {
+ 					inotify_rm_watch(inotify_fd, i->first);
+ 			}
+-			close(inotify_fd);
+ 			inotifymap.clear();
+ 	}
++	if (inotify_fd >= 0) {
++		close(inotify_fd);
++		inotify_fd = -1;
++	}
+ 		// Deleting the root tree causes a cascade in btree.cpp that ends up
+ 		// deleting all of the trees and nodes.
 diff --git a/mtp/ffs/mtp_MtpServer.cpp b/mtp/ffs/mtp_MtpServer.cpp
 --- a/mtp/ffs/mtp_MtpServer.cpp
 +++ b/mtp/ffs/mtp_MtpServer.cpp
@@ -37,3 +54,21 @@ diff --git a/mtp/ffs/mtp_MtpServer.cpp b/mtp/ffs/mtp_MtpServer.cpp
  					bool removable = false;
  					MtpStorage* storage = new MtpStorage(mtp_message.storage_id, &mtp_message.path[0], &mtp_message.display[0], removable, mtp_message.maxFileSize, refserver);
  					server->addStorage(storage);
+diff --git a/partition.cpp b/partition.cpp
+--- a/partition.cpp
++++ b/partition.cpp
+@@ -1822,6 +1822,14 @@ bool TWPartition::UnMount(bool Display_Error, int flags) {
+ 		if (Is_Storage && MTP_Storage_ID > 0)
+ 			PartitionManager.Remove_MTP_Storage(MTP_Storage_ID);
+ 
+ 		if (!Symlink_Mount_Point.empty())
+ 			umount2(Symlink_Mount_Point.c_str(), flags);
++
++		if (Is_Storage && MTP_Storage_ID > 0) {
++			for (int i = 0; i < 15; ++i) {
++				if (umount2(Mount_Point.c_str(), flags) == 0 || errno != EBUSY)
++					break;
++				usleep(100000);
++			}
++		}
+ 
