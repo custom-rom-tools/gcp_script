@@ -544,7 +544,6 @@ def _package_linux_artifacts(work_dir: Path, linux_cfg: dict, device: str) -> li
     if not build_sh.is_file():
         raise RuntimeError(f"Standalone build.sh not found: {build_sh}")
 
-    extra_upload_files: list[Path] = []
     if os_type == "droidian":
         cache_dir = work_dir.parent / "droidian-cache"
         stage_dir = work_dir.parent / f"droidian-stage-{device.lower()}"
@@ -557,10 +556,6 @@ def _package_linux_artifacts(work_dir: Path, linux_cfg: dict, device: str) -> li
             adaptation_dir=adaptation_dir, strip_systempart=True,
         )
         shutil.copy2(halium_boot, repo_stage / "boot.img")
-        dr_url = _resolve_droidian_rootfs_url(linux_cfg)
-        if dr_url:
-            dr_zip = _download_cached(dr_url, cache_dir / Path(dr_url).name, "Droidian API rootfs zip")
-            extra_upload_files.append(dr_zip)
         shutil.rmtree(stage_dir, ignore_errors=True)
     elif initrd_url and rootfs_url and deviceinfo_path.is_file():
         cache_dir = work_dir.parent / "ut-cache"
@@ -589,7 +584,7 @@ def _package_linux_artifacts(work_dir: Path, linux_cfg: dict, device: str) -> li
     fb_zips = sorted(repo_stage.glob("*-fastboot.zip"), key=lambda p: p.stat().st_mtime, reverse=True)
     if not rec_zips or not fb_zips:
         raise RuntimeError(f"Expected recovery & fastboot zips not found in {repo_stage}")
-    return [rec_zips[0], fb_zips[0], *extra_upload_files]
+    return [rec_zips[0], fb_zips[0]]
 
 
 def build_linux(
