@@ -2,13 +2,9 @@
 
 from __future__ import annotations
 
-import hashlib
 import os
 import shlex
 import shutil
-import struct
-import time
-import zipfile
 from pathlib import Path
 
 from builders.common import (
@@ -201,14 +197,6 @@ def _compile_linux(
                 print(f">>> [WARN] Optional target '{opt}' did not build cleanly; continuing.", flush=True)
 
 
-def _sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as fh:
-        while chunk := fh.read(1024 * 1024):
-            h.update(chunk)
-    return h.hexdigest()
-
-
 def _parse_deviceinfo(path: Path) -> dict[str, str]:
     """Parse simple key=\"value\" entries from a UBports deviceinfo file."""
     info: dict[str, str] = {}
@@ -333,31 +321,6 @@ def _strip_cmdline_param(cmdline: str, key: str) -> str:
     return " ".join(tok for tok in cmdline.split() if not tok.startswith(prefix))
 
 
-def _resolve_droidian_rootfs_url(linux_cfg: dict) -> str:
-    """Resolve the matching Droidian API rootfs ZIP URL from GitHub releases or config fallback."""
-    fallback = str(linux_cfg.get("rootfs_url") or "").strip()
-    api_url = str(linux_cfg.get("rootfs_release_api") or "").strip()
-    api_level = str(linux_cfg.get("api_level") or "30").strip()
-    if not api_url:
-        return fallback
-    try:
-        import json
-        import urllib.request
-
-        req = urllib.request.Request(api_url, headers={"Accept": "application/vnd.github+json", "User-Agent": "gcp-build-farm"})
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            data = json.loads(resp.read().decode("utf-8", errors="ignore"))
-        token = f"phosh-phone-rootfs-api{api_level}-arm64-"
-        for asset in data.get("assets") or []:
-            name = str(asset.get("name") or "")
-            url = str(asset.get("browser_download_url") or "")
-            if token in name and name.endswith(".zip") and url:
-                return url
-    except Exception as exc:
-        print(f">>> [WARN] Could not query Droidian release API ({exc}); using configured rootfs_url.", flush=True)
-    return fallback
-
-
 def _build_halium_bootimg(
     work_dir: Path,
     out_dir: Path,
@@ -477,17 +440,6 @@ def _build_ut_rootfs_img(
     ])
     run_command(f"bash -c {shlex.quote(script)}", cwd=stage_dir, label=f">>> Building bootable Ubuntu Touch rootfs system.img ({size_mb}M)")
     return sparse_img
-
-
-def _raw_image_size(path: Path) -> int:
-    """Return uncompressed byte size for Android sparse or raw partition images."""
-    with path.open("rb") as fh:
-        hdr = fh.read(28)
-    if len(hdr) == 28:
-        magic, _maj, _min, _file_hdr_sz, _chunk_hdr_sz, blk_sz, total_blks = struct.unpack("<IHHHHII", hdr[:20])
-        if magic == 0xED26FF3A:
-            return int(blk_sz) * int(total_blks)
-    return path.stat().st_size
 
 
 def _package_linux_artifacts(work_dir: Path, linux_cfg: dict, device: str) -> list[Path]:
