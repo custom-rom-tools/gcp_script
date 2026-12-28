@@ -72,6 +72,8 @@
     "sailfish_release": "5.2.0.23",
     "platform_sdk_root": "/mnt/linux/sailfishos",
     "vendor_hal_targets": [
+      "hwservicemanager",
+      "vndservicemanager",
       "android.hardware.audio.service",
       "android.hardware.biometrics.fingerprint@2.1-service.realme_sm7125",
       "android.hardware.camera.provider@2.4-service_64",
