@@ -538,12 +538,7 @@ def _package_linux_artifacts(work_dir: Path, linux_cfg: dict, device: str) -> li
         )
         if not rec_zips:
             raise RuntimeError(f"Sailfish OS recovery zip not found in {out_dir}")
-        mic_zips = sorted(
-            work_dir.glob(f"SailfishOS*-{device.lower()}*/sailfishos-*.zip"),
-            key=lambda p: p.stat().st_mtime,
-            reverse=True,
-        )
-        return [rec_zips[0], *([mic_zips[0]] if mic_zips else [])]
+        return [rec_zips[0]]
 
     build_sh = adaptation_dir / "build.sh"
     if not build_sh.is_file():
