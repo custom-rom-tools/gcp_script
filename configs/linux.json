@@ -10,7 +10,6 @@
     "adaptation_repo": "ubuntu-touch-{vendor}-{common}",
     "boot_image": "halium-boot.img",
     "metadata_files": ["halium/deviceinfo"],
-    "patch_script": "hybris-patches/apply-patches.sh",
     "kernel_config_verifiers": [
       "halium/halium-boot/check-kernel-config",
       "mer-kernel-check/mer_verify_kernel_config"
@@ -103,7 +102,6 @@
     "rootfs_release_api": "https://api.github.com/repos/droidian-images/droidian/releases/tags/droidian/101.20261023",
     "rootfs_url": "https://github.com/droidian-images/droidian/releases/download/droidian/101.20261023/droidian-OFFICIAL-phosh-phone-rootfs-api30-arm64-101.20261023_20261022.zip",
     "metadata_files": ["halium/deviceinfo"],
-    "patch_script": "hybris-patches/apply-patches.sh",
     "kernel_config_verifiers": [
       "halium/halium-boot/check-kernel-config",
       "mer-kernel-check/mer_verify_kernel_config"
