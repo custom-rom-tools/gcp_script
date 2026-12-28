@@ -87,6 +87,12 @@ def _adaptation_repo_dir(work_dir: Path, linux_cfg: dict) -> Path | None:
 
 def _apply_linux_patches(work_dir: Path, linux_cfg: dict) -> None:
     """Run configured Linux tree patches and the active OS adaptation repo's patches."""
+    # For Sailfish (hybris), build.sh --hal-only owns patch application so patches stay in the adaptation repo.
+    adapt_dir = _adaptation_repo_dir(work_dir, linux_cfg)
+    if str(linux_cfg.get("os_type") or "").lower() == "hybris" and adapt_dir and (adapt_dir / "build.sh").is_file():
+        print(f">>> Deferring patches to {adapt_dir.name}/build.sh", flush=True)
+        return
+
     patch_script_path = linux_cfg.get("patch_script")
     if patch_script_path:
         patch_script = work_dir / patch_script_path
@@ -95,7 +101,6 @@ def _apply_linux_patches(work_dir: Path, linux_cfg: dict) -> None:
             cmd = f"bash {shlex.quote(str(patch_script))} --mb" if "--mb" in script_text else f"bash {shlex.quote(str(patch_script))}"
             run_command(cmd, cwd=work_dir, label=">>> Applying configured Linux patches")
 
-    adapt_dir = _adaptation_repo_dir(work_dir, linux_cfg)
     if adapt_dir:
         adapt_patch_script = adapt_dir / "patches" / "apply-patches.sh"
         if adapt_patch_script.is_file():
@@ -606,14 +611,16 @@ def build_linux(
                     clean_sources(work_dir)
                     sync_sources(work_dir)
                     _apply_linux_patches(work_dir, linux_cfg)
-                    invoke_helper("patch.py", ["--target", "linux", "--flavor", linux_key, "--dev", "all"], work_dir)
+                    if str(linux_cfg.get("os_type") or "").lower() != "hybris":
+                        invoke_helper("patch.py", ["--target", "linux", "--flavor", linux_key, "--dev", "all"], work_dir)
                 elif "{device}" in str(linux_cfg.get("device_manifest_url", "")):
                     shutil.rmtree(work_dir / ".repo" / "local_manifests", ignore_errors=True)
                     clone_local_manifest(work_dir, _device_manifest_url(linux_cfg, device), linux_cfg["device_manifest_branch"])
                     clean_sources(work_dir)
                     sync_sources(work_dir)
                     _apply_linux_patches(work_dir, linux_cfg)
-                    invoke_helper("patch.py", ["--target", "linux", "--flavor", linux_key, "--dev", "all"], work_dir)
+                    if str(linux_cfg.get("os_type") or "").lower() != "hybris":
+                        invoke_helper("patch.py", ["--target", "linux", "--flavor", linux_key, "--dev", "all"], work_dir)
 
                 _check_linux_kernel_config(work_dir, linux_cfg, device)
                 out_dir = work_dir / "out" / "target" / "product" / device

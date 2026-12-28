@@ -52,7 +52,6 @@
     "adaptation_repo": "droid-config-{vendor}-{common}",
     "boot_image": "hybris-boot.img",
     "metadata_files": ["hybris/hadk.env"],
-    "patch_script": "hybris-patches/apply-patches.sh",
     "kernel_config_verifiers": [
       "hybris-boot/check-kernel-config",
       "mer-kernel-check/mer_verify_kernel_config"
