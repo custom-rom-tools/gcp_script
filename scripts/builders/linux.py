@@ -133,9 +133,32 @@ def _compile_linux(
     work_dir: Path,
     linux_cfg: dict,
     lunch_targets: list[str],
+    *,
+    device: str = "",
+    variant: str = "",
 ) -> None:
-    """Compile Android HAL and boot images for the selected Linux OS target."""
+    """Compile Android HAL and boot images, delegating to each OS repo's build.sh --hal-only when available."""
     nproc = os.cpu_count() or 16
+    os_type = str(linux_cfg.get("os_type") or "").lower()
+    if os_type == "hybris" and device:
+        adapt_dir = _adaptation_repo_dir(work_dir, linux_cfg)
+        build_sh = (adapt_dir / "build.sh") if adapt_dir else None
+        if build_sh and build_sh.is_file():
+            with soong_build_lock(f"{linux_cfg['name']} ({device})", work_dir):
+                announce_stage("compile", f"Compile {linux_cfg['name']} ({device})")
+                env_cmds = [
+                    "set -o pipefail",
+                    *ccache_shell_commands(),
+                    f"BUILD_VARIANT={shlex.quote(variant or 'userdebug')} bash {shlex.quote(str(build_sh))} -d {shlex.quote(device)} --hal-only",
+                ]
+                run_command(
+                    shell_join(env_cmds),
+                    cwd=work_dir,
+                    label=f">>> Compiling {linux_cfg['name']} via {build_sh.parent.name}/build.sh --hal-only",
+                    pty=True,
+                )
+            return
+
     lunch_chain = " || ".join(f"lunch {shlex.quote(t)}" for t in lunch_targets)
     targets = list(linux_cfg.get("build_targets") or [])
     target_args = " ".join(shlex.quote(t) for t in targets)
@@ -145,7 +168,6 @@ def _compile_linux(
         "export ALLOW_MISSING_DEPENDENCIES=true",
         'export LC_ALL="C.UTF-8"',
     ]
-    os_type = str(linux_cfg.get("os_type") or "").lower()
     if os_type in ("halium", "droidian"):
         vendor = linux_cfg.get("device_vendor", "")
         common = linux_cfg.get("shared_common_device", "")
@@ -166,19 +188,6 @@ def _compile_linux(
             label=f">>> Compiling {linux_cfg['name']} ({target_args}) [{lunch_targets[0]}]",
             pty=True,
         )
-
-        vendor_hals = list(linux_cfg.get("vendor_hal_targets") or [])
-        if vendor_hals:
-            hal_args = " ".join(shlex.quote(t) for t in vendor_hals)
-            rc = run_command(
-                shell_join([*env_cmds, f"m -j{nproc} {hal_args}"]),
-                cwd=work_dir,
-                label=f">>> Building vendor HAL services ({len(vendor_hals)} targets)",
-                check=False,
-                pty=True,
-            )
-            if rc != 0:
-                print(">>> [WARN] Some vendor HAL targets did not build cleanly; continuing.", flush=True)
 
         for opt in linux_cfg.get("optional_targets") or []:
             if opt in targets:
@@ -623,7 +632,7 @@ def build_linux(
                                 stale_zip.unlink()
 
                 lunch_targets = linux_lunch_targets(linux_cfg, device, variant)
-                _compile_linux(work_dir, linux_cfg, lunch_targets)
+                _compile_linux(work_dir, linux_cfg, lunch_targets, device=device, variant=variant)
                 announce_stage("package", f"Package Linux Archives ({device})")
                 bundles = _package_linux_artifacts(work_dir, linux_cfg, device)
 
