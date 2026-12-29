@@ -68,7 +68,7 @@
     "lunch_targets": ["lineage_{device}-{variant}"],
     "build_targets": ["hybris-hal", "hybris-boot", "dtboimage"],
     "sailfish_release": "5.2.0.23",
-    "platform_sdk_root": "/mnt/linux/sailfishos",
+    "platform_sdk_root": "/mnt/linux/hybris-18.1/sailfishos",
     "optional_targets": ["vendorimage-nodeps", "odmimage", "droidmedia", "libui_compat_layer"],
     "optional_target_paths": {
       "droidmedia": "external/droidmedia",
