@@ -9,7 +9,6 @@
     "os_type": "halium",
     "adaptation_repo": "ubuntu-touch-{vendor}-{common}",
     "boot_image": "halium-boot.img",
-    "metadata_files": ["halium/deviceinfo"],
     "kernel_config_verifiers": [
       "halium/halium-boot/check-kernel-config",
       "mer-kernel-check/mer_verify_kernel_config"
@@ -25,8 +24,6 @@
     "kernel_config_path": "kernel/{vendor}/{shared_device}/arch/arm64/configs/{config}",
     "upload_subdir": "Linux/UbuntuTouch",
     "lunch_targets": ["halium_{device}-{variant}"],
-    "build_targets": ["bootimage", "dtboimage", "systemimage", "vendorimage", "odmimage"],
-    "optional_targets": ["vbmetaimage"],
     "devices": {
       "RMX2061": {
         "name": "Realme 6 Pro",
@@ -50,7 +47,6 @@
     "os_type": "hybris",
     "adaptation_repo": "droid-config-{vendor}-{common}",
     "boot_image": "hybris-boot.img",
-    "metadata_files": ["hybris/hadk.env"],
     "kernel_config_verifiers": [
       "hybris-boot/check-kernel-config",
       "mer-kernel-check/mer_verify_kernel_config"
@@ -66,13 +62,6 @@
     "kernel_config_path": "kernel/{vendor}/{shared_device}/arch/arm64/configs/{config}",
     "upload_subdir": "Linux/SailfishOS",
     "lunch_targets": ["lineage_{device}-{variant}"],
-    "build_targets": ["hybris-hal", "hybris-boot", "dtboimage"],
-    "sailfish_release": "5.2.0.23",
-    "optional_targets": ["vendorimage-nodeps", "odmimage", "droidmedia", "libui_compat_layer"],
-    "optional_target_paths": {
-      "droidmedia": "external/droidmedia",
-      "libui_compat_layer": "external/libui_compat_layer"
-    },
     "devices": {
       "RMX2061": {
         "name": "Realme 6 Pro",
@@ -96,11 +85,6 @@
     "os_type": "droidian",
     "adaptation_repo": "adaptation-droidian-{vendor}-{common}",
     "boot_image": "halium-boot.img",
-    "api_level": 30,
-    "rootfs_version": "101.20261023",
-    "rootfs_release_api": "https://api.github.com/repos/droidian-images/droidian/releases/tags/droidian/101.20261023",
-    "rootfs_url": "https://github.com/droidian-images/droidian/releases/download/droidian/101.20261023/droidian-OFFICIAL-phosh-phone-rootfs-api30-arm64-101.20261023_20261022.zip",
-    "metadata_files": ["halium/deviceinfo"],
     "kernel_config_verifiers": [
       "halium/halium-boot/check-kernel-config",
       "mer-kernel-check/mer_verify_kernel_config"
@@ -116,8 +100,6 @@
     "kernel_config_path": "kernel/{vendor}/{shared_device}/arch/arm64/configs/{config}",
     "upload_subdir": "Linux/Droidian",
     "lunch_targets": ["halium_{device}-{variant}"],
-    "build_targets": ["bootimage", "dtboimage", "systemimage", "vendorimage", "odmimage"],
-    "optional_targets": ["vbmetaimage"],
     "devices": {
       "RMX2061": {
         "name": "Realme 6 Pro",

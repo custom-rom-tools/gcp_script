@@ -481,23 +481,22 @@ def _package_linux_artifacts(work_dir: Path, linux_cfg: dict, device: str) -> li
     if os_type == "hybris":
         sailfish_adapt = _adaptation_repo_dir(work_dir, linux_cfg)
         build_sh = (sailfish_adapt / "build.sh") if sailfish_adapt else None
-        sf_rel = str(linux_cfg.get("sailfish_release") or "5.2.0.23").strip()
         if not (build_sh and build_sh.is_file()):
             raise RuntimeError("droid-config build.sh not found")
         run_command(
             f"bash {shlex.quote(str(build_sh))} -d {shlex.quote(device)} --sdk-only",
             cwd=work_dir,
-            label=f">>> Building Sailfish OS {sf_rel} RPMs and rootfs via Platform SDK",
+            label=f">>> Building {linux_cfg['name']} RPMs and rootfs via Platform SDK",
             pty=True,
         )
         run_command(
             f"bash {shlex.quote(str(build_sh))} -d {shlex.quote(device)} --package-only",
             cwd=work_dir,
-            label=f">>> Packaging clean-flash Sailfish OS {sf_rel} recovery zip",
+            label=f">>> Packaging clean-flash {linux_cfg['name']} recovery zip",
             pty=True,
         )
         rec_zips = sorted(
-            out_dir.glob(f"SailfishOS-{sf_rel}-Hybris*-{device.upper()}-*-recovery.zip"),
+            out_dir.glob(f"SailfishOS-*-Hybris*-{device.upper()}-*-recovery.zip"),
             key=lambda p: p.stat().st_mtime,
             reverse=True,
         )
