@@ -58,6 +58,13 @@ _KERNEL_CFG_RE = re.compile(r"^>>>\s*Configuring\s+(.+)$", re.IGNORECASE)
 _KERNEL_COMPILE_RE = re.compile(r"^>>>\s*Compiling\s+kernel\b", re.IGNORECASE)
 _AK3_PKG_RE = re.compile(r"^>>>\s*\[PACKAGE\]\s*(.+)$", re.IGNORECASE)
 _LINUX_PKG_RE = re.compile(r"^>>>\s*Packaging\s+\d+\s+Linux\s+OS\s+image", re.IGNORECASE)
+_ROOTFS_RPM_BUILD_RE = re.compile(r"^\*\s*Building\s+rpm/([^\s]+)", re.IGNORECASE)
+_ROOTFS_RPM_DONE_RE = re.compile(r"^\*\s*Building\s+of\s+([^\s]+)\s+finished\s+successfully", re.IGNORECASE)
+_ROOTFS_MIC_INSTALL_RE = re.compile(r"\bInstalling:\s+(\S+).*?\[(\d+)/(\d+)\]", re.IGNORECASE)
+_ROOTFS_MIC_REFRESH_RE = re.compile(r"\bRefreshing\s+repository:\s*(\S+)", re.IGNORECASE)
+_ROOTFS_MIC_PACK_RE = re.compile(r"\bPack\s+rootfs\s+to\b", re.IGNORECASE)
+_ROOTFS_MIC_SCRIPTS_RE = re.compile(r"\bRunning\s+pack\s+scripts\b", re.IGNORECASE)
+_ROOTFS_UT_CMD_RE = re.compile(r"^>>>\s*(Downloading\s+.+|Building\s+bootable\s+Halium\s+boot\.img|Building\s+bootable\s+Ubuntu\s+Touch\s+rootfs\b.*)", re.IGNORECASE)
 _SOONG_FINAL_BUILD_MARKER = ">>> [SOONG_FINAL_BUILD]"
 _STARTING_NINJA_RE = re.compile(r"^starting ninja(?:\.\.\.)?$", re.IGNORECASE)
 
@@ -1508,6 +1515,34 @@ def _classify_ota_line(line_low: str) -> tuple[str, str] | None:
     return None
 
 
+def _classify_rootfs_line(ln: str) -> tuple[str, int | None, str] | None:
+    """Extract live progress (subphase, pct, tasks) during Linux OS / Sailfish SDK / rootfs builds."""
+    m = _ROOTFS_MIC_INSTALL_RE.search(ln)
+    if m:
+        done_n, total_n = int(m.group(2)), int(m.group(3))
+        if total_n > 0:
+            pct_val = min(100, int((done_n * 100) / total_n))
+            return "Installing Rootfs", pct_val, f"{done_n}/{total_n}"
+    if _ROOTFS_MIC_PACK_RE.search(ln):
+        return "Packing tar.bz2", None, ""
+    if _ROOTFS_MIC_SCRIPTS_RE.search(ln):
+        return "Pack Scripts", None, ""
+    m = _ROOTFS_MIC_REFRESH_RE.search(ln)
+    if m:
+        return f"Refreshing {m.group(1)}", None, ""
+    m = _ROOTFS_RPM_BUILD_RE.search(ln)
+    if m:
+        spec = m.group(1).removesuffix(".spec")
+        return f"RPM: {spec}", None, ""
+    m = _ROOTFS_RPM_DONE_RE.search(ln)
+    if m:
+        return f"Built {m.group(1)}", None, ""
+    m = _ROOTFS_UT_CMD_RE.search(ln)
+    if m:
+        return m.group(1).strip().rstrip("."), None, ""
+    return None
+
+
 def _parse_log_snapshot(log_path: Path | None = None) -> dict:
     """Extract latest stage key, label, subphase, percent, and task count from build log."""
     path = log_path
@@ -1609,6 +1644,11 @@ def _parse_log_snapshot(log_path: Path | None = None) -> dict:
             if ota_hit:
                 subphase = ota_hit[1]
                 continue
+        if stage_key == "rootfs":
+            rf_hit = _classify_rootfs_line(ln)
+            if rf_hit:
+                subphase, pct, tasks = rf_hit
+            continue
         m_ak3 = _AK3_PKG_RE.search(ln)
         if m_ak3 and stage_key == "package":
             subphase = _format_package_subphase(m_ak3.group(1))
@@ -2566,6 +2606,12 @@ class BuildProgressReporter:
 
             if _KERNEL_COMPILE_RE.search(ln) and self._active_stage_key == "compile":
                 self._subphase = "Compiling"
+                continue
+
+            if self._active_stage_key == "rootfs":
+                rf_hit = _classify_rootfs_line(ln)
+                if rf_hit:
+                    self._subphase, self._cur_pct, self._cur_tasks = rf_hit
                 continue
 
             m_ak3 = _AK3_PKG_RE.search(ln)
