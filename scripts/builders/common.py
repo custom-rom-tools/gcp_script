@@ -102,6 +102,7 @@ def announce_stage(stage_key: str, label: str) -> None:
         "wait": "WAITING_FOR_BUILD_SLOT",
         "config": "CONFIGURING",
         "compile": "BUILDING",
+        "rootfs": "BUILDING_ROOTFS",
         "package": "PACKAGING",
         "upload": "UPLOADING",
     }

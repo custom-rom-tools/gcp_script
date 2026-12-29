@@ -483,12 +483,14 @@ def _package_linux_artifacts(work_dir: Path, linux_cfg: dict, device: str) -> li
         build_sh = (sailfish_adapt / "build.sh") if sailfish_adapt else None
         if not (build_sh and build_sh.is_file()):
             raise RuntimeError("droid-config build.sh not found")
+        announce_stage("rootfs", f"Build {linux_cfg['name']} RPMs & Rootfs ({device})")
         run_command(
             f"bash {shlex.quote(str(build_sh))} -d {shlex.quote(device)} --sdk-only",
             cwd=work_dir,
             label=f">>> Building {linux_cfg['name']} RPMs and rootfs via Platform SDK",
             pty=True,
         )
+        announce_stage("package", f"Package {linux_cfg['name']} Recovery ZIP ({device})")
         run_command(
             f"bash {shlex.quote(str(build_sh))} -d {shlex.quote(device)} --package-only",
             cwd=work_dir,
@@ -509,6 +511,7 @@ def _package_linux_artifacts(work_dir: Path, linux_cfg: dict, device: str) -> li
         raise RuntimeError(f"Standalone build.sh not found: {build_sh}")
 
     if os_type == "droidian":
+        announce_stage("rootfs", f"Build {linux_cfg['name']} Boot & Rootfs ({device})")
         cache_dir = work_dir.parent / "droidian-cache"
         stage_dir = work_dir.parent / f"droidian-stage-{device.lower()}"
         repo_stage = work_dir / "out" / f"droidian-{device}"
@@ -522,6 +525,7 @@ def _package_linux_artifacts(work_dir: Path, linux_cfg: dict, device: str) -> li
         shutil.copy2(halium_boot, repo_stage / "boot.img")
         shutil.rmtree(stage_dir, ignore_errors=True)
     elif initrd_url and rootfs_url and deviceinfo_path.is_file():
+        announce_stage("rootfs", f"Build {linux_cfg['name']} Boot & Rootfs ({device})")
         cache_dir = work_dir.parent / "ut-cache"
         stage_dir = work_dir.parent / f"ut-stage-{device.lower()}"
         repo_stage = work_dir / "out" / f"ubuntu-touch-{device}"
@@ -538,6 +542,7 @@ def _package_linux_artifacts(work_dir: Path, linux_cfg: dict, device: str) -> li
     else:
         raise RuntimeError(f"Missing initrd/rootfs/deviceinfo for {linux_cfg['name']} packaging")
 
+    announce_stage("package", f"Package {linux_cfg['name']} Archives ({device})")
     run_command(
         f"bash {shlex.quote(str(build_sh))} -d {shlex.quote(device)} --package-only",
         cwd=work_dir,
@@ -640,7 +645,6 @@ def build_linux(
 
                 lunch_targets = linux_lunch_targets(linux_cfg, device, variant)
                 _compile_linux(work_dir, linux_cfg, lunch_targets, device=device, variant=variant)
-                announce_stage("package", f"Package Linux Archives ({device})")
                 bundles = _package_linux_artifacts(work_dir, linux_cfg, device)
 
                 remote_subdir = f"{device.upper()}/{linux_cfg['upload_subdir']}"

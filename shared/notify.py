@@ -110,6 +110,7 @@ _BUILD_STAGE_PIPELINES = {
         ("patch", "Apply Patches"),
         ("config", "Configure Soong"),
         ("compile", "Compile Linux OS"),
+        ("rootfs", "Build OS & Rootfs"),
         ("package", "Package Archive"),
         ("upload", "Upload Release"),
     ),
@@ -660,6 +661,7 @@ def _default_stage_subphase(stage_key: str, label: str = "", *, build_type: str 
         "patch": "Checking",
         "donor": "Fetching Donor",
         "compile": "Compiling",
+        "rootfs": "Building OS & Rootfs",
     }
     return defaults.get(stage_key, "")
 
