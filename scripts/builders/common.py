@@ -298,6 +298,7 @@ def build_target_session(
                 preset_stages=preset_stages,
                 target_desc=target_desc,
                 stage_key=reporter.last_stage_key,
+                progress_lines=reporter.last_progress_lines,
                 variant=variant,
                 work_dir=str(work_dir),
                 batch_info=batch_info,

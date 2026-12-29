@@ -2596,12 +2596,28 @@ class BuildProgressReporter:
         if self._thread and self._thread.is_alive():
             self._thread.join(timeout=2)
         self._consume_stage_events()
+        # Include progress written between the last poll and process exit.
+        if self._thread and not self._thread.is_alive():
+            try:
+                self._poll_log_incremental(time.monotonic())
+            except OSError:
+                pass  # The log may have been rotated during shutdown.
         if self._active_stage_key:
             now = time.monotonic()
             delta = max(0.0, now - self._stage_started_at)
             self.stage_durations[self._active_stage_key] = self.stage_durations.get(self._active_stage_key, 0.0) + delta
             self.last_stage_key = self._active_stage_key
             self._active_stage_key = ""
+
+    @property
+    def last_progress_lines(self) -> list[str]:
+        return _render_progress_lines(
+            stage_key=self.last_stage_key,
+            subphase=self._subphase or self._stage_label,
+            pct=self._cur_pct,
+            tasks=self._cur_tasks,
+            upload_rows=read_upload_progress() if self.last_stage_key == "upload" else None,
+        )
 
     @property
     def tracked_tg_ids(self) -> dict[str, int]:
@@ -2728,6 +2744,7 @@ def notify_build_result(
     preset_stages: dict[str, str] | None = None,
     target_desc: str = "",
     stage_key: str = "",
+    progress_lines: list[str] | None = None,
     variant: str = "",
     work_dir: str = "",
     batch_info: str = "",
@@ -2765,11 +2782,20 @@ def notify_build_result(
     # Build Stages are shown ONLY on Progress and Failed messages (not on Build Success).
     stage_rows: list[str] = []
     if failures and target_desc and not target_desc.startswith("upload "):
-        snap = _parse_log_snapshot()
-        resolved_stage_key = stage_key or snap.get("stage_key", "")
+        resolved_stage_key = stage_key
+        if progress_lines is None:
+            snap = _parse_log_snapshot()
+            resolved_stage_key = stage_key or snap["stage_key"]
+            if resolved_stage_key == snap["stage_key"]:
+                progress_lines = _render_progress_lines(
+                    stage_key=resolved_stage_key,
+                    subphase=snap["subphase"] or snap["stage"],
+                    pct=snap["pct"],
+                    tasks=snap["tasks"],
+                )
         stage_rows = _render_stage_pipeline(
             parsed["build_type"],
-            resolved_stage_key or "compile",
+            resolved_stage_key or "init",
             target_desc=target_desc,
             stage_durations=stage_durations,
             preset_stages=preset_stages,
@@ -2785,6 +2811,9 @@ def notify_build_result(
     ]
     if variant:
         tg_lines.append(f"⚙️ <b>Variant:</b> <code>{html.escape(variant)}</code>")
+    if failures and progress_lines:
+        tg_lines.append("")
+        tg_lines.extend(f"📈 <code>{html.escape(line)}</code>" for line in progress_lines)
     if dur_str:
         tg_lines.append(f"\n⏰ <b>Elapsed:</b> <code>{html.escape(dur_str)}</code>")
     if stage_rows:
@@ -2794,7 +2823,7 @@ def notify_build_result(
     if successes and failures:
         tg_lines.append("\n<b>✅ Succeeded:</b>")
         tg_lines.extend(f"  • {html.escape(item)}" for item in successes)
-    if failures:
+    if failures and (successes or target_desc.startswith("upload ")):
         tg_lines.append("\n<b>❌ Failed:</b>")
         tg_lines.extend(f"  • {html.escape(item)}" for item in failures)
     elif cancelled:
