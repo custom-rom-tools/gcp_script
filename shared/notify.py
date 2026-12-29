@@ -109,7 +109,7 @@ _BUILD_STAGE_PIPELINES = {
         ("sync", "Sync Sources"),
         ("patch", "Apply Patches"),
         ("config", "Configure Soong"),
-        ("compile", "Compile Linux OS"),
+        ("compile", "Compile Android Base"),
         ("rootfs", "Build OS & Rootfs"),
         ("package", "Package Archive"),
         ("upload", "Upload Release"),
@@ -704,7 +704,7 @@ def _render_stage_pipeline(
             if "--kernel-only" in (target_desc or ""):
                 label = "Compile Kernel"
             else:
-                label = {"recovery": "Compile Recovery", "linux": "Compile Linux OS"}.get(build_type, label)
+                label = {"recovery": "Compile Recovery", "linux": "Compile Android Base"}.get(build_type, label)
 
         if succeeded or idx < active_idx:
             if dur_txt:
