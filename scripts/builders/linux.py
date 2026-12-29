@@ -482,17 +482,16 @@ def _package_linux_artifacts(work_dir: Path, linux_cfg: dict, device: str) -> li
         sailfish_adapt = _adaptation_repo_dir(work_dir, linux_cfg)
         build_sh = (sailfish_adapt / "build.sh") if sailfish_adapt else None
         sf_rel = str(linux_cfg.get("sailfish_release") or "5.2.0.23").strip()
-        sdk_root = str(linux_cfg.get("platform_sdk_root") or (work_dir / "sailfishos")).strip()
-        if not (build_sh and build_sh.is_file() and (Path(sdk_root) / "sdks" / "sfossdk" / "sdk-chroot").is_file()):
-            raise RuntimeError("Sailfish Platform SDK or droid-config build.sh not found")
+        if not (build_sh and build_sh.is_file()):
+            raise RuntimeError("droid-config build.sh not found")
         run_command(
-            f"PLATFORM_SDK_ROOT={shlex.quote(sdk_root)} bash {shlex.quote(str(build_sh))} -d {shlex.quote(device)} --sdk-only",
+            f"bash {shlex.quote(str(build_sh))} -d {shlex.quote(device)} --sdk-only",
             cwd=work_dir,
             label=f">>> Building Sailfish OS {sf_rel} RPMs and rootfs via Platform SDK",
             pty=True,
         )
         run_command(
-            f"PLATFORM_SDK_ROOT={shlex.quote(sdk_root)} bash {shlex.quote(str(build_sh))} -d {shlex.quote(device)} --package-only",
+            f"bash {shlex.quote(str(build_sh))} -d {shlex.quote(device)} --package-only",
             cwd=work_dir,
             label=f">>> Packaging clean-flash Sailfish OS {sf_rel} recovery zip",
             pty=True,
