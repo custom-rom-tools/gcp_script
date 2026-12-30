@@ -67,6 +67,8 @@ _ROOTFS_MIC_SCRIPTS_RE = re.compile(r"\bRunning\s+pack\s+scripts\b", re.IGNORECA
 _ROOTFS_UT_CMD_RE = re.compile(r"^>>>\s*(Downloading\s+.+|Building\s+bootable\s+Halium\s+boot\.img|Building\s+bootable\s+Ubuntu\s+Touch\s+rootfs\b.*)", re.IGNORECASE)
 _SOONG_FINAL_BUILD_MARKER = ">>> [SOONG_FINAL_BUILD]"
 _STARTING_NINJA_RE = re.compile(r"^starting ninja(?:\.\.\.)?$", re.IGNORECASE)
+_BUILD_DONE_RE = re.compile(r"^#### build completed successfully\b", re.IGNORECASE)
+_PASS_BANNER_RE = re.compile(r"^>>>\s*(Pass\s+\d+/\d+):")
 
 _MOUNT_CANDIDATES = tuple(
     get_build_defaults(target)["disk_mount"]
@@ -669,6 +671,7 @@ def _default_stage_subphase(stage_key: str, label: str = "", *, build_type: str 
         "donor": "Fetching Donor",
         "compile": "Compiling",
         "rootfs": "Building OS & Rootfs",
+        "wait": (label or "Waiting for build slot").strip(),
     }
     return defaults.get(stage_key, "")
 
@@ -699,9 +702,21 @@ def _render_stage_pipeline(
     """Render build stages with `[✓]` / `[▶]` / `[✗]` / `[ ]`, percentage, and elapsed timer."""
     pipeline = _stage_pipeline_for(build_type, target_desc)
     keys = [k for k, _ in pipeline]
-    active_idx = keys.index(stage_key) if stage_key in keys else -1
     durs = stage_durations or {}
     presets = preset_stages or {}
+    is_waiting = stage_key == "wait"
+    if is_waiting:
+        done_idxs = [i for i, k in enumerate(keys) if k in durs or k in presets]
+        last_done_idx = max(done_idxs, default=-1)
+        wait_idx = last_done_idx + 1 if last_done_idx + 1 < len(keys) else -1
+        wait_dur = durs.get("wait")
+        wait_dur_txt = _format_duration(wait_dur) if (wait_dur is not None and wait_dur >= 1.0) else ""
+        active_idx = -1
+    else:
+        last_done_idx = -1
+        wait_idx = -1
+        wait_dur_txt = ""
+        active_idx = keys.index(stage_key) if stage_key in keys else -1
     lines: list[str] = []
     for idx, (k, label) in enumerate(pipeline):
         raw_dur = durs.get(k)
@@ -713,15 +728,21 @@ def _render_stage_pipeline(
             else:
                 label = {"recovery": "Compile Recovery", "linux": "Compile Android Base"}.get(build_type, label)
 
-        if succeeded or idx < active_idx:
+        if succeeded or (is_waiting and idx <= last_done_idx) or (not is_waiting and idx < active_idx):
             if dur_txt:
                 lines.append(f"  [✓] {label} ({dur_txt})")
             elif preset_note:
                 lines.append(f"  [✓] {label} ({preset_note})")
             else:
                 lines.append(f"  [✓] {label}")
+        elif is_waiting and idx == wait_idx:
+            parts = ["waiting"]
+            if wait_dur_txt:
+                parts.append(wait_dur_txt)
+            mark = "✗" if failed else "~"
+            lines.append(f"  [{mark}] {label} ({', '.join(parts)})")
         elif idx == active_idx:
-            parts: list[str] = []
+            parts = []
             if pct is not None:
                 parts.append(_format_pct(pct))
             if dur_txt:
@@ -1599,6 +1620,14 @@ def _parse_log_snapshot(log_path: Path | None = None) -> dict:
             if stage_key == "config" and not compile_locked:
                 subphase, pct, tasks = "Bootstrap", None, ""
             continue
+        m_pass = _PASS_BANNER_RE.match(ln)
+        if m_pass and stage_key in ("config", "compile"):
+            compile_locked = True
+            stage_key, stage, subphase, pct, tasks = "compile", "Compile", m_pass.group(1), None, ""
+            continue
+        if _BUILD_DONE_RE.match(ln) and stage_key == "compile" and not package_locked:
+            subphase, pct, tasks = "Finalizing", None, ""
+            continue
         if stage_key == "config" and not compile_locked and _STARTING_NINJA_RE.match(low):
             if soong_build_entered or subphase not in ("Lunch", "Installclean"):
                 compile_locked = True
@@ -2258,7 +2287,11 @@ def notify_build_progress(
     parsed = _parse_target_details(target_desc)
     dur_str = _format_duration(elapsed_secs) or "0s"
     batch_suffix = f" {batch_info}" if batch_info else ""
-    in_progress_title = "UPLOAD IN PROGRESS" if parsed["build_type"] == "upload" else "BUILD IN PROGRESS"
+    in_progress_title = (
+        "BUILD WAITING"
+        if stage_key == "wait"
+        else ("UPLOAD IN PROGRESS" if parsed["build_type"] == "upload" else "BUILD IN PROGRESS")
+    )
 
     tg_lines = [
         f"⏳ <b>{in_progress_title}{html.escape(batch_suffix)}</b>",
@@ -2332,7 +2365,11 @@ def notify_build_progress(
             dc_fields.append({"name": "Progress", "value": "\n".join(f"`{pl}`" for pl in progress_lines), "inline": False})
         if stage_rows:
             dc_fields.append({"name": "Build Stages", "value": "```\n" + "\n".join(stage_rows) + "\n```", "inline": False})
-        dc_title = "⏳ Upload Progress" if parsed["build_type"] == "upload" else "⏳ Build Progress"
+        dc_title = (
+            "⏳ Build Waiting"
+            if stage_key == "wait"
+            else ("⏳ Upload Progress" if parsed["build_type"] == "upload" else "⏳ Build Progress")
+        )
         send_discord(f"{dc_title}{batch_suffix}: {label}", telem or host, color=0x3498DB, fields=dc_fields, footer=f"VM: {host}")
 
     return result_map
@@ -2431,7 +2468,7 @@ class BuildProgressReporter:
                     if ev_key == "config":
                         self._compile_locked = False
                         self._soong_build_entered = False
-                elif ev_key != "compile":
+                elif ev_key != "compile" and ev_key != "wait":
                     self._compile_locked = False
                     self._package_locked = False
                     self._soong_build_entered = False
@@ -2493,6 +2530,21 @@ class BuildProgressReporter:
                     self._subphase = "Bootstrap"
                     self._cur_pct = None
                     self._cur_tasks = ""
+                continue
+
+            m_pass = _PASS_BANNER_RE.match(ln)
+            if m_pass and self._active_stage_key in ("config", "compile"):
+                self._compile_locked = True
+                self._record_stage_transition("compile", now, "Compile ROM")
+                self._subphase = m_pass.group(1)
+                self._cur_pct = None
+                self._cur_tasks = ""
+                continue
+
+            if _BUILD_DONE_RE.match(ln) and self._active_stage_key == "compile" and not self._package_locked:
+                self._subphase = "Finalizing"
+                self._cur_pct = None
+                self._cur_tasks = ""
                 continue
 
             if self._active_stage_key == "config" and not self._compile_locked and _STARTING_NINJA_RE.match(low):
@@ -2860,6 +2912,20 @@ def notify_build_result(
     if variant:
         tg_lines.append(f"⚙️ <b>Variant:</b> <code>{html.escape(variant)}</code>")
     if failures and progress_lines:
+        # Never show a misleading 100% progress bar on a failed non-upload step
+        # (e.g. when Ninja hit 100% before a final command or post-build step failed).
+        if not target_desc.startswith("upload "):
+            cleaned_lines: list[str] = []
+            for line in progress_lines:
+                if " MB/" in line:
+                    cleaned_lines.append(line)
+                elif re.search(r":\s*\[[^\]]+\]\s*100(?:\.0+)?%", line):
+                    cleaned_lines.append(re.sub(r":\s*\[[^\]]+\]\s*100(?:\.0+)?%", "", line) + " (failed)")
+                elif "[" not in line and not line.endswith("(failed)"):
+                    cleaned_lines.append(f"{line} (failed)")
+                else:
+                    cleaned_lines.append(line)
+            progress_lines = cleaned_lines
         tg_lines.append("")
         tg_lines.extend(f"📈 <code>{html.escape(line)}</code>" for line in progress_lines)
     if dur_str:

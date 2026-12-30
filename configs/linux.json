@@ -13,7 +13,7 @@
       "halium/halium-boot/check-kernel-config",
       "mer-kernel-check/mer_verify_kernel_config"
     ],
-    "work_dir": "/mnt/linux/halium-11.0",
+    "work_dir": "/mnt/linux/halium",
     "base_manifest_url": "https://github.com/Halium/android.git",
     "base_manifest_branch": "halium-11.0",
     "device_manifest_url": "https://github.com/realme-atoll/{device}-manifest.git",
@@ -51,7 +51,7 @@
       "hybris-boot/check-kernel-config",
       "mer-kernel-check/mer_verify_kernel_config"
     ],
-    "work_dir": "/mnt/linux/hybris-18.1",
+    "work_dir": "/mnt/linux/hybris",
     "base_manifest_url": "https://github.com/mer-hybris/android.git",
     "base_manifest_branch": "hybris-18.1",
     "device_manifest_url": "https://github.com/realme-atoll/{device}-manifest.git",
@@ -89,7 +89,7 @@
       "halium/halium-boot/check-kernel-config",
       "mer-kernel-check/mer_verify_kernel_config"
     ],
-    "work_dir": "/mnt/linux/halium-11.0",
+    "work_dir": "/mnt/linux/halium",
     "base_manifest_url": "https://github.com/Halium/android.git",
     "base_manifest_branch": "halium-11.0",
     "device_manifest_url": "https://github.com/realme-atoll/{device}-manifest.git",

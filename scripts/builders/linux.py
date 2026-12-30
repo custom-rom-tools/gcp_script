@@ -237,19 +237,6 @@ def _download_cached(url: str, dest: Path, label: str) -> Path:
     return dest
 
 
-def _parse_size_mb(deviceinfo: dict[str, str], linux_cfg: dict) -> int:
-    """Resolve rootfs image size in MiB from deviceinfo_system_partition_size (e.g. '5120M') or config fallback."""
-    raw = str(deviceinfo.get("deviceinfo_system_partition_size") or "").strip().upper()
-    if raw.endswith("G") and raw[:-1].isdigit():
-        return int(raw[:-1]) * 1024
-    if raw.endswith("M") and raw[:-1].isdigit():
-        return int(raw[:-1])
-    if raw.isdigit():
-        val = int(raw)
-        return val // (1024 * 1024) if val > 1048576 else val
-    return int(linux_cfg.get("rootfs_size_mb") or 5120)
-
-
 def _format_os_version(raw: str) -> str:
     s = (raw or "11").strip()
     return f"{s}.0.0" if s.isdigit() else s
@@ -398,64 +385,6 @@ def _build_halium_bootimg(
     return dest
 
 
-def _build_ut_rootfs_img(
-    out_dir: Path,
-    linux_cfg: dict,
-    device: str,
-    deviceinfo_path: Path,
-    cache_dir: Path,
-    stage_dir: Path,
-) -> Path:
-    """Create sparse ext4 Ubuntu Touch system.img containing android-rootfs.img."""
-    deviceinfo = _parse_deviceinfo(deviceinfo_path)
-    rootfs_url = deviceinfo.get("deviceinfo_rootfs_url") or linux_cfg.get("rootfs_url", "")
-    rootfs_tar = _download_cached(rootfs_url, cache_dir / Path(rootfs_url).name, "Ubuntu Touch rootfs")
-    android_sys = out_dir / "system.img"
-    if not android_sys.is_file():
-        raise RuntimeError(f"missing Android container image: {android_sys}")
-
-    size_mb = _parse_size_mb(deviceinfo, linux_cfg)
-    ota_channel = str(deviceinfo.get("deviceinfo_ota_channel") or linux_cfg.get("ota_channel") or "24.04-2.x/arm64/android9plus/daily")
-    raw_img = stage_dir / "ubuntu-raw.img"
-    sparse_img = stage_dir / "system.img"
-    mnt = stage_dir / "mnt_rootfs"
-    script = "\n".join([
-        "set -euo pipefail",
-        f"rm -f {shlex.quote(str(raw_img))} {shlex.quote(str(sparse_img))}",
-        f"truncate -s {size_mb}M {shlex.quote(str(raw_img))}",
-        f"mkfs.ext4 -F -b 4096 -L ubuntu {shlex.quote(str(raw_img))} >/dev/null",
-        f"if dumpe2fs -h {shlex.quote(str(raw_img))} 2>/dev/null | grep -q orphan_file; then tune2fs -O '^orphan_file' {shlex.quote(str(raw_img))} >/dev/null; fi",
-        f"sudo mkdir -p {shlex.quote(str(mnt))}",
-        f"sudo mount -o loop {shlex.quote(str(raw_img))} {shlex.quote(str(mnt))}",
-        f"trap 'sudo umount {shlex.quote(str(mnt))} 2>/dev/null || true' EXIT",
-        f"sudo tar --numeric-owner -xpf {shlex.quote(str(rootfs_tar))} -C {shlex.quote(str(mnt))}",
-        f"sudo mkdir -p {shlex.quote(str(mnt))}/var/lib/lxc/android {shlex.quote(str(mnt))}/etc/default {shlex.quote(str(mnt))}/etc/system-image/config.d {shlex.quote(str(mnt))}/etc/deviceinfo",
-        f"sudo cp {shlex.quote(str(android_sys))} {shlex.quote(str(mnt))}/var/lib/lxc/android/android-rootfs.img",
-        f"sudo chmod 0644 {shlex.quote(str(mnt))}/var/lib/lxc/android/android-rootfs.img",
-        f"printf 'ADBD_SECURE=0\\n' | sudo tee {shlex.quote(str(mnt))}/etc/default/adbd >/dev/null",
-        f"printf '[service]\\nbase: system-image.ubports.com\\nhttp_port: 80\\nhttps_port: 443\\nchannel: {ota_channel}\\ndevice: {device}\\nbuild_number: 1\\n' | sudo tee {shlex.quote(str(mnt))}/etc/system-image/channel.ini >/dev/null",
-        f"sudo ln -sf ../client.ini {shlex.quote(str(mnt))}/etc/system-image/config.d/00_default.ini",
-        f"sudo ln -sf ../channel.ini {shlex.quote(str(mnt))}/etc/system-image/config.d/01_channel.ini",
-        f"if [ -f {shlex.quote(str(mnt))}/usr/lib/python3/dist-packages/systemimage/helpers.py ]; then sudo sed -i 's/delta = timedelta(seconds=get_android_offset())/delta = timedelta(seconds=get_android_offset()) if timestamp.year < 2020 else timedelta(0)/' {shlex.quote(str(mnt))}/usr/lib/python3/dist-packages/systemimage/helpers.py; fi",
-        f"sudo cp {shlex.quote(str(deviceinfo_path))} {shlex.quote(str(mnt))}/etc/deviceinfo/halium.deviceinfo",
-        f"OVERLAY_SRC={shlex.quote(str(deviceinfo_path.parent / 'overlay' / 'system'))}; "
-        f"if [ -d \"$OVERLAY_SRC\" ]; then "
-        f"if grep -q '^deviceinfo_use_overlaystore=\"true\"' {shlex.quote(str(deviceinfo_path))}; then "
-        f"sudo mkdir -p {shlex.quote(str(mnt))}/opt/halium-overlay && sudo cp -a \"$OVERLAY_SRC\"/. {shlex.quote(str(mnt))}/opt/halium-overlay/ && sudo chown -R root:root {shlex.quote(str(mnt))}/opt/halium-overlay; "
-        f"else "
-        f"sudo tar -C \"$OVERLAY_SRC\" -cf - . | sudo tar --keep-directory-symlink -C {shlex.quote(str(mnt))} -xpf -; "
-        f"fi; fi",
-        "sync",
-        f"sudo umount {shlex.quote(str(mnt))}",
-        "trap - EXIT",
-        f"e2fsck -fy {shlex.quote(str(raw_img))} >/dev/null 2>&1 || true",
-        f"img2simg {shlex.quote(str(raw_img))} {shlex.quote(str(sparse_img))}",
-        f"rm -f {shlex.quote(str(raw_img))}",
-    ])
-    run_command(f"bash -c {shlex.quote(script)}", cwd=stage_dir, label=f">>> Building bootable Ubuntu Touch rootfs system.img ({size_mb}M)")
-    return sparse_img
-
-
 def _package_linux_artifacts(work_dir: Path, linux_cfg: dict, device: str) -> list[Path]:
     """Delegate archive packaging to each OS adaptation repo's standalone build.sh --package-only."""
     out_dir = work_dir / "out" / "target" / "product" / device
@@ -474,8 +403,6 @@ def _package_linux_artifacts(work_dir: Path, linux_cfg: dict, device: str) -> li
     adaptation_dir = _resolve_adaptation_dir(work_dir, dev_tree, linux_cfg, device)
     deviceinfo_path = _resolve_deviceinfo_path(adaptation_dir, device)
     deviceinfo = _parse_deviceinfo(deviceinfo_path)
-    initrd_url = deviceinfo.get("deviceinfo_prebuilt_boot_ramdisk_source") or linux_cfg.get("halium_initrd_url")
-    rootfs_url = deviceinfo.get("deviceinfo_rootfs_url") or linux_cfg.get("rootfs_url")
     os_type = str(linux_cfg.get("os_type") or "").lower()
 
     if os_type == "hybris":
@@ -524,21 +451,22 @@ def _package_linux_artifacts(work_dir: Path, linux_cfg: dict, device: str) -> li
         )
         shutil.copy2(halium_boot, repo_stage / "boot.img")
         shutil.rmtree(stage_dir, ignore_errors=True)
-    elif initrd_url and rootfs_url and deviceinfo_path.is_file():
+    elif os_type == "halium" and deviceinfo_path.is_file():
         announce_stage("rootfs", f"Build {linux_cfg['name']} Boot & Rootfs ({device})")
-        cache_dir = work_dir.parent / "ut-cache"
-        stage_dir = work_dir.parent / f"ut-stage-{device.lower()}"
         repo_stage = work_dir / "out" / f"ubuntu-touch-{device}"
-        shutil.rmtree(stage_dir, ignore_errors=True)
-        stage_dir.mkdir(parents=True, exist_ok=True)
-        repo_stage.mkdir(parents=True, exist_ok=True)
-        halium_boot = _build_halium_bootimg(
-            work_dir, out_dir, linux_cfg, deviceinfo, dev_tree, cache_dir, stage_dir, adaptation_dir=adaptation_dir
+        variant = os.environ.get("BUILD_VARIANT") or "userdebug"
+        run_command(
+            f"BUILD_VARIANT={shlex.quote(variant)} bash {shlex.quote(str(build_sh))} -d {shlex.quote(device)} --boot-only",
+            cwd=work_dir,
+            label=f">>> Building {linux_cfg['name']} halium-boot.img via {build_sh.parent.name}/build.sh --boot-only",
+            pty=True,
         )
-        ut_system = _build_ut_rootfs_img(out_dir, linux_cfg, device, deviceinfo_path, cache_dir, stage_dir)
-        shutil.copy2(halium_boot, repo_stage / "halium-boot.img")
-        shutil.copy2(ut_system, repo_stage / "system.img")
-        shutil.rmtree(stage_dir, ignore_errors=True)
+        run_command(
+            f"BUILD_VARIANT={shlex.quote(variant)} bash {shlex.quote(str(build_sh))} -d {shlex.quote(device)} --rootfs-only",
+            cwd=work_dir,
+            label=f">>> Building {linux_cfg['name']} rootfs system.img via {build_sh.parent.name}/build.sh --rootfs-only",
+            pty=True,
+        )
     else:
         raise RuntimeError(f"Missing initrd/rootfs/deviceinfo for {linux_cfg['name']} packaging")
 

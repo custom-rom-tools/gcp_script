@@ -319,7 +319,8 @@ def sync_build_tools_to_vm(vm: dict, *, label: str = "build tools and configs") 
 
     cmd = (
         f"mkdir -p {REMOTE_FARM} && "
-        f"rm -rf {REMOTE_FARM}/scripts {REMOTE_FARM}/configs {REMOTE_FARM}/patches {REMOTE_FARM}/shared && "
+        f"{{ rm -rf {REMOTE_FARM}/scripts {REMOTE_FARM}/configs {REMOTE_FARM}/patches {REMOTE_FARM}/shared 2>/dev/null || "
+        f"sudo rm -rf {REMOTE_FARM}/scripts {REMOTE_FARM}/configs {REMOTE_FARM}/patches {REMOTE_FARM}/shared; }} && "
         f"base64 -d | tar -xzf - --no-same-owner -C {REMOTE_FARM} && "
         f"{{ [ -f {REMOTE_FARM}/scripts/upload.py ] && cp -f {REMOTE_FARM}/scripts/upload.py ~/upload.py || true; }} && "
         f"{{ [ -f {REMOTE_FARM}/scripts/clean.py ] && cp -f {REMOTE_FARM}/scripts/clean.py ~/clean.py || true; }}"
