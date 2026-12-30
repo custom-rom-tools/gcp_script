@@ -36,6 +36,7 @@ _POST_HAL_STAGES: dict[str, tuple[tuple[str, str], ...]] = {
     ),
     "droidian": (
         ("rootfs", "--boot-only"),
+        ("rootfs", "--rootfs-only"),
         ("package", "--package-only"),
     ),
 }
