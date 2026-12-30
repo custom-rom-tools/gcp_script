@@ -1,4 +1,4 @@
-"""Linux mobile OS builder."""
+"""Linux mobile OS builder — syncs sources and delegates all build/packaging stages to each OS repo's build.sh."""
 
 from __future__ import annotations
 
@@ -15,7 +15,6 @@ from builders.common import (
     build_target_session,
     clean_sources,
     clone_local_manifest,
-    invoke_helper,
     repo_init,
     run_command,
     shell_join,
@@ -25,14 +24,21 @@ from builders.common import (
 from builders.locks import soong_build_lock
 from shared.config import ccache_shell_commands, rebase_work_dir
 
-LINUX_IMAGES = (
-    "boot.img",
-    "dtbo.img",
-    "system.img",
-    "vendor.img",
-    "odm.img",
-    "vbmeta.img",
-)
+_POST_HAL_STAGES: dict[str, tuple[tuple[str, str], ...]] = {
+    "ubuntu": (
+        ("rootfs", "--boot-only"),
+        ("rootfs", "--rootfs-only"),
+        ("package", "--package-only"),
+    ),
+    "sailfish": (
+        ("rootfs", "--sdk-only"),
+        ("package", "--package-only"),
+    ),
+    "droidian": (
+        ("rootfs", "--boot-only"),
+        ("package", "--package-only"),
+    ),
+}
 
 
 def linux_lunch_targets(linux_cfg: dict, device: str, variant: str) -> list[str]:
@@ -56,6 +62,22 @@ def _device_manifest_url(linux_cfg: dict, device: str) -> str:
     return str(linux_cfg["device_manifest_url"]).format(device=device)
 
 
+def _adaptation_repo_dir(work_dir: Path, linux_cfg: dict) -> Path:
+    """Resolve the OS-specific adaptation repository directory inside work_dir."""
+    vendor = linux_cfg.get("device_vendor", "")
+    common = linux_cfg.get("shared_common_device", "")
+    shared_device = linux_cfg.get("shared_device", "")
+    tpl = str(linux_cfg.get("adaptation_repo") or "").strip()
+    if tpl:
+        return work_dir / tpl.format(vendor=vendor, common=common, shared_device=shared_device)
+    return work_dir / f"ubuntu-touch-{vendor}-{common}"
+
+
+def _hal_done_marker(work_dir: Path, linux_cfg: dict, device: str) -> Path:
+    os_type = str(linux_cfg.get("os_type") or "").lower()
+    return work_dir / "out" / f".hal_done_{os_type}_{device}"
+
+
 def dry_run_linux(linux_cfg: dict, linux_key: str, devices: list[str], variant: str) -> None:
     """Print validated configuration summary for a Linux OS target without building."""
     banner(f"=== [DRY-RUN] Linux OS Configuration Valid: {linux_cfg['name']} ===")
@@ -64,366 +86,119 @@ def dry_run_linux(linux_cfg: dict, linux_key: str, devices: list[str], variant: 
     print(f" Work Dir : {linux_cfg['work_dir']}")
     print(f" Base     : {linux_cfg['base_manifest_url']} [{linux_cfg['base_manifest_branch']}]")
     print(f" Manifest : {linux_cfg['device_manifest_url']} [{linux_cfg['device_manifest_branch']}]")
-    print(f" Targets  : {' '.join(linux_cfg.get('build_targets', []))}")
-    if linux_cfg.get("optional_targets"):
-        print(f" Optional : {' '.join(linux_cfg['optional_targets'])}")
+    adapt_name = _adaptation_repo_dir(Path(linux_cfg["work_dir"]), linux_cfg).name
+    print(f" Builder  : {adapt_name}/build.sh")
     for device in devices:
         lunches = ", ".join(linux_lunch_targets(linux_cfg, device, variant))
         print(f"  - {device}: lunch={lunches} | Upload -> {device.upper()}/{linux_cfg['upload_subdir']}")
 
 
-def _adaptation_repo_dir(work_dir: Path, linux_cfg: dict) -> Path | None:
-    """Resolve the OS-specific adaptation repository directory inside work_dir."""
-    vendor = linux_cfg.get("device_vendor", "")
-    common = linux_cfg.get("shared_common_device", "")
-    shared_device = linux_cfg.get("shared_device", "")
-    tpl = str(linux_cfg.get("adaptation_repo") or "").strip()
-    if tpl:
-        return work_dir / tpl.format(vendor=vendor, common=common, shared_device=shared_device)
-    if vendor and common:
-        return work_dir / f"ubuntu-touch-{vendor}-{common}"
-    return None
-
-
-def _apply_linux_patches(work_dir: Path, linux_cfg: dict) -> None:
-    """Run configured Linux tree patches and the active OS adaptation repo's patches."""
-    # Defer patching to the OS adaptation repo's build.sh whenever it exists (keeps all patches in-repo).
-    adapt_dir = _adaptation_repo_dir(work_dir, linux_cfg)
-    if adapt_dir and (adapt_dir / "build.sh").is_file():
-        print(f">>> Deferring patches to {adapt_dir.name}/build.sh", flush=True)
-        return
-
-    patch_script_path = linux_cfg.get("patch_script")
-    if patch_script_path:
-        patch_script = work_dir / patch_script_path
-        if patch_script.is_file():
-            script_text = patch_script.read_text(encoding="utf-8", errors="ignore")
-            cmd = f"bash {shlex.quote(str(patch_script))} --mb" if "--mb" in script_text else f"bash {shlex.quote(str(patch_script))}"
-            run_command(cmd, cwd=work_dir, label=">>> Applying configured Linux patches")
-
-    if adapt_dir:
-        adapt_patch_script = adapt_dir / "patches" / "apply-patches.sh"
-        if adapt_patch_script.is_file():
-            run_command(
-                f"bash {shlex.quote(str(adapt_patch_script))} {shlex.quote(str(work_dir))}",
-                cwd=work_dir,
-                label=f">>> Applying {linux_cfg.get('name', 'Linux')} adaptation patches ({adapt_dir.name})",
-            )
-
-
-def _check_linux_kernel_config(work_dir: Path, linux_cfg: dict, device: str) -> None:
-    """Run bundled kernel config verifier in non-fatal diagnostic mode if present."""
-    dev_cfg = linux_cfg.get("devices", {}).get(device, {})
-    defconfig_rel = dev_cfg.get("kernel_config")
-    if not defconfig_rel:
-        return
-    defconfig = work_dir / linux_cfg["kernel_config_path"].format(
-        vendor=linux_cfg["device_vendor"],
-        shared_device=linux_cfg["shared_device"],
-        config=defconfig_rel,
-    )
-    if not defconfig.is_file():
-        return
-    for verifier_rel in linux_cfg.get("kernel_config_verifiers", []):
-        verifier = work_dir / verifier_rel
-        if verifier.is_file():
-            cmd = f"{shlex.quote(str(verifier))} {shlex.quote(str(defconfig))}"
-            if verifier.suffix != ".sh" and not os.access(verifier, os.X_OK):
-                cmd = f"bash {cmd}"
-            run_command(cmd, cwd=work_dir, label=f">>> Preflight kernel defconfig check ({verifier_rel})", check=False)
-            break
-
-
-def _compile_linux(
+def _has_prebuilt_android_artifacts(
     work_dir: Path,
     linux_cfg: dict,
-    lunch_targets: list[str],
-    *,
-    device: str = "",
+    device: str,
     variant: str = "",
-) -> None:
-    """Compile Android HAL and boot images, delegating to each OS repo's build.sh --hal-only when available."""
-    nproc = os.cpu_count() or 16
+) -> tuple[bool, list[str]]:
+    """Return (ready, missing_items) for resuming a Linux OS build straight from boot/SDK/rootfs."""
     os_type = str(linux_cfg.get("os_type") or "").lower()
-    if device:
-        adapt_dir = _adaptation_repo_dir(work_dir, linux_cfg)
-        build_sh = (adapt_dir / "build.sh") if adapt_dir else None
-        if build_sh and build_sh.is_file():
-            with soong_build_lock(f"{linux_cfg['name']} ({device})", work_dir):
-                announce_stage("compile", f"Compile {linux_cfg['name']} ({device})")
-                env_cmds = [
-                    "set -o pipefail",
-                    *ccache_shell_commands(),
-                    f"BUILD_VARIANT={shlex.quote(variant or 'userdebug')} bash {shlex.quote(str(build_sh))} -d {shlex.quote(device)} --hal-only",
-                ]
-                run_command(
-                    shell_join(env_cmds),
-                    cwd=work_dir,
-                    label=f">>> Compiling {linux_cfg['name']} via {build_sh.parent.name}/build.sh --hal-only",
-                    pty=True,
-                )
-            return
+    prod_out = work_dir / "out" / "target" / "product" / device
+    missing: list[str] = []
 
-    lunch_chain = " || ".join(f"lunch {shlex.quote(t)}" for t in lunch_targets)
-    targets = list(linux_cfg.get("build_targets") or [])
-    target_args = " ".join(shlex.quote(t) for t in targets)
+    marker = _hal_done_marker(work_dir, linux_cfg, device)
+    if not marker.is_file():
+        missing.append(f"{marker} (Android HAL build has not completed cleanly)")
+    elif variant and f"variant={variant}" not in marker.read_text(encoding="utf-8", errors="ignore").splitlines():
+        missing.append(f"{marker} (variant mismatch; requested {variant})")
 
-    env_cmds = [
-        "set -o pipefail",
-        "export ALLOW_MISSING_DEPENDENCIES=true",
-        'export LC_ALL="C.UTF-8"',
-    ]
-    if os_type in ("halium", "droidian"):
-        vendor = linux_cfg.get("device_vendor", "")
-        common = linux_cfg.get("shared_common_device", "")
-        if vendor and common:
-            bootanim = work_dir / f"ubuntu-touch-{vendor}-{common}" / "bootanimation" / "bootanimation.zip"
-            if bootanim.is_file():
-                env_cmds.append(f"export TARGET_BOOTANIMATION={shlex.quote(str(bootanim))}")
-    env_cmds.extend([
-        *ccache_shell_commands(),
-        "set +e; source build/envsetup.sh; set -e",
-        f"{{ {lunch_chain}; }}",
-    ])
-    with soong_build_lock(f"{linux_cfg['name']} ({target_args})", work_dir):
-        announce_stage("compile", f"Compile {linux_cfg['name']} ({target_args})")
-        run_command(
-            shell_join([*env_cmds, "echo '>>> [SOONG_FINAL_BUILD]'", f"m -j{nproc} {target_args}"]),
-            cwd=work_dir,
-            label=f">>> Compiling {linux_cfg['name']} ({target_args}) [{lunch_targets[0]}]",
-            pty=True,
-        )
+    if os_type == "sailfish":
+        ds_dir = work_dir / "out" / "droid-system-imgs" / device
+        for part in ("system", "vendor", "odm", "product", "system_ext"):
+            p = ds_dir / f"{part}.img"
+            if not (p.is_file() and p.stat().st_size > 0):
+                missing.append(str(p))
+        for img in ("hybris-boot.img", "dtbo.img"):
+            p = prod_out / img
+            if not (p.is_file() and p.stat().st_size > 0):
+                missing.append(str(p))
+        return (not missing, missing)
 
-        for opt in linux_cfg.get("optional_targets") or []:
-            if opt in targets:
-                continue
-            optional_path = linux_cfg.get("optional_target_paths", {}).get(opt)
-            if optional_path and not (work_dir / optional_path).is_dir():
-                continue
-            rc = run_command(
-                shell_join([*env_cmds, f"m -j{nproc} {shlex.quote(opt)}"]),
-                cwd=work_dir,
-                label=f">>> Building optional Linux target: {opt}",
-                check=False,
-                pty=True,
-            )
-            if rc != 0:
-                print(f">>> [WARN] Optional target '{opt}' did not build cleanly; continuing.", flush=True)
-
-
-def _parse_deviceinfo(path: Path) -> dict[str, str]:
-    """Parse simple key=\"value\" entries from a UBports deviceinfo file."""
-    info: dict[str, str] = {}
-    if not path.is_file():
-        return info
-    for raw in path.read_text(encoding="utf-8", errors="ignore").splitlines():
-        line = raw.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        k, v = line.split("=", 1)
-        info[k.strip()] = v.strip().strip('"').strip("'")
-    return info
-
-
-def _download_cached(url: str, dest: Path, label: str) -> Path:
-    """Download a file into the cache directory if not already present."""
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    if dest.is_file() and dest.stat().st_size > 0:
-        print(f">>> Using cached {label}: {dest}", flush=True)
-        return dest
-    tmp = dest.with_suffix(dest.suffix + ".part")
-    run_command(f"curl -sSL --fail -o {shlex.quote(str(tmp))} {shlex.quote(url)}", cwd=dest.parent, label=f">>> Downloading {label}")
-    tmp.replace(dest)
-    return dest
-
-
-def _format_os_version(raw: str) -> str:
-    s = (raw or "11").strip()
-    return f"{s}.0.0" if s.isdigit() else s
-
-
-def _resolve_adaptation_dir(work_dir: Path, dev_tree: Path, linux_cfg: dict, device: str = "") -> Path:
-    """Locate the active OS adaptation repo, falling back to UT common for shared Halium offsets or dev_tree/halium."""
-    candidates: list[Path] = []
-    primary = _adaptation_repo_dir(work_dir, linux_cfg)
-    if primary is not None:
-        candidates.append(primary)
-    vendor = linux_cfg.get("device_vendor", "")
-    common = linux_cfg.get("shared_common_device", "")
-    if str(linux_cfg.get("os_type") or "").lower() == "droidian" and vendor and common:
-        candidates.append(work_dir / f"ubuntu-touch-{vendor}-{common}")
-    for cand in candidates:
-        if (device and (cand / f"deviceinfo-{device}").is_file()) or (cand / "deviceinfo").is_file():
-            return cand
-    return dev_tree / "halium"
-
-
-def _resolve_deviceinfo_path(adaptation_dir: Path, device: str) -> Path:
-    """Prefer upstream multi-device deviceinfo-<codename>, falling back to deviceinfo."""
-    per_dev = adaptation_dir / f"deviceinfo-{device}"
-    return per_dev if per_dev.is_file() else adaptation_dir / "deviceinfo"
-
-
-def _resolve_archive_prefix(linux_cfg: dict, deviceinfo: dict[str, str], dev_tree: Path) -> str:
-    """Derive archive prefix dynamically from Ubuntu Touch / Sailfish OS metadata."""
-    configured = str(linux_cfg.get("archive_prefix") or "").strip()
-    if configured:
-        return configured
-
-    os_type = str(linux_cfg.get("os_type") or "").lower()
-    base_branch = str(linux_cfg.get("base_manifest_branch") or "")
-    if os_type == "halium":
-        ut_rel = str(deviceinfo.get("deviceinfo_ubuntu_touch_release") or "").strip()
-        hal_ver = str(deviceinfo.get("deviceinfo_halium_version") or "").strip()
-        if not hal_ver and base_branch.lower().startswith("halium-"):
-            hal_ver = base_branch.split("-", 1)[1].split(".", 1)[0]
-        parts = ["UbuntuTouch"]
-        if ut_rel:
-            parts.append(ut_rel)
-        if hal_ver:
-            parts.append(f"Halium{hal_ver}")
-        return "-".join(parts)
-
-    if os_type == "hybris":
-        sf_rel = ""
-        hadk = dev_tree / "hybris" / "hadk.env"
-        if hadk.is_file():
-            for line in hadk.read_text(encoding="utf-8", errors="ignore").splitlines():
-                line = line.strip()
-                if line.startswith("RELEASE="):
-                    sf_rel = line.split("=", 1)[1].strip().strip('"').strip("'")
-                    break
-        hyb_ver = base_branch.split("-", 1)[1] if base_branch.lower().startswith("hybris-") else ""
-        parts = ["SailfishOS"]
-        if sf_rel:
-            parts.append(sf_rel)
-        if hyb_ver:
-            parts.append(f"Hybris{hyb_ver}")
-        return "-".join(parts)
+    if os_type == "ubuntu":
+        stage = work_dir / "out" / f"ubuntu-touch-{device}"
+        for img in ("vendor.img", "odm.img", "android-system.img"):
+            p = stage / img
+            if not (p.is_file() and p.stat().st_size > 0):
+                missing.append(str(p))
+        dtb = prod_out / "dtb.img"
+        if not (dtb.is_file() and dtb.stat().st_size > 0):
+            missing.append(str(dtb))
+        kernel = prod_out / "obj" / "KERNEL_OBJ" / "arch" / "arm64" / "boot" / "Image.gz"
+        if not ((kernel.is_file() and kernel.stat().st_size > 0) or ((prod_out / "kernel").is_file() and (prod_out / "kernel").stat().st_size > 0)):
+            missing.append(str(kernel))
+        return (not missing, missing)
 
     if os_type == "droidian":
-        dr_ver = str(linux_cfg.get("rootfs_version") or "").strip()
-        hal_ver = str(deviceinfo.get("deviceinfo_halium_version") or "").strip()
-        if not hal_ver and base_branch.lower().startswith("halium-"):
-            hal_ver = base_branch.split("-", 1)[1].split(".", 1)[0]
-        parts = ["Droidian"]
-        if dr_ver:
-            parts.append(dr_ver)
-        if hal_ver:
-            parts.append(f"Halium{hal_ver}")
-        return "-".join(parts)
+        for img in ("system.img", "vendor.img", "odm.img", "dtbo.img", "dtb.img"):
+            p = prod_out / img
+            if not (p.is_file() and p.stat().st_size > 0):
+                missing.append(str(p))
+        kernel = prod_out / "obj" / "KERNEL_OBJ" / "arch" / "arm64" / "boot" / "Image.gz"
+        if not ((kernel.is_file() and kernel.stat().st_size > 0) or ((prod_out / "kernel").is_file() and (prod_out / "kernel").stat().st_size > 0)):
+            missing.append(str(kernel))
+        return (not missing, missing)
 
-    return str(linux_cfg.get("name") or "Linux").replace(" ", "")
+    return (False, [f"unsupported os_type '{os_type}'"])
 
 
-def _strip_cmdline_param(cmdline: str, key: str) -> str:
-    """Remove key=... tokens from a space-delimited kernel command line."""
-    prefix = f"{key}="
-    return " ".join(tok for tok in cmdline.split() if not tok.startswith(prefix))
+def _refresh_adaptation_repo(work_dir: Path, linux_cfg: dict) -> None:
+    """Fast-sync only the active OS adaptation repo without resetting Android repos or hybris-patches."""
+    adapt_dir = _adaptation_repo_dir(work_dir, linux_cfg)
+    if not (adapt_dir / ".git").exists():
+        return
+    cmd = (
+        f"remote=$(git -C {shlex.quote(str(adapt_dir))} remote | head -n1); "
+        f"branch=$(git -C {shlex.quote(str(adapt_dir))} rev-parse --abbrev-ref HEAD); "
+        f"if [ \"$branch\" = \"HEAD\" ] || [ -z \"$branch\" ]; then branch=main; fi; "
+        f"if [ -n \"$remote\" ] && git -C {shlex.quote(str(adapt_dir))} fetch --depth=1 \"$remote\" \"$branch\"; then "
+        f"git -C {shlex.quote(str(adapt_dir))} reset --hard FETCH_HEAD && "
+        f"git -C {shlex.quote(str(adapt_dir))} clean -fd; "
+        f"else echo '>>> [WARN] Could not refresh {adapt_dir.name}; using existing checkout.'; fi"
+    )
+    run_command(
+        cmd,
+        cwd=work_dir,
+        label=f">>> Refreshing adaptation repo ({adapt_dir.name}) without resetting Android sources",
+        check=False,
+    )
 
 
-def _build_halium_bootimg(
+def _run_adapt_build(
     work_dir: Path,
-    out_dir: Path,
-    linux_cfg: dict,
-    deviceinfo: dict[str, str],
-    dev_tree: Path,
-    cache_dir: Path,
-    stage_dir: Path,
-    adaptation_dir: Path | None = None,
+    build_sh: Path,
+    device: str,
+    variant: str,
+    mode_flag: str,
     *,
-    strip_systempart: bool = False,
-) -> Path:
-    """Repack kernel + official Halium dynparts initrd (+ ramdisk-overlay) + dtb into boot.img."""
-    initrd_url = deviceinfo.get("deviceinfo_prebuilt_boot_ramdisk_source") or linux_cfg.get("halium_initrd_url", "")
-    initrd_name = "halium-boot-ramdisk-lvm.img" if "dynparts-lvm" in initrd_url else "halium-boot-ramdisk.img"
-    initrd = _download_cached(initrd_url, cache_dir / initrd_name, "Halium dynparts initrd")
-    ramdisk_for_boot = initrd
-    adapt_root = adaptation_dir or _resolve_adaptation_dir(work_dir, dev_tree, linux_cfg)
-    ramdisk_overlay = adapt_root / "ramdisk-overlay"
-    if ramdisk_overlay.is_dir():
-        ramdisk_for_boot = stage_dir / "halium-boot-ramdisk-merged.img"
-        run_command(
-            f"cp {shlex.quote(str(initrd))} {shlex.quote(str(ramdisk_for_boot))} && "
-            f"(cd {shlex.quote(str(ramdisk_overlay))} && find . | cpio -o -H newc | gzip -9 >> {shlex.quote(str(ramdisk_for_boot))})",
-            cwd=stage_dir,
-            label=">>> Applying ramdisk-overlay to initrd (official cpio append)",
-        )
-    kernel = out_dir / "obj" / "KERNEL_OBJ" / "arch" / "arm64" / "boot" / "Image.gz"
-    dtb = out_dir / "dtb.img"
-    mkbootimg = work_dir / "out" / "host" / "linux-x86" / "bin" / "mkbootimg"
-    for req in (kernel, dtb, mkbootimg):
-        if not req.is_file():
-            raise RuntimeError(f"missing required file for Halium boot.img: {req}")
-
-    dest = stage_dir / "boot.img"
-    cmdline = deviceinfo.get("deviceinfo_kernel_cmdline", "")
-    if strip_systempart:
-        cmdline = _strip_cmdline_param(cmdline, "systempart")
-    args = [
-        str(mkbootimg),
-        "--kernel", str(kernel),
-        "--ramdisk", str(ramdisk_for_boot),
-        "--dtb", str(dtb),
-        "--header_version", deviceinfo.get("deviceinfo_bootimg_header_version", "2"),
-        "--pagesize", deviceinfo.get("deviceinfo_flash_pagesize") or deviceinfo.get("deviceinfo_bootimg_pagesize", "4096"),
-        "--base", deviceinfo.get("deviceinfo_flash_offset_base") or deviceinfo.get("deviceinfo_bootimg_base", "0x00000000"),
-        "--kernel_offset", deviceinfo.get("deviceinfo_flash_offset_kernel") or deviceinfo.get("deviceinfo_bootimg_kernel_offset", "0x00008000"),
-        "--ramdisk_offset", deviceinfo.get("deviceinfo_flash_offset_ramdisk") or deviceinfo.get("deviceinfo_bootimg_ramdisk_offset", "0x01000000"),
-        "--tags_offset", deviceinfo.get("deviceinfo_flash_offset_tags") or deviceinfo.get("deviceinfo_bootimg_tags_offset", "0x00000100"),
-        "--dtb_offset", deviceinfo.get("deviceinfo_flash_offset_dtb") or deviceinfo.get("deviceinfo_bootimg_dtb_offset", "0x01f00000"),
-        "--os_version", _format_os_version(deviceinfo.get("deviceinfo_bootimg_os_version") or str(linux_cfg.get("boot_os_version") or "11")),
-        "--os_patch_level", str(deviceinfo.get("deviceinfo_bootimg_os_patch_level") or linux_cfg.get("boot_patch_level") or "2024-02"),
-        "--board", deviceinfo.get("deviceinfo_bootimg_board", ""),
-        "--cmdline", cmdline,
-        "-o", str(dest),
-    ]
-    run_command(" ".join(shlex.quote(a) for a in args), cwd=stage_dir, label=">>> Building bootable Halium boot.img")
-    max_bytes = int(deviceinfo.get("deviceinfo_bootimg_partition_size") or 0)
-    if max_bytes and dest.stat().st_size > max_bytes:
-        raise RuntimeError(f"Halium boot.img ({dest.stat().st_size} bytes) exceeds partition size ({max_bytes} bytes)")
-    return dest
+    with_ccache: bool = False,
+) -> None:
+    cmds = ["set -o pipefail"]
+    if with_ccache:
+        cmds.extend(ccache_shell_commands())
+    cmds.append(
+        f"BUILD_VARIANT={shlex.quote(variant)} bash {shlex.quote(str(build_sh))} "
+        f"-d {shlex.quote(device)} --variant {shlex.quote(variant)} {mode_flag}"
+    )
+    run_command(
+        shell_join(cmds),
+        cwd=work_dir,
+        label=f">>> Running {build_sh.parent.name}/build.sh -d {device} --variant {variant} {mode_flag}",
+        pty=True,
+    )
 
 
-def _package_linux_artifacts(work_dir: Path, linux_cfg: dict, device: str) -> list[Path]:
-    """Delegate archive packaging to each OS adaptation repo's standalone build.sh --package-only."""
-    out_dir = work_dir / "out" / "target" / "product" / device
-    if not out_dir.is_dir():
-        raise RuntimeError(f"Output directory not found: {out_dir}")
-
-    built_images = [
-        out_dir / img_name
-        for img_name in (linux_cfg["boot_image"], *LINUX_IMAGES)
-        if (out_dir / img_name).is_file() and (out_dir / img_name).stat().st_size > 0
-    ]
-    if not any(p.name in (linux_cfg["boot_image"], "boot.img") for p in built_images):
-        raise RuntimeError("no boot image was produced")
-
-    dev_tree = work_dir / "device" / linux_cfg["device_vendor"] / device
-    adaptation_dir = _resolve_adaptation_dir(work_dir, dev_tree, linux_cfg, device)
-    deviceinfo_path = _resolve_deviceinfo_path(adaptation_dir, device)
-    deviceinfo = _parse_deviceinfo(deviceinfo_path)
+def _collect_bundles(work_dir: Path, linux_cfg: dict, device: str) -> list[Path]:
     os_type = str(linux_cfg.get("os_type") or "").lower()
-
-    if os_type == "hybris":
-        sailfish_adapt = _adaptation_repo_dir(work_dir, linux_cfg)
-        build_sh = (sailfish_adapt / "build.sh") if sailfish_adapt else None
-        if not (build_sh and build_sh.is_file()):
-            raise RuntimeError("droid-config build.sh not found")
-        announce_stage("rootfs", f"Build {linux_cfg['name']} RPMs & Rootfs ({device})")
-        run_command(
-            f"bash {shlex.quote(str(build_sh))} -d {shlex.quote(device)} --sdk-only",
-            cwd=work_dir,
-            label=f">>> Building {linux_cfg['name']} RPMs and rootfs via Platform SDK",
-            pty=True,
-        )
-        announce_stage("package", f"Package {linux_cfg['name']} Recovery ZIP ({device})")
-        run_command(
-            f"bash {shlex.quote(str(build_sh))} -d {shlex.quote(device)} --package-only",
-            cwd=work_dir,
-            label=f">>> Packaging clean-flash {linux_cfg['name']} recovery zip",
-            pty=True,
-        )
+    if os_type == "sailfish":
+        out_dir = work_dir / "out" / "target" / "product" / device
         rec_zips = sorted(
             out_dir.glob(f"SailfishOS-*-Hybris*-{device.upper()}-*-recovery.zip"),
             key=lambda p: p.stat().st_mtime,
@@ -433,55 +208,32 @@ def _package_linux_artifacts(work_dir: Path, linux_cfg: dict, device: str) -> li
             raise RuntimeError(f"Sailfish OS recovery zip not found in {out_dir}")
         return [rec_zips[0]]
 
-    build_sh = adaptation_dir / "build.sh"
-    if not build_sh.is_file():
-        raise RuntimeError(f"Standalone build.sh not found: {build_sh}")
-
-    if os_type == "droidian":
-        announce_stage("rootfs", f"Build {linux_cfg['name']} Boot & Rootfs ({device})")
-        cache_dir = work_dir.parent / "droidian-cache"
-        stage_dir = work_dir.parent / f"droidian-stage-{device.lower()}"
-        repo_stage = work_dir / "out" / f"droidian-{device}"
-        shutil.rmtree(stage_dir, ignore_errors=True)
-        stage_dir.mkdir(parents=True, exist_ok=True)
-        repo_stage.mkdir(parents=True, exist_ok=True)
-        halium_boot = _build_halium_bootimg(
-            work_dir, out_dir, linux_cfg, deviceinfo, dev_tree, cache_dir, stage_dir,
-            adaptation_dir=adaptation_dir, strip_systempart=True,
-        )
-        shutil.copy2(halium_boot, repo_stage / "boot.img")
-        shutil.rmtree(stage_dir, ignore_errors=True)
-    elif os_type == "halium" and deviceinfo_path.is_file():
-        announce_stage("rootfs", f"Build {linux_cfg['name']} Boot & Rootfs ({device})")
-        repo_stage = work_dir / "out" / f"ubuntu-touch-{device}"
-        variant = os.environ.get("BUILD_VARIANT") or "userdebug"
-        run_command(
-            f"BUILD_VARIANT={shlex.quote(variant)} bash {shlex.quote(str(build_sh))} -d {shlex.quote(device)} --boot-only",
-            cwd=work_dir,
-            label=f">>> Building {linux_cfg['name']} halium-boot.img via {build_sh.parent.name}/build.sh --boot-only",
-            pty=True,
-        )
-        run_command(
-            f"BUILD_VARIANT={shlex.quote(variant)} bash {shlex.quote(str(build_sh))} -d {shlex.quote(device)} --rootfs-only",
-            cwd=work_dir,
-            label=f">>> Building {linux_cfg['name']} rootfs system.img via {build_sh.parent.name}/build.sh --rootfs-only",
-            pty=True,
-        )
-    else:
-        raise RuntimeError(f"Missing initrd/rootfs/deviceinfo for {linux_cfg['name']} packaging")
-
-    announce_stage("package", f"Package {linux_cfg['name']} Archives ({device})")
-    run_command(
-        f"bash {shlex.quote(str(build_sh))} -d {shlex.quote(device)} --package-only",
-        cwd=work_dir,
-        label=f">>> Packaging {linux_cfg['name']} recovery & fastboot zips via {build_sh.parent.name}/build.sh",
-        pty=True,
-    )
+    stage_name = f"ubuntu-touch-{device}" if os_type == "ubuntu" else f"{os_type}-{device}"
+    repo_stage = work_dir / "out" / stage_name
     rec_zips = sorted(repo_stage.glob("*-recovery.zip"), key=lambda p: p.stat().st_mtime, reverse=True)
     fb_zips = sorted(repo_stage.glob("*-fastboot.zip"), key=lambda p: p.stat().st_mtime, reverse=True)
     if not rec_zips or not fb_zips:
         raise RuntimeError(f"Expected recovery & fastboot zips not found in {repo_stage}")
     return [rec_zips[0], fb_zips[0]]
+
+
+def _run_post_hal_and_package(work_dir: Path, linux_cfg: dict, build_sh: Path, device: str, variant: str) -> list[Path]:
+    os_type = str(linux_cfg.get("os_type") or "").lower()
+    stages = _POST_HAL_STAGES.get(os_type)
+    if not stages:
+        raise RuntimeError(f"Unsupported Linux os_type '{os_type}'")
+    last_stage = ""
+    for stage_key, mode_flag in stages:
+        if stage_key != last_stage:
+            label = (
+                f"Build {linux_cfg['name']} Boot/Rootfs ({device})"
+                if stage_key == "rootfs"
+                else f"Package {linux_cfg['name']} Archives ({device})"
+            )
+            announce_stage(stage_key, label)
+            last_stage = stage_key
+        _run_adapt_build(work_dir, build_sh, device, variant, mode_flag)
+    return _collect_bundles(work_dir, linux_cfg, device)
 
 
 def build_linux(
@@ -492,10 +244,11 @@ def build_linux(
     *,
     sf_upload: bool,
     gofile_upload: bool,
+    skip_hal: bool = False,
     batch_offset: int = 0,
     batch_total: int = 1,
 ) -> tuple[list[str], list[str]]:
-    """Sync, patch, compile, package, and upload a Linux mobile OS build."""
+    """Sync, delegate build/packaging to each OS repo's build.sh, and upload artifacts."""
     work_dir = rebase_work_dir(linux_cfg["work_dir"], linux_cfg["disk_mount"])
     work_dir.mkdir(parents=True, exist_ok=True)
     os.chdir(work_dir)
@@ -507,14 +260,18 @@ def build_linux(
         f"{build_disk_banner_line()}"
         f" Base Repo : {linux_cfg['base_manifest_url']} [{linux_cfg['base_manifest_branch']}]\n"
         f" Manifest  : {linux_cfg['device_manifest_url']} [{linux_cfg['device_manifest_branch']}]\n"
-        f" Variant   : {variant}",
+        f" Variant   : {variant}\n"
+        f" Mode      : {'Skip Android rebuild (resume from boot/SDK/rootfs)' if skip_hal else 'Full build (sync + Android + rootfs)'}",
         show_options=True,
     )
 
     successes: list[str] = []
     failures: list[str] = []
     for dev_idx, device in enumerate(devices):
-        preset = None if dev_idx == 0 else {"init": "shared", "sync": "shared", "patch": "shared"}
+        if skip_hal:
+            preset = {"init": "shared", "clean": "shared", "sync": "shared", "patch": "shared", "compile": "shared"}
+        else:
+            preset = None if dev_idx == 0 else {"init": "shared", "sync": "shared", "patch": "shared"}
         target_desc = f"--linux {linux_key} --dev {device}"
         try:
             with build_target_session(
@@ -526,54 +283,57 @@ def build_linux(
                 batch_total=batch_total,
                 preset_stages=preset,
             ):
-                if dev_idx == 0:
-                    device_root = work_dir / "device" / linux_cfg["device_vendor"]
-                    for rel in (
-                        ".repo/local_manifests",
-                        f"device/{linux_cfg['device_vendor']}/{linux_cfg['shared_device']}",
-                        f"device/{linux_cfg['device_vendor']}/{linux_cfg['shared_common_device']}",
-                    ):
-                        shutil.rmtree(work_dir / rel, ignore_errors=True)
-                    for configured_device in linux_cfg["devices"]:
-                        shutil.rmtree(device_root / configured_device, ignore_errors=True)
+                adapt_dir = _adaptation_repo_dir(work_dir, linux_cfg)
+                build_sh = adapt_dir / "build.sh"
 
-                    repo_init(work_dir, linux_cfg["base_manifest_url"], linux_cfg["base_manifest_branch"], git_lfs=True)
-                    clone_local_manifest(work_dir, _device_manifest_url(linux_cfg, device), linux_cfg["device_manifest_branch"])
-                    clean_sources(work_dir)
-                    sync_sources(work_dir)
-                    _apply_linux_patches(work_dir, linux_cfg)
-                    adapt_dir = _adaptation_repo_dir(work_dir, linux_cfg)
-                    if not (adapt_dir and (adapt_dir / "build.sh").is_file()):
-                        invoke_helper("patch.py", ["--target", "linux", "--flavor", linux_key, "--dev", "all"], work_dir)
-                elif "{device}" in str(linux_cfg.get("device_manifest_url", "")):
-                    shutil.rmtree(work_dir / ".repo" / "local_manifests", ignore_errors=True)
-                    clone_local_manifest(work_dir, _device_manifest_url(linux_cfg, device), linux_cfg["device_manifest_branch"])
-                    clean_sources(work_dir)
-                    sync_sources(work_dir)
-                    _apply_linux_patches(work_dir, linux_cfg)
-                    adapt_dir = _adaptation_repo_dir(work_dir, linux_cfg)
-                    if not (adapt_dir and (adapt_dir / "build.sh").is_file()):
-                        invoke_helper("patch.py", ["--target", "linux", "--flavor", linux_key, "--dev", "all"], work_dir)
+                if skip_hal:
+                    ready, missing = _has_prebuilt_android_artifacts(work_dir, linux_cfg, device, variant=variant)
+                    if not ready:
+                        raise RuntimeError(
+                            "Cannot skip Android rebuild; missing prebuilt artifact(s): " + ", ".join(missing[:5])
+                        )
+                    _refresh_adaptation_repo(work_dir, linux_cfg)
+                    print(f">>> Reusing completed Android images for {linux_name} ({device}); jumping straight to rootfs/packaging.", flush=True)
+                else:
+                    if dev_idx == 0:
+                        device_root = work_dir / "device" / linux_cfg["device_vendor"]
+                        for rel in (
+                            ".repo/local_manifests",
+                            f"device/{linux_cfg['device_vendor']}/{linux_cfg['shared_device']}",
+                            f"device/{linux_cfg['device_vendor']}/{linux_cfg['shared_common_device']}",
+                        ):
+                            shutil.rmtree(work_dir / rel, ignore_errors=True)
+                        for configured_device in linux_cfg["devices"]:
+                            shutil.rmtree(device_root / configured_device, ignore_errors=True)
+                        repo_init(work_dir, linux_cfg["base_manifest_url"], linux_cfg["base_manifest_branch"], git_lfs=True)
+                        clone_local_manifest(work_dir, _device_manifest_url(linux_cfg, device), linux_cfg["device_manifest_branch"])
+                        clean_sources(work_dir)
+                        sync_sources(work_dir)
+                    elif "{device}" in str(linux_cfg.get("device_manifest_url", "")):
+                        shutil.rmtree(work_dir / ".repo" / "local_manifests", ignore_errors=True)
+                        clone_local_manifest(work_dir, _device_manifest_url(linux_cfg, device), linux_cfg["device_manifest_branch"])
+                        clean_sources(work_dir)
+                        sync_sources(work_dir)
 
-                _check_linux_kernel_config(work_dir, linux_cfg, device)
-                out_dir = work_dir / "out" / "target" / "product" / device
-                if out_dir.is_dir():
-                    for stale_img in dict.fromkeys((linux_cfg["boot_image"], *LINUX_IMAGES)):
-                        candidate = out_dir / stale_img
-                        if candidate.is_file():
-                            candidate.unlink()
-                    dev_tree = work_dir / "device" / linux_cfg["device_vendor"] / device
-                    adapt_dir = _resolve_adaptation_dir(work_dir, dev_tree, linux_cfg, device)
-                    dinfo = _parse_deviceinfo(_resolve_deviceinfo_path(adapt_dir, device))
-                    prefix = _resolve_archive_prefix(linux_cfg, dinfo, dev_tree)
-                    if prefix:
-                        for stale_zip in out_dir.glob(f"{prefix}-{device.upper()}-*.zip*"):
-                            if stale_zip.is_file():
-                                stale_zip.unlink()
+                    if not build_sh.is_file():
+                        raise RuntimeError(f"Standalone build.sh not found: {build_sh}")
 
-                lunch_targets = linux_lunch_targets(linux_cfg, device, variant)
-                _compile_linux(work_dir, linux_cfg, lunch_targets, device=device, variant=variant)
-                bundles = _package_linux_artifacts(work_dir, linux_cfg, device)
+                    hal_marker = _hal_done_marker(work_dir, linux_cfg, device)
+                    hal_marker.unlink(missing_ok=True)
+                    with soong_build_lock(f"{linux_name} ({device})", work_dir):
+                        announce_stage("compile", f"Compile {linux_name} ({device})")
+                        _run_adapt_build(work_dir, build_sh, device, variant, "--hal-only", with_ccache=True)
+                    if not hal_marker.is_file():
+                        hal_marker.parent.mkdir(parents=True, exist_ok=True)
+                        hal_marker.write_text(
+                            f"os_type={linux_cfg.get('os_type', '')}\ndevice={device}\nvariant={variant}\n",
+                            encoding="utf-8",
+                        )
+
+                if not build_sh.is_file():
+                    raise RuntimeError(f"Standalone build.sh not found: {build_sh}")
+
+                bundles = _run_post_hal_and_package(work_dir, linux_cfg, build_sh, device, variant)
 
                 remote_subdir = f"{device.upper()}/{linux_cfg['upload_subdir']}"
                 if not upload_artifacts(
@@ -621,7 +381,7 @@ def run_cli(args, sf_upload: bool, gofile_upload: bool) -> tuple[list[str], list
     batch_items = [f"{cfg['name']} • {d}" for _, cfg, devs, _ in plan for d in devs]
     batch_total = len(batch_items)
     if batch_total > 1:
-        first_key, first_cfg, first_devs, first_var = plan[0]
+        _first_key, first_cfg, _first_devs, first_var = plan[0]
         os_sel = ",".join(k for k, _, _, _ in plan)
         all_devs = list(dict.fromkeys(d for _, _, devs, _ in plan for d in devs))
         announce_batch_start(
@@ -631,12 +391,13 @@ def run_cli(args, sf_upload: bool, gofile_upload: bool) -> tuple[list[str], list
             work_dir=first_cfg["work_dir"],
         )
 
+    skip_hal = bool(getattr(args, "skip_hal", False))
     offset = 0
     for l_key, cfg, devices, variant in plan:
         os.environ["BUILD_VARIANT"] = variant
         ok, failed = build_linux(
             cfg, l_key, devices, variant, sf_upload=sf_upload, gofile_upload=gofile_upload,
-            batch_offset=offset, batch_total=batch_total,
+            skip_hal=skip_hal, batch_offset=offset, batch_total=batch_total,
         )
         offset += len(devices)
         successes.extend(f"{cfg['name']} - {d}" for d in ok)

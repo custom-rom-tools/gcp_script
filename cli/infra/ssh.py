@@ -161,8 +161,18 @@ def _ssh_user(vm: dict | None = None) -> str:
 
 
 def reset_ssh_control_sockets() -> None:
-    """Remove stale OpenSSH ControlMaster sockets (e.g., after Mac sleep / network change)."""
+    """Stop and remove stale OpenSSH ControlMaster sockets (e.g., after Mac sleep / network change)."""
     for sock in Path("/tmp").glob("gcp_rom_ssh_*"):
+        try:
+            if sock.is_socket():
+                subprocess.run(
+                    ["ssh", "-O", "exit", "-o", f"ControlPath={sock}", "dummy"],
+                    capture_output=True,
+                    timeout=2,
+                    check=False,
+                )
+        except Exception:
+            pass
         try:
             sock.unlink(missing_ok=True)
         except OSError:
@@ -210,8 +220,8 @@ def _ssh_opts(batch_mode: bool = True, multiplex: bool = True) -> list[str]:
         "-o", "UserKnownHostsFile=/dev/null",
         "-o", "LogLevel=ERROR",
         "-o", "ConnectTimeout=5",
-        "-o", "ServerAliveInterval=5",
-        "-o", "ServerAliveCountMax=2",
+        "-o", "ServerAliveInterval=10",
+        "-o", "ServerAliveCountMax=3",
         "-o", "TCPKeepAlive=yes",
         "-i", str(SSH_KEY),
     ]
@@ -323,7 +333,11 @@ def vm_exec_tty(vm: dict, cmd_str: str = "bash -l", *, pause_on_mac_lock: bool =
     try:
         if ip and _ssh_identity_available():
             res_rc = _run_tty_command(
-                ["ssh", "-t", "-o", "IPQoS=lowdelay", *_ssh_opts(batch_mode=False, multiplex=False), f"{user}@{ip}", cmd_str],
+                [
+                    "ssh", "-t", "-o", "ControlMaster=no", "-o", "IPQoS=none",
+                    *_ssh_opts(batch_mode=False, multiplex=False),
+                    f"{user}@{ip}", cmd_str,
+                ],
                 pause_on_mac_lock=pause_on_mac_lock,
             )
             if res_rc == 0:

@@ -6,6 +6,7 @@ import os
 import re
 import shlex
 from pathlib import Path
+from uuid import uuid4
 
 from cli.infra.gcloud import REPO_ROOT
 from cli.infra.ssh import is_vm_running, vm_exec, vm_pull
@@ -101,7 +102,7 @@ def _local_log_filename(remote_path: str) -> str:
 
 def _pull_clean_log(vm: dict, remote_path: str, local_dest: Path):
     """Sanitize a remote build log cleanly on the VM (or locally as fallback) and save to local_dest."""
-    tmp_clean = f"/tmp/dl_clean_{os.getpid()}.log"
+    tmp_clean = f"/tmp/dl_clean_{os.getpid()}_{uuid4().hex[:8]}.log"
     cleaner_path = REPO_ROOT / "shared" / "log_clean.py"
     remote_cleaned = False
     if cleaner_path.is_file():
@@ -167,7 +168,7 @@ def download_log_smart(vm: dict, remote_path: str = "", local_dir: Path | None =
         print(">>> No build log found on the VM.")
         return False
 
-    local_file = local_dir / (_local_log_filename(target_remote) if remote_path else f"build_{vm['instance']}.log")
+    local_file = local_dir / _local_log_filename(target_remote)
     res = _pull_clean_log(vm, target_remote, local_file)
     if res.returncode == 0 and local_file.is_file():
         print(f">>> Build log saved: {local_file}")
@@ -191,7 +192,10 @@ def auto_download_failed_log(vm: dict, log_dir_or_mount: str) -> Path | None:
     remote_log = (res.stdout or "").strip().splitlines()[0] if res.stdout else ""
     if not remote_log:
         return None
-    local_file = local_dir / f"build_failed_{vm['instance']}.log"
+    base_name = _local_log_filename(remote_log)
+    if base_name.endswith(".log.failed"):
+        base_name = base_name[:-len(".log.failed")] + "_failed.log"
+    local_file = local_dir / (base_name if base_name.startswith("build_failed_") else f"build_failed_{base_name}")
     pull = _pull_clean_log(vm, remote_log, local_file)
     if pull.returncode == 0 and local_file.is_file() and local_file.stat().st_size > 0:
         print(f"\n>>> [AUTO-DOWNLOAD] Failed build log saved: {local_file}", flush=True)

@@ -387,7 +387,47 @@ def run_existing_artifact_action(
 
 
 def submenu_download_log(vm: dict) -> None:
-    _download_with_pause(vm, "log", "build logs")
+    if not _ensure_vm_online(vm, "download build logs"):
+        pause()
+        return
+    logs = list_available_build_logs(vm)
+    if not logs:
+        print(f">>> No build logs found on {vm['instance']}.")
+        pause()
+        return
+    if len(logs) == 1:
+        chosen_path = logs[0]["path"]
+    else:
+        active_paths = {
+            str(j.get("log_path") or "").rstrip("/")
+            for j in list_active_jobs(vm)["jobs"]
+            if j.get("log_path")
+        }
+        clear_screen()
+        print_header("DOWNLOAD BUILD LOG")
+        print(f" Available build logs on {vm['instance']}:\n")
+        for idx, entry in enumerate(logs, 1):
+            p = entry["path"]
+            sz_kb = max(1, int(entry["size"]) // 1024)
+            tags = []
+            if p.rstrip("/") in active_paths:
+                tags.append(f"{GREEN}ACTIVE{NC}")
+            if p.endswith(".failed"):
+                tags.append(f"{RED}FAILED{NC}")
+            tag_str = f"  [{' '.join(tags)}]" if tags else ""
+            print(f"   {GREEN}{idx}){NC} {p}  {DIM}({sz_kb} KB){NC}{tag_str}")
+        print_menu_footer()
+        print_divider()
+        sel = read_input(f" Select log [1-{len(logs)}, 0/q, default: 1]: ").strip().lower() or "1"
+        if sel == "0":
+            return
+        if not sel.isdigit() or not (1 <= int(sel) <= len(logs)):
+            print(f"{RED}Invalid choice.{NC}")
+            pause()
+            return
+        chosen_path = logs[int(sel) - 1]["path"]
+    download_single_log(vm, chosen_path, REPO_ROOT / "downloads" / "log")
+    pause()
 
 
 def submenu_live_tmux(vm: dict) -> None:

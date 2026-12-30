@@ -1655,6 +1655,42 @@ def _choose_disk_from_candidates(
     return res
 
 
+def _probe_linux_prebuilt_android(vm: dict, linux_key: str, device: str, variant: str, work_dir: str) -> bool:
+    """Return True only when Android HAL build completed successfully for this OS, device, and variant."""
+    linux_cfg = load_config("linux").get(linux_key, {})
+    os_type = str(linux_cfg.get("os_type") or "").lower()
+    if not work_dir or not device or "," in device or device.lower() == "all":
+        return False
+    wd = work_dir.rstrip("/")
+    prod = f"{wd}/out/target/product/{device}"
+    marker = f"{wd}/out/.hal_done_{os_type}_{device}"
+    checks = [
+        f"[ -f {shlex.quote(marker)} ]",
+        f"grep -qxF {shlex.quote(f'variant={variant}')} {shlex.quote(marker)}",
+    ]
+    if os_type == "sailfish":
+        ds = f"{wd}/out/droid-system-imgs/{device}"
+        reqs = [*(f"{ds}/{p}.img" for p in ("system", "vendor", "odm", "product", "system_ext")), f"{prod}/hybris-boot.img", f"{prod}/dtbo.img"]
+        checks.extend(f"[ -s {shlex.quote(p)} ]" for p in reqs)
+    elif os_type == "ubuntu":
+        stage = f"{wd}/out/ubuntu-touch-{device}"
+        reqs = [f"{stage}/vendor.img", f"{stage}/odm.img", f"{stage}/android-system.img", f"{prod}/dtb.img"]
+        checks.extend(f"[ -s {shlex.quote(p)} ]" for p in reqs)
+        checks.append(
+            f"( [ -s {shlex.quote(prod + '/obj/KERNEL_OBJ/arch/arm64/boot/Image.gz')} ] || [ -s {shlex.quote(prod + '/kernel')} ] )"
+        )
+    elif os_type == "droidian":
+        reqs = [f"{prod}/{p}.img" for p in ("system", "vendor", "odm", "dtbo", "dtb")]
+        checks.extend(f"[ -s {shlex.quote(p)} ]" for p in reqs)
+        checks.append(
+            f"( [ -s {shlex.quote(prod + '/obj/KERNEL_OBJ/arch/arm64/boot/Image.gz')} ] || [ -s {shlex.quote(prod + '/kernel')} ] )"
+        )
+    else:
+        return False
+    res = vm_exec(vm, " && ".join(checks), check=False, timeout=20)
+    return res.returncode == 0
+
+
 def dispatch_build(
     vm: dict,
     target_type: str,
@@ -1668,6 +1704,7 @@ def dispatch_build(
     format_disk: bool = False,
     attach_live: bool = True,
     rom_kernel_only: bool = False,
+    skip_hal: bool = False,
     kernel_flavor: str = "",
     donor_input: str = "",
     base_source: str = "auto",
@@ -1866,6 +1903,34 @@ def dispatch_build(
                 if not ensure_running(vm, target_disk, mount_point):
                     print(">>> Error: Could not remount formatted build disk.")
                     return False
+
+    if (
+        target_type == "linux"
+        and not is_reupload
+        and not clean_workspace
+        and not full_format_disk
+        and not skip_hal
+        and sys.stdin.isatty()
+        and _probe_linux_prebuilt_android(vm, name.lower(), device, variant, effective_work_dir)
+    ):
+        print(f"\n>>> Found existing Android base images for {target_label} ({device}) in {effective_work_dir}.")
+        print("   1) Continue from boot / SDK / rootfs (skip Android rebuild, refresh adaptation repo)")
+        print("   2) Rebuild Android from scratch (sync & recompile everything)")
+        try:
+            ans = input(" Select action [1-2, q=abort, default: 1]: ").strip().lower() or "1"
+        except (EOFError, KeyboardInterrupt):
+            return False
+        if ans in ("q", "quit", "e", "exit"):
+            return False
+        if ans == "1":
+            skip_hal = True
+            print(">>> Skipping Android rebuild; continuing directly from boot / SDK / rootfs.")
+        elif ans != "2":
+            print(">>> Invalid selection; cancelling.")
+            return False
+
+    if skip_hal and "--skip-hal" not in args:
+        args.append("--skip-hal")
 
     args.append("--sf" if sf_upload else "--no-sf")
     args.append("--gofile" if gofile_upload else "--no-gofile")

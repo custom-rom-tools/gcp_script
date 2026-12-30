@@ -231,6 +231,7 @@ def run_cli(vm: dict, add_upload_args, dispatch_options, forced_target: str = ""
     parser.add_argument("--linux", "--os", dest="linux", default=forced_target or default_linux, help=f"Linux OS target: {', '.join(linux_data)}")
     parser.add_argument("--dev", "--device", default=default_dev, help="Target device")
     parser.add_argument("--type", "--variant", default="", help="Variant: userdebug, user, eng")
+    parser.add_argument("--skip-hal", "--rootfs-only", dest="skip_hal", action="store_true", help="Skip Android HAL rebuild and continue from boot/SDK/rootfs using existing images")
     add_upload_args(parser)
     args = parser.parse_args(sys.argv[2:])
 
@@ -245,5 +246,5 @@ def run_cli(vm: dict, add_upload_args, dispatch_options, forced_target: str = ""
     variant = args.type or os.environ.get("BUILD_VARIANT", "").strip().lower() or cfg["default_variant"]
     dispatch_build(
         vm=vm, target_type="linux", name=l_key, version="",
-        device=args.dev, variant=variant, **dispatch_options(args),
+        device=args.dev, variant=variant, skip_hal=bool(args.skip_hal), **dispatch_options(args),
     )

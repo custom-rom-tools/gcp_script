@@ -1415,42 +1415,46 @@ def _clean_links(raw_links: list[str] | None) -> list[str]:
 
 
 def _discover_log_paths(*, include_failed: bool = False, work_dir: str = "") -> list[Path]:
-    """Return existing build log paths ordered cleanly from env / ~/build / legacy mounts."""
+    """Return existing build log paths, strictly scoped to this job when GCP_BUILD_LOG[_DIR] is set."""
     raw_candidates: list[Path] = []
     env_log = os.environ.get("GCP_BUILD_LOG", "").strip()
-    if env_log:
-        raw_candidates.append(Path(env_log))
     env_dir = os.environ.get("GCP_BUILD_LOG_DIR", "").strip()
-    if env_dir:
-        ed = Path(env_dir)
-        if include_failed:
-            raw_candidates.append(ed / "build.log.failed")
-        raw_candidates.append(ed / "build.log")
+    if env_log or env_dir:
+        if env_log:
+            el = Path(env_log)
+            if el.is_file() and el.stat().st_size > 0:
+                return [el]
+            raw_candidates.append(el)
+        if env_dir:
+            ed = Path(env_dir)
+            raw_candidates.append(ed / "build.log")
+            if include_failed:
+                raw_candidates.append(ed / "build.log.failed")
+    else:
+        if work_dir:
+            wp = Path(work_dir)
+            raw_candidates.extend((wp / "build.log", wp.parent / "build.log"))
 
-    build_root = Path.home() / "build"
-    if build_root.is_dir():
-        active_file = build_root / ".active_dir"
-        if active_file.is_file():
-            try:
-                ad = Path(active_file.read_text(encoding="utf-8", errors="ignore").strip())
-                if include_failed:
-                    raw_candidates.append(ad / "build.log.failed")
-                raw_candidates.append(ad / "build.log")
-            except OSError:
-                pass
-        patterns = ("build.log.failed", "build.log") if include_failed else ("build.log",)
-        for pat in patterns:
-            try:
-                raw_candidates.extend(build_root.rglob(pat))
-            except OSError:
-                pass
+        build_root = Path.home() / "build"
+        if build_root.is_dir():
+            active_file = build_root / ".active_dir"
+            if active_file.is_file():
+                try:
+                    ad = Path(active_file.read_text(encoding="utf-8", errors="ignore").strip())
+                    if include_failed:
+                        raw_candidates.append(ad / "build.log.failed")
+                    raw_candidates.append(ad / "build.log")
+                except OSError:
+                    pass
+            patterns = ("build.log.failed", "build.log") if include_failed else ("build.log",)
+            for pat in patterns:
+                try:
+                    raw_candidates.extend(build_root.rglob(pat))
+                except OSError:
+                    pass
 
-    if work_dir:
-        wp = Path(work_dir)
-        raw_candidates.extend((wp / "build.log", wp.parent / "build.log"))
-
-    legacy = _LOG_CANDIDATES if include_failed else _ACTIVE_LOG_CANDIDATES
-    raw_candidates.extend(Path(p) for p in legacy)
+        legacy = _LOG_CANDIDATES if include_failed else _ACTIVE_LOG_CANDIDATES
+        raw_candidates.extend(Path(p) for p in legacy)
 
     seen: set[Path] = set()
     existing: list[Path] = []
@@ -2483,8 +2487,11 @@ class BuildProgressReporter:
 
     def _poll_log_incremental(self, now: float) -> None:
         env_log = os.environ.get("GCP_BUILD_LOG", "").strip()
-        if env_log and Path(env_log).is_file() and Path(env_log).stat().st_size > 0:
-            newest = Path(env_log)
+        if env_log:
+            cand = Path(env_log)
+            if not (cand.is_file() and cand.stat().st_size > 0):
+                return
+            newest = cand
         else:
             existing = [p for p in _discover_log_paths(include_failed=False) if p.stat().st_size > 0]
             if not existing:
@@ -3001,7 +3008,16 @@ def notify_build_result(
         if full_log is not None and full_log.is_file():
             try:
                 tmp_clean_dir = Path(tempfile.mkdtemp(prefix="gcp_clean_log_"))
-                send_log = clean_log_file(full_log, tmp_clean_dir / full_log.name)
+                log_slug = ""
+                if "/build/" in str(full_log):
+                    tail = str(full_log).split("/build/", 1)[1].strip("/")
+                    parts = [seg for seg in tail.split("/") if seg and seg != "archive"]
+                    if len(parts) >= 2:
+                        log_slug = "_".join(parts[:-1])
+                if not log_slug and target_desc:
+                    log_slug = re.sub(r"[^a-zA-Z0-9._-]+", "_", target_desc.replace("--", "")).strip("_")
+                out_name = f"build_{log_slug}.log" if log_slug else full_log.name
+                send_log = clean_log_file(full_log, tmp_clean_dir / out_name)
             except Exception:
                 send_log = full_log
 

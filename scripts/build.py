@@ -84,6 +84,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--variant", "--type", default=None, help="Build variant: userdebug, user, eng")
     parser.add_argument("--kernel-flavor", default=None, help="Kernel flavor(s) from configs/kernel.json, custom, or all")
     parser.add_argument("--kernel-only", action="store_true", help="Compile bootimage dtboimage from ROM source")
+    parser.add_argument("--skip-hal", "--rootfs-only", dest="skip_hal", action="store_true", help="Skip Android HAL rebuild and continue from boot/SDK/rootfs packaging using existing images")
     parser.add_argument("--sf", action="store_true", help="Upload release to SourceForge")
     parser.add_argument("--no-sf", action="store_true", help="Skip SourceForge upload")
     parser.add_argument("--gofile", action="store_true", help="Upload release to Gofile.io")
