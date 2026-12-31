@@ -322,7 +322,7 @@ def resolve_sf_key() -> tuple[Path | None, str]:
             key_file.chmod(0o600)
             return key_file, ""
         except Exception as exc:
-            print(f">>> [WARN] Could not decode SF_KEY base64: {exc}")
+            print(f">>> [WARN] Bad SF_KEY base64: {exc}")
 
     env_path = os.environ.get("SF_KEY_PATH", "").strip()
     candidates: list[Path] = [Path.home() / ".ssh" / "sf_key", Path.home() / ".ssh" / "sourceforge_key"]
@@ -342,7 +342,7 @@ def resolve_sf_key() -> tuple[Path | None, str]:
             return key_file, ""
 
     msg = "SourceForge SSH key missing (~/.ssh/sf_key or SF_KEY)"
-    print(f">>> [WARN] SourceForge upload enabled, but sf_key or SF_KEY was not found. Skipping SourceForge.")
+    print(">>> [WARN] SF key not found; skipping SF.")
     return None, msg
 
 
@@ -409,7 +409,7 @@ def _ensure_sf_remote_dirs(sf_user: str, sf_project: str, clean_sub: str, key_fi
             return False, last_err
         if attempt < 3:
             wait_s = attempt * 2
-            print(f">>> [SF UPLOAD] SFTP dir check retry {attempt}/2 in {wait_s}s ({last_err})...", flush=True)
+            print(f">>> [SF] SFTP mkdir retry {attempt}/2 in {wait_s}s ({last_err})", flush=True)
             time.sleep(wait_s)
     return False, last_err
 
@@ -428,26 +428,26 @@ def upload_sf(
             error_out["SourceForge"] = reason
 
     if not key_file:
-        print(">>> [INFO] SourceForge SSH key not available. Skipping SourceForge upload.")
+        print(">>> [SF] No SSH key; skipped.")
         _fail("SourceForge SSH key missing (~/.ssh/sf_key or SF_KEY)")
         return None
     sf_user, sf_project = _sf_credentials()
     if not sf_user or not sf_project:
         msg = "SF_USER or SF_PROJECT not set in .env / ~/.build_env"
-        print(f">>> [WARN] SourceForge upload skipped: {msg}.")
+        print(f">>> [WARN] SF skipped: {msg}")
         _fail(msg)
         return None
 
     clean_sub = remote_subdir.strip("/")
     dest = f"/home/frs/project/{sf_project}/{clean_sub}/"
-    print(f"\n>>> [SF UPLOAD] Uploading to {dest}...")
+    print(f"\n>>> [SF] Uploading to {dest}...")
     sizes = _file_sizes(files)
 
     try:
         mkdir_ok, mkdir_err = _ensure_sf_remote_dirs(sf_user, sf_project, clean_sub, key_file)
         if not mkdir_ok and "permission denied" in mkdir_err.lower():
             _emit_upload_progress("SourceForge", done_bytes=0, total_bytes=sum(sizes), done_files=0, total_files=len(sizes), status="failed")
-            print(f">>> [WARN] SourceForge upload failed: {mkdir_err}")
+            print(f">>> [WARN] SF failed: {mkdir_err}")
             _fail(mkdir_err)
             return None
         if mkdir_ok:
@@ -464,14 +464,14 @@ def upload_sf(
                 raise KeyboardInterrupt
             if rc == 0:
                 url = f"https://sourceforge.net/projects/{sf_project}/files/{clean_sub}/"
-                print(f">>> [SF UPLOAD] Success! View at: {url}")
+                print(f">>> [SF] Done: {url}")
                 return url
             last_reason = _summarize_sf_error(err_lines, f"rsync exited with code {rc}")
-            print(f">>> [WARN] rsync attempt {attempt}/3 failed (exit {rc}): {last_reason}", flush=True)
+            print(f">>> [WARN] SF rsync {attempt}/3 failed (exit {rc}): {last_reason}", flush=True)
             if "permission denied" in last_reason.lower() or rc not in _SF_TRANSIENT_RCS or attempt >= 3:
                 break
             wait_s = 2 if attempt == 1 else 5
-            print(f">>> [SF UPLOAD] Retrying SourceForge upload in {wait_s}s...", flush=True)
+            print(f">>> [SF] Retrying in {wait_s}s...", flush=True)
             time.sleep(wait_s)
 
         _emit_upload_progress("SourceForge", done_bytes=0, total_bytes=sum(sizes), done_files=0, total_files=len(sizes), status="failed")
@@ -488,7 +488,7 @@ def upload_sf(
             total_files=len(sizes),
             status="failed",
         )
-        print(f">>> [WARN] SourceForge upload failed: {exc}")
+        print(f">>> [WARN] SF failed: {exc}")
         _fail(str(exc))
         return None
 
@@ -536,7 +536,7 @@ def upload_fallback(
     if not files:
         return []
 
-    print("\n>>> [GOFILE] Generating direct download links via Gofile.io (Single Folder Mode)...")
+    print("\n>>> [GOFILE] Uploading (single folder)...")
     gf_server = get_gofile_server()
     results: list[tuple[str, str, str]] = []
     last_gf_err = ""
@@ -561,7 +561,7 @@ def upload_fallback(
     )
     prior_files: list[str] = [str(name) for name in (folder_state.get("files") or []) if name]
     if gofile_folder_id and gofile_folder_link:
-        print(f">>> [GOFILE] Reusing shared folder '{folder_name}' ({gofile_folder_link})")
+        print(f">>> [GOFILE] Reusing folder '{folder_name}' ({gofile_folder_link})")
     gofile_uploaded: list[Path] = []
     failed_files: list[Path] = []
     sizes = _file_sizes(files)
@@ -644,7 +644,7 @@ def upload_fallback(
                             total_files=total_files,
                             status="done" if done_files == total_files else "uploading",
                         )
-                        print(f"    ✔ Uploaded {f.name} into Gofile folder")
+                        print(f"    ✔ Uploaded {f.name}")
                         break
                     last_gf_err = f"Gofile API returned status: {resp.get('status')}"
                     print(f">>> [WARN] {last_gf_err}")
@@ -655,7 +655,7 @@ def upload_fallback(
             except Exception as exc:
                 last_gf_err = str(exc)
                 if attempt == 2:
-                    print(f">>> [WARN] Gofile upload exception for {f.name}: {exc}")
+                    print(f">>> [WARN] Gofile {f.name}: {exc}")
             finally:
                 tmp_resp.unlink(missing_ok=True)
 
@@ -687,10 +687,10 @@ def upload_fallback(
                     "files": all_folder_files,
                 })
             except Exception as exc:
-                print(f">>> [WARN] Could not persist Gofile shared folder state: {exc}")
+                print(f">>> [WARN] Gofile state save failed: {exc}")
         total_in_folder = len(all_folder_files)
         print("\n" + "=" * 64)
-        print("✅ [GOFILE SINGLE LINK] All build files uploaded to:")
+        print("✅ [GOFILE] Uploaded to:")
         print(f"   {gofile_folder_link}")
         print(f"   Folder: {folder_name} ({total_in_folder} files)" if total_in_folder > 1 else f"   Folder: {folder_name} (1 file)")
         for uf in gofile_uploaded:
@@ -700,7 +700,7 @@ def upload_fallback(
         results.append(("Gofile", batch_label, gofile_folder_link))
 
     if failed_files:
-        print(f"\n>>> [WARN] {len(failed_files)} file(s) failed Gofile upload. Attempting Filebin fallback...")
+        print(f"\n>>> [WARN] {len(failed_files)} file(s) failed Gofile; trying Filebin...")
         bin_prefix = (os.environ.get("SF_PROJECT", "").strip() or "builds")[:20]
         bin_id = f"{bin_prefix}-{folder_name[:24]}-{int(time.time())}".lower().replace("_", "-").replace(" ", "-")
         fb_uploaded: list[Path] = []
@@ -749,7 +749,7 @@ def upload_fallback(
                             total_files=len(failed_files),
                             status="done" if fb_done_f == len(failed_files) else "uploading",
                         )
-                        print(f"    ✔ Uploaded {f.name} to Filebin bin {bin_id}")
+                        print(f"    ✔ Uploaded {f.name} -> {bin_id}")
                     else:
                         last_fb_err = "unexpected Filebin response"
                 else:
@@ -758,7 +758,7 @@ def upload_fallback(
                 raise
             except Exception as exc:
                 last_fb_err = str(exc)
-                print(f">>> [WARN] Filebin fallback exception for {f.name}: {exc}")
+                print(f">>> [WARN] Filebin {f.name}: {exc}")
             finally:
                 tmp_fb.unlink(missing_ok=True)
 

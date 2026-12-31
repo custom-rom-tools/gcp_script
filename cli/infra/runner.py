@@ -147,11 +147,7 @@ def attach_tmux_session(
         "else [ -f /run/gcp-build-poweroff ] && exit 43; "
         "echo 'TMUX_SESSION_MISSING'; tmux ls 2>/dev/null || true; exit 42; fi"
     )
-    print(
-        ">>> tmux controls: wheel = smooth scroll | drag or double-click = copy | "
-        "Ctrl+B [ then Enter/y = copy | Shift/Option-drag = terminal select | Detach: Ctrl+B D",
-        flush=True,
-    )
+    print(">>> tmux: Ctrl+B D detach | wheel scroll | drag copy", flush=True)
     while True:
         wait_while_mac_locked()
         rc = vm_exec_tty(vm, attach_cmd, pause_on_mac_lock=True)
@@ -160,22 +156,20 @@ def attach_tmux_session(
         if rc == 43:
             return finish_session(poweroff_message)
         if rc == 42:
-            return finish_session(f">>> Live '{sess}' tmux session has ended ({op_lower} finished or stopped).")
+            return finish_session(f">>> Session '{sess}' ended.")
 
         reset_ssh_control_sockets()
         if rc == 254 or is_mac_screen_locked():
             print(
-                f"\n>>> Mac locked — paused local live view cleanly ({op_lower} continues on '{vm.get('instance', 'VM')}').\n"
-                ">>> Will re-attach automatically as soon as you unlock...",
+                f"\n>>> Mac locked — view paused ({op_lower} running on '{vm.get('instance', 'VM')}'). Re-attaching on unlock...",
                 flush=True,
             )
         else:
             state, _ = get_vm_state(vm, refresh=True)
             if state in VM_SHUTDOWN_STATES:
-                return finish_session(f"\n>>> VM '{vm.get('instance', '')}' is {state.lower()} ({op_lower} finished / session closed).")
+                return finish_session(f"\n>>> VM '{vm.get('instance', '')}' is {state.lower()}.")
             print(
-                f"\n>>> Live session disconnected (SSH exit {rc}, e.g. Mac lock/sleep or network drop).\n"
-                f">>> Waiting to auto-reconnect to '{vm.get('instance', 'VM')}'... (Ctrl+C to return to menu)",
+                f"\n>>> Disconnected (exit {rc}). Reconnecting to '{vm.get('instance', 'VM')}'... (Ctrl+C to exit)",
                 flush=True,
             )
 
@@ -184,26 +178,26 @@ def attach_tmux_session(
             probe_cmd=f"tmux has-session -t {q_sess} 2>/dev/null && echo TMUX_ALIVE || ([ -f /run/gcp-build-poweroff ] && echo TMUX_POWEROFF || echo TMUX_GONE)",
         )
         if status == "CANCELLED":
-            print(f"\n>>> Reconnect cancelled. Your {op_lower} continues safely on the VM.", flush=True)
+            print(f"\n>>> Reconnect cancelled ({op_lower} continues on VM).", flush=True)
             return 130
         if status == "SHUTDOWN":
-            return finish_session(f"\n>>> VM '{vm.get('instance', '')}' is now {payload} ({op_lower} finished/powered off).")
+            return finish_session(f"\n>>> VM '{vm.get('instance', '')}' is {payload}.")
         if "TMUX_ALIVE" in payload:
-            print(f">>> Reconnected! Re-attaching to live '{sess}' session...\n", flush=True)
+            print(f">>> Reconnected to '{sess}'.\n", flush=True)
             continue
         if "TMUX_POWEROFF" in payload:
             return finish_session(poweroff_message)
-        return finish_session(f">>> Live '{sess}' tmux session already finished while disconnected.")
+        return finish_session(f">>> Session '{sess}' ended while disconnected.")
 
 
 def check_build_slot(vm: dict) -> bool:
     """Refuse to replace an already running remote build (cleaning stale locks safely)."""
-    print(f">>> Checking active build status on '{vm.get('instance', 'VM')}'...", flush=True)
+    print(f">>> Checking VM '{vm.get('instance', 'VM')}'...", flush=True)
     state, _ = get_vm_state(vm)
     if state in ("TERMINATED", "STOPPED", "SUSPENDED"):
         return True
     if state != "RUNNING":
-        print(f"[ERROR] Could not verify the GCP VM state ({state}); refusing to start another build.")
+        print(f"[ERROR] Cannot verify VM state ({state}).")
         return False
 
     cmd = r"""
@@ -277,22 +271,20 @@ fi
                         statuses.append(f"{st_body} ({st_path})")
                     elif st_raw:
                         statuses.append(st_raw)
-            print("=" * 65)
-            print("                    ACTIVE BUILD IN PROGRESS                     ")
-            print("=" * 65)
-            print(f" [ERROR] A build is already running on '{vm['instance']}'. Refusing to replace it.")
+            print("=" * 60)
+            print(f" [BUSY] Build already running on '{vm['instance']}':")
             if targets:
-                print(f" Target  : {', '.join(targets)}")
+                print(f"  Target  : {', '.join(targets)}")
             for st in statuses:
-                print(f" Status  : {st}")
+                print(f"  Status  : {st}")
             if tags:
-                print(f" Session : {', '.join(tags)}")
+                print(f"  Session : {', '.join(tags)}")
             for p in procs[:5]:
-                print(f" Process : {p}")
-            print(" Tip     : Open Dashboard options 8 (Live tmux), 9 (Build Status), or 10 (Stop Build).")
-            print("=" * 65)
+                print(f"  Process : {p}")
+            print("  Use Dashboard 8 (tmux), 9 (Status), or 10 (Stop).")
+            print("=" * 60)
         else:
-            print("[ERROR] Could not check whether a build is already running.")
+            print("[ERROR] Could not check active build status.")
             if output.strip():
                 print(output.strip())
         return False
@@ -306,9 +298,9 @@ def _tar_exclude(tarinfo: tarfile.TarInfo) -> tarfile.TarInfo | None:
     return tarinfo
 
 
-def sync_build_tools_to_vm(vm: dict, *, label: str = "build tools and configs") -> bool:
+def sync_build_tools_to_vm(vm: dict, *, label: str = "build tools") -> bool:
     """Sync scripts/, configs/, patches/, and shared/ into ~/.gcp_farm via one compressed stream."""
-    print(f">>> Syncing {label} to VM...", end="", flush=True)
+    print(f">>> Syncing {label}...", end="", flush=True)
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w:gz") as tf:
         for folder in ("scripts", "configs", "patches", "shared"):
@@ -328,9 +320,9 @@ def sync_build_tools_to_vm(vm: dict, *, label: str = "build tools and configs") 
     res = vm_exec(vm, cmd, check=False, timeout=60, stdin_data=payload_b64)
     ok = res.returncode == 0
     if not ok:
-        print(f" Failed.\n>>> Warning: could not sync build tools: {(res.stderr or res.stdout or '').strip()}")
+        print(f" failed: {(res.stderr or res.stdout or '').strip()}")
     else:
-        print(" Done.", flush=True)
+        print(" ok.", flush=True)
     return ok
 
 
@@ -355,7 +347,7 @@ StandardError=journal
 WantedBy=multi-user.target
 """
     unit_b64 = base64.b64encode(unit.encode()).decode()
-    print(">>> Updating idle-shutdown watchdog...", end="", flush=True)
+    print(">>> Idle watchdog (30m)...", end="", flush=True)
     script_b64 = base64.b64encode(script.read_bytes()).decode()
     cmd = f"""
 set -e
@@ -380,15 +372,14 @@ systemctl is-active --quiet idle-shutdown.service
 """
     res = vm_exec(vm, cmd, check=False, timeout=60)
     if res.returncode == 0:
-        print(" Done.", flush=True)
-        print(">>> Auto-Idle Shutdown Watchdog successfully active (30 min threshold).")
+        print(" ok.", flush=True)
         return True
-    print(f" Failed.\n>>> Warning: could not enable watchdog: {(res.stderr or res.stdout).strip()}")
+    print(f" failed: {(res.stderr or res.stdout).strip()}")
     return False
 
 
 def ensure_and_report_swap(vm: dict, mount_point: str) -> None:
-    print(">>> Checking and activating swap memory...", end="", flush=True)
+    print(">>> Swap:", end="", flush=True)
     q_mp = shlex.quote(mount_point)
     cmd = (
         f"for sw in {q_mp}/swapfile /swapfile; do "
@@ -399,13 +390,12 @@ def ensure_and_report_swap(vm: dict, mount_point: str) -> None:
         "swapon --show=NAME,SIZE --noheadings 2>/dev/null"
     )
     res = vm_exec(vm, cmd, check=False, timeout=20)
-    print(" Done.", flush=True)
     lines = [ln.strip() for ln in (res.stdout or "").splitlines() if ln.strip()]
     if lines:
         summary = ", ".join(f"{parts[1]} ({parts[0]})" if len(parts := ln.split()) >= 2 else ln for ln in lines)
-        print(f">>> Swap Memory successfully active: {summary}")
+        print(f" {summary}", flush=True)
     else:
-        print(">>> Swap Memory: No swapfile active (pure RAM mode).")
+        print(" none (RAM only).", flush=True)
 
 
 _PRESERVED_MOUNT_ENTRIES = (
@@ -1187,9 +1177,9 @@ def _is_same_build_source(
 
 
 def clean_mount_workspace_keep_swap(vm: dict, mount_point: str) -> bool:
-    print(f">>> Cleaning build workspaces on {mount_point} (preserving swapfile)...", end="", flush=True)
+    print(f">>> Cleaning workspaces on {mount_point} (swap kept)...", end="", flush=True)
     ok = vm_exec(vm, _clean_workspace_shell(mount_point), check=False, timeout=300).returncode == 0
-    print(" Done." if ok else " Warning: cleanup had non-zero exit.", flush=True)
+    print(" ok." if ok else " warn: non-zero exit.", flush=True)
     return ok
 
 
@@ -1260,27 +1250,27 @@ def _check_existing_disk_data(
 
     display = target_label or branch
     prev_display = prev_clean.split("|")[1].strip() if "|" in prev_clean else prev_clean
-    print(f"\n>>> Notice: Storage disk ({target_disk}) at {mount_point} contains existing data!")
+    print(f"\n>>> Existing data on '{target_disk}' ({mount_point}):")
     if prev_display and prev_display.lower() != display.lower():
-        print(f"    Previous Target : {prev_display} (New: {display})")
+        print(f"    Prev: {prev_display} | New: {display}")
     elif display:
-        print(f"    Target          : {display}")
+        print(f"    Target: {display}")
     if data.get("used"):
-        print(f"    Disk Usage      : {data['used']}")
-    print(f"    Top Entries     : {' '.join(dir_list[:6])}")
+        print(f"    Used: {data['used']}")
+    print(f"    Entries: {' '.join(dir_list[:6])}")
 
     has_swap = bool(data.get("has_swap"))
     prompt_msg = (
-        f" Clean previous build folders on '{target_disk}' (keeps swapfile) before starting '{display}'? [y/N, default: N, e=abort]: "
+        f" Clean old folders on '{target_disk}' (keeps swap)? [y/N, e=abort]: "
         if has_swap else
-        f" Format '{target_disk}' cleanly as ext4 (no swapfile found) before starting '{display}'? [y/N, default: N, e=abort]: "
+        f" Format '{target_disk}' as ext4? [y/N, e=abort]: "
     )
     try:
         answer = input(prompt_msg).strip().lower()
     except (EOFError, KeyboardInterrupt):
         return False, False, False
     if answer in ("e", "q", "quit", "exit"):
-        print(">>> Build cancelled; existing workspace contents were kept.")
+        print(">>> Cancelled (kept existing data).")
         return False, False, False
     if answer in ("y", "yes"):
         return (True, True, False) if has_swap else (True, False, True)
@@ -1558,8 +1548,7 @@ def _choose_disk_from_candidates(
         chosen = matching[0]
         cdisk = chosen["disk"]
         src_desc = "" if _is_batch_target_name(target_name) else f" ({wf}/)" if wf else ""
-        print(f">>> Found existing '{display}' source{src_desc} on '{cdisk}' ({chosen.get('used_str') or 'ready'}).")
-        print(f">>> Selecting '{cdisk}' -> {mount_point} (other disk mounts will be updated if needed).")
+        print(f">>> Using '{cdisk}' -> {mount_point} ({display}{src_desc}, {chosen.get('used_str') or 'ready'}).")
         return _prepare_result_for_disk(
             cdisk, mount_point, modes.get(cdisk, "general"), chosen,
             force_prepare=bool(format_disk), keep_existing=not bool(format_disk),
@@ -1572,18 +1561,18 @@ def _choose_disk_from_candidates(
                 default_snap["disk"], mount_point, modes.get(default_snap["disk"], "general"),
                 default_snap, force_prepare=bool(format_disk), keep_existing=not bool(format_disk),
             )
-        print(f"\n>>> Found existing '{display}' source on multiple disks:")
+        print(f"\n>>> '{display}' found on multiple disks:")
         for idx, snap in enumerate(matching, 1):
             print(_format_disk_summary_line(idx, snap, sizes_gb))
         def_idx = matching.index(default_snap) + 1
         try:
-            ans = input(f" Select disk to use [1-{len(matching)}, q=abort, default: {def_idx}]: ").strip().lower() or str(def_idx)
+            ans = input(f" Select disk [1-{len(matching)}, q=abort, default: {def_idx}]: ").strip().lower() or str(def_idx)
         except (EOFError, KeyboardInterrupt):
             return {"cancelled": True}
         if ans in ("q", "quit", "e", "exit"):
             return {"cancelled": True}
         if not ans.isdigit() or not (1 <= int(ans) <= len(matching)):
-            print(">>> Invalid disk selection; cancelling.")
+            print(">>> Invalid disk; cancelled.")
             return {"cancelled": True}
         chosen = matching[int(ans) - 1]
         return _prepare_result_for_disk(
@@ -1601,39 +1590,39 @@ def _choose_disk_from_candidates(
         )
 
     src_note = "" if _is_batch_target_name(target_name) else (f" ('{wf}/')" if wf else "")
-    print(f"\n>>> Existing source for '{display}'{src_note} was not found on any storage disk:")
+    print(f"\n>>> '{display}'{src_note} not found on any disk:")
     for idx, snap in enumerate(inspected, 1):
         print(_format_disk_summary_line(idx, snap, sizes_gb))
 
     if empty_snaps and not format_disk:
         def_idx = inspected.index(empty_snaps[0]) + 1
         prompt_str = (
-            f" Choose disk to use / clean or format [1-{len(inspected)}, 1k-{len(inspected)}k=keep & share, q=abort, default: {def_idx}]: "
+            f" Disk [1-{len(inspected)}, k=keep & share, q=abort, default: {def_idx}]: "
         )
     else:
         def_idx = None
         any_swap = any(s.get("has_swap") for s in inspected if s.get("dirs"))
         all_swap = all(s.get("has_swap") for s in inspected if s.get("dirs")) and any_swap
-        action_word = "clean folders (keep swapfile)" if all_swap else ("clean/format" if any_swap else "format")
+        action_word = "clean" if all_swap else ("clean/format" if any_swap else "format")
         prompt_str = (
-            f" Choose disk to {action_word} [1-{len(inspected)}, 1k-{len(inspected)}k=keep & share, q=abort]: "
+            f" Disk to {action_word} [1-{len(inspected)}, k=keep & share, q=abort]: "
         )
     try:
         raw_ans = input(prompt_str).strip().lower()
     except (EOFError, KeyboardInterrupt):
-        print(">>> Build cancelled.")
+        print(">>> Cancelled.")
         return {"cancelled": True}
 
     if not raw_ans and def_idx is not None:
         raw_ans = str(def_idx)
     if raw_ans in ("q", "quit", "e", "exit", ""):
-        print(">>> Build cancelled; existing disk contents were kept.")
+        print(">>> Cancelled (kept disk contents).")
         return {"cancelled": True}
 
     keep_existing = raw_ans.endswith("k")
     num_part = raw_ans[:-1] if keep_existing else raw_ans
     if not num_part.isdigit() or not (1 <= int(num_part) <= len(inspected)):
-        print(">>> Invalid selection; build cancelled.")
+        print(">>> Invalid selection; cancelled.")
         return {"cancelled": True}
 
     chosen = inspected[int(num_part) - 1]
@@ -1645,13 +1634,13 @@ def _choose_disk_from_candidates(
         keep_existing=keep_existing,
     )
     if res["clean_workspace"]:
-        print(f">>> '{cdisk}' has swapfile: old folders will be cleaned (keeping swapfile).")
+        print(f">>> Cleaning '{cdisk}' (keeping swap).")
     elif res["full_format"]:
-        print(f">>> '{cdisk}' has no swapfile: disk will be fully formatted (ext4) before building.")
+        print(f">>> Formatting '{cdisk}' (ext4).")
     elif keep_existing and (chosen.get("dirs") or []):
-        print(f">>> Keeping existing data on '{cdisk}' and sharing storage.")
+        print(f">>> Keeping data on '{cdisk}'.")
     else:
-        print(f">>> Selected empty disk '{cdisk}' -> {mount_point}.")
+        print(f">>> Using '{cdisk}' -> {mount_point}.")
     return res
 
 
@@ -1722,7 +1711,7 @@ def dispatch_build(
 
     active_jobs = list_active_jobs(vm)["jobs"] if get_vm_state(vm)[0] == "RUNNING" else []
     if is_reupload and active_jobs:
-        print(">>> [ERROR] Active build job(s) are running; wait for them to finish before starting a re-upload.")
+        print(">>> [ERROR] Build running; wait before re-uploading.")
         return False
 
     # Re-upload mode: skip builder spec resolution, use inline spec
@@ -1768,15 +1757,15 @@ def dispatch_build(
 
     target_disk, mount_point, disk_mode = resolved["disk"], resolved["mount_point"], resolved["mode"]
 
-    print(f"\n>>> Initializing VM and storage ({mount_point})...")
+    print(f"\n>>> Starting VM ({mount_point})...")
     if not ensure_vm_online(vm):
-        print(">>> Error: Could not prepare the VM.")
+        print(">>> Error: VM unavailable.")
         return False
 
     from cli.infra.tool import sync_env_to_vm, sync_sf_key_to_vm
 
     if not sync_env_to_vm(vm):
-        print(">>> Error: Could not sync the local environment to the VM; refusing to start.")
+        print(">>> Error: Env sync failed.")
         return False
     if sf_upload:
         sync_sf_key_to_vm(vm)
@@ -1838,45 +1827,35 @@ def dispatch_build(
             None,
         )
         if collision:
-            print("=" * 65)
-            print("                 WORKSPACE ALREADY IN USE")
-            print("=" * 65)
-            print(f" [ERROR] Workspace '{effective_work_dir}' is already active:")
-            print(f" Job     : {collision.get('label') or collision.get('job_id')} [{collision.get('phase') or 'RUNNING'}]")
-            print(f" Session : {collision.get('tmux_session')}")
-            print(" Tip     : Pick a different ROM/recovery/kernel or wait for this job to finish.")
-            print("=" * 65)
+            print("=" * 60)
+            print(f" [BUSY] Workspace '{effective_work_dir}' in use:")
+            print(f"  Job     : {collision.get('label') or collision.get('job_id')} [{collision.get('phase') or 'RUNNING'}]")
+            print(f"  Session : {collision.get('tmux_session')}")
+            print("=" * 60)
             return False
         same_disk = next((j for j in active_jobs if j.get("disk") == target_disk), None)
         if same_disk:
-            print(
-                f">>> [WARN] Disk '{target_disk}' is already used by '{same_disk.get('label') or same_disk.get('job_id')}'. "
-                "Continuing because workspace paths differ — watch disk space & I/O."
-            )
+            print(f">>> [WARN] Disk '{target_disk}' shared with '{same_disk.get('label') or same_disk.get('job_id')}'.")
         elif active_jobs:
-            mode_note = (
-                "Kernel will sync & compile in parallel (gentle priority when Soong is busy)."
-                if target_type == "kernel"
-                else "Sources will sync in parallel; Soong compilation will wait for the active build lock."
-            )
-            print(f">>> [PARALLEL] {len(active_jobs)} active job(s) already running. {mode_note}")
+            mode_note = "parallel" if target_type == "kernel" else "sync parallel, Soong queued"
+            print(f">>> [PARALLEL] {len(active_jobs)} job(s) active ({mode_note}).")
     else:
         effective_work_dir = ""
 
     if not ensure_running(vm, target_disk, mount_point, active_jobs=active_jobs):
-        print(">>> Error: Could not prepare the VM or build disk.")
+        print(">>> Error: VM/disk setup failed.")
         return False
 
     deploy_watchdog(vm)
     if not is_reupload:
         ensure_and_report_swap(vm, mount_point)
 
-    sync_build_tools_to_vm(vm, label="upload tools and configs" if is_reupload else "build tools and configs")
+    sync_build_tools_to_vm(vm, label="upload tools" if is_reupload else "build tools")
 
     if not multi_disk_checked:
         if format_disk:
             if is_reupload:
-                print(">>> [REUPLOAD] Ignoring format request; the source artifact must be preserved.")
+                print(">>> [REUPLOAD] Keeping source disk (format ignored).")
             else:
                 has_swap = vm_exec(vm, f"test -f {shlex.quote(mount_point + '/swapfile')}", check=False, timeout=15).returncode == 0
                 if has_swap:
@@ -1913,19 +1892,19 @@ def dispatch_build(
         and sys.stdin.isatty()
         and _probe_linux_prebuilt_android(vm, name.lower(), device, variant, effective_work_dir)
     ):
-        print(f"\n>>> Found existing Android base images for {target_label} ({device}) in {effective_work_dir}.")
-        print("   1) Continue from boot / SDK / rootfs (skip Android rebuild, refresh adaptation repo)")
-        print("   2) Rebuild Android from scratch (sync & recompile everything)")
+        print(f"\n>>> Existing Android images found for {target_label} ({device}) in {effective_work_dir}.")
+        print("   1) Full rebuild (sync & compile Android)")
+        print("   2) Skip Android (resume boot / SDK / rootfs)")
         try:
             ans = input(" Select action [1-2, q=abort, default: 1]: ").strip().lower() or "1"
         except (EOFError, KeyboardInterrupt):
             return False
         if ans in ("q", "quit", "e", "exit"):
             return False
-        if ans == "1":
+        if ans == "2":
             skip_hal = True
-            print(">>> Skipping Android rebuild; continuing directly from boot / SDK / rootfs.")
-        elif ans != "2":
+            print(">>> Skipping Android rebuild; resuming from boot / SDK / rootfs.")
+        elif ans != "1":
             print(">>> Invalid selection; cancelling.")
             return False
 
@@ -1955,8 +1934,7 @@ def dispatch_build(
     runner_b64 = base64.b64encode(runner.encode()).decode()
 
     start_desc = f"re-upload ({name})" if is_reupload else f"{build_label} ({name})"
-    print(f"\n>>> Starting {start_desc} in tmux session '{tmux_session}' on VM...")
-    print("Tip: Detach anytime with Ctrl+B then D.\n")
+    print(f"\n>>> Starting {start_desc} [{tmux_session}]...")
 
     launch_cmd = (
         f"printf '%s' '{runner_b64}' | base64 -d > {shlex.quote(runner_path)} && "
@@ -1967,10 +1945,7 @@ def dispatch_build(
     try:
         res = vm_exec(vm, launch_cmd, check=False, timeout=90)
     except KeyboardInterrupt:
-        print(
-            f"\n>>> [CANCELLED] Launch interrupted before handoff — cancelling remote '{tmux_session}' session...",
-            flush=True,
-        )
+        print(f"\n>>> [CANCELLED] Stopping remote '{tmux_session}'...", flush=True)
         cancelled_cleanly = False
         try:
             from cli.infra.monitor import stop_active_build
@@ -1979,17 +1954,17 @@ def dispatch_build(
         except Exception as exc:
             print(f">>> [WARN] Graceful cancel failed: {exc}", flush=True)
         if cancelled_cleanly:
-            print(">>> Remote launch cancelled cleanly.", flush=True)
+            print(">>> Remote launch cancelled.", flush=True)
             return False
         abort_cmd = _abort_launch_cmd(notify_target_desc, job_id=job_id, tmux_session=tmux_session)
         try:
             vm_exec(vm, abort_cmd, check=False, timeout=60)
-            print(">>> Remote launch aborted cleanly.", flush=True)
+            print(">>> Remote launch aborted.", flush=True)
         except Exception:
-            print(">>> [WARN] Could not confirm remote abort; check Dashboard option 10 (Stop Active Build).", flush=True)
+            print(">>> [WARN] Could not confirm abort; check Dashboard option 10.", flush=True)
         return False
     if res.returncode != 0:
-        print("[ERROR] Could not create the remote tmux build session.")
+        print("[ERROR] Failed to start remote tmux session.")
         print((res.stderr or res.stdout or "").strip())
         return False
 
@@ -1999,16 +1974,11 @@ def dispatch_build(
             name="failed-build-log-download", daemon=True,
         ).start()
 
-    print("=" * 65)
     if is_reupload:
         dest_info = reupload_remote_subdir or target_type
-        print(f" RE-UPLOAD STARTED: {name}")
-        print(f" Device: {device} | Dest: {dest_info} | VM: {vm['instance']} | Mount: {mount_point}")
+        print(f">>> Re-upload started: {name} | {device} | {dest_info} | {mount_point}")
     else:
-        print(f" BUILD STARTED: {name.upper()} {target_type.upper()} ({build_label})")
-        print(f" Device: {device} | Variant: {variant} | VM: {vm['instance']} | Mount: {mount_point}")
-    print(" Status: Handed off to VM (safe to close or shut down your Mac)")
-    print("=" * 65)
+        print(f">>> Build started: {name.upper()} {target_type.upper()} • {device} | {variant} | {mount_point} (safe to close Mac)")
 
     if attach_live:
         stop_watcher = threading.Event()
@@ -2052,22 +2022,22 @@ def dispatch_build(
             if result is None:
                 result = build_result or read_build_result(vm, run_id)
             if result is None:
-                print(">>> The upload results could not be retrieved." if is_reupload else ">>> The build's upload results could not be retrieved.")
+                print(">>> Upload results unavailable.")
                 return
             if not str(result.get("status", "")).startswith("SUCCESS"):
                 return
             links = list(dict.fromkeys(result["links"]))
             if not links:
-                print(">>> Re-upload finished. No download links were created." if is_reupload else ">>> Build succeeded. No download links were created.")
+                print(">>> Finished (no links).")
                 return
-            print("\nDownload links")
+            print("\nLinks:")
             for line in links:
                 print(f"  {line}", flush=True)
             if not _save_build_links(result):
-                print(">>> Google Cloud sync failed. These links are available from this Mac's upload history.")
+                print(">>> Cloud sync failed (saved locally).")
 
         threading.Thread(target=_capture_build_result, name="build-result", daemon=True).start()
-        print(f"\nConnecting to live {'re-upload' if is_reupload else 'build'} session '{tmux_session}' in tmux... (Detach: Ctrl+B then D)\n")
+        print(f">>> Attaching tmux '{tmux_session}'...")
         try:
             attach_tmux_session(
                 vm,

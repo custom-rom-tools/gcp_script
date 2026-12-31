@@ -81,7 +81,7 @@ def _hal_done_marker(work_dir: Path, linux_cfg: dict, device: str) -> Path:
 
 def dry_run_linux(linux_cfg: dict, linux_key: str, devices: list[str], variant: str) -> None:
     """Print validated configuration summary for a Linux OS target without building."""
-    banner(f"=== [DRY-RUN] Linux OS Configuration Valid: {linux_cfg['name']} ===")
+    banner(f"[DRY-RUN] {linux_cfg['name']} valid")
     print(f" OS Key   : {linux_key} ({linux_cfg.get('os_type', '')})")
     print(f" Variant  : {variant}")
     print(f" Work Dir : {linux_cfg['work_dir']}")
@@ -162,12 +162,12 @@ def _refresh_adaptation_repo(work_dir: Path, linux_cfg: dict) -> None:
         f"if [ -n \"$remote\" ] && git -C {shlex.quote(str(adapt_dir))} fetch --depth=1 \"$remote\" \"$branch\"; then "
         f"git -C {shlex.quote(str(adapt_dir))} reset --hard FETCH_HEAD && "
         f"git -C {shlex.quote(str(adapt_dir))} clean -fd; "
-        f"else echo '>>> [WARN] Could not refresh {adapt_dir.name}; using existing checkout.'; fi"
+        f"else echo '>>> [WARN] Refresh failed for {adapt_dir.name}; keeping checkout.'; fi"
     )
     run_command(
         cmd,
         cwd=work_dir,
-        label=f">>> Refreshing adaptation repo ({adapt_dir.name}) without resetting Android sources",
+        label=f"Refreshing {adapt_dir.name}",
         check=False,
     )
 
@@ -191,7 +191,7 @@ def _run_adapt_build(
     run_command(
         shell_join(cmds),
         cwd=work_dir,
-        label=f">>> Running {build_sh.parent.name}/build.sh -d {device} --variant {variant} {mode_flag}",
+        label=f"{build_sh.parent.name}/build.sh -d {device} --variant {variant} {mode_flag}",
         pty=True,
     )
 
@@ -255,14 +255,26 @@ def build_linux(
     os.chdir(work_dir)
 
     linux_name = linux_cfg["name"]
+    mode_label = (
+        "Skip Android rebuild (boot/SDK/rootfs)"
+        if skip_hal
+        else "Full (sync + Android + rootfs)"
+    )
+    base_repo_label = f"{linux_cfg['base_manifest_url']} [{linux_cfg['base_manifest_branch']}]"
+    manifest_display = (
+        _device_manifest_url(linux_cfg, devices[0])
+        if len(devices) == 1
+        else str(linux_cfg["device_manifest_url"])
+    )
+    manifest_label = f"{manifest_display} [{linux_cfg['device_manifest_branch']}]"
     banner(
         f"Building {linux_name} for {', '.join(devices)}\n"
         f" Workspace : {work_dir}\n"
         f"{build_disk_banner_line()}"
-        f" Base Repo : {linux_cfg['base_manifest_url']} [{linux_cfg['base_manifest_branch']}]\n"
-        f" Manifest  : {linux_cfg['device_manifest_url']} [{linux_cfg['device_manifest_branch']}]\n"
+        f" Base Repo : {base_repo_label}\n"
+        f" Manifest  : {manifest_label}\n"
         f" Variant   : {variant}\n"
-        f" Mode      : {'Skip Android rebuild (resume from boot/SDK/rootfs)' if skip_hal else 'Full build (sync + Android + rootfs)'}",
+        f" Mode      : {mode_label}",
         show_options=True,
     )
 
@@ -283,6 +295,9 @@ def build_linux(
                 batch_index=batch_offset + dev_idx + 1,
                 batch_total=batch_total,
                 preset_stages=preset,
+                mode=mode_label,
+                base_repo=base_repo_label,
+                manifest=f"{_device_manifest_url(linux_cfg, device)} [{linux_cfg['device_manifest_branch']}]",
             ):
                 adapt_dir = _adaptation_repo_dir(work_dir, linux_cfg)
                 build_sh = adapt_dir / "build.sh"
@@ -294,7 +309,7 @@ def build_linux(
                             "Cannot skip Android rebuild; missing prebuilt artifact(s): " + ", ".join(missing[:5])
                         )
                     _refresh_adaptation_repo(work_dir, linux_cfg)
-                    print(f">>> Reusing completed Android images for {linux_name} ({device}); jumping straight to rootfs/packaging.", flush=True)
+                    print(f">>> Reusing Android images for {linux_name} ({device}); running rootfs/package.", flush=True)
                 else:
                     if dev_idx == 0:
                         device_root = work_dir / "device" / linux_cfg["device_vendor"]
@@ -344,11 +359,11 @@ def build_linux(
                     raise RuntimeError("upload failed")
 
             successes.append(device)
-            print(f"\n>>> [SUCCESS] {linux_name} build succeeded for {device}!", flush=True)
+            print(f"\n>>> [OK] {linux_name} ({device})", flush=True)
         except Exception as exc:
             failures.append(f"{device} ({exc})")
             print(f"\n>>> [FAILED] {linux_name} for {device}: {exc}", flush=True)
-            print(">>> Stopping device batch after the first failure; later devices were not started.", flush=True)
+            print(">>> Stopping batch after failure.", flush=True)
             break
 
     return successes, failures

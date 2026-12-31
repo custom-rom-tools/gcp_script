@@ -313,15 +313,14 @@ def start_vm_with_failover(vm: dict, preferred_machine_type: str | None = None) 
     status = (info or {}).get("status", "UNKNOWN")
     current_mt = (((info or {}).get("machineType", "") or "").rstrip("/").split("/")[-1]) or DEFAULT_MACHINE_TYPE
     if status == "RUNNING":
-        print(f" ✔ VM {vm['instance']} is already RUNNING in {vm['zone']}.")
+        print(f" ✔ {vm['instance']} already running ({vm['zone']}).")
         return True
 
-    print(f">>> VM '{vm['instance']}' is currently {status} (current machine: {current_mt}).")
+    print(f">>> {vm['instance']}: {status} ({current_mt}).")
     tier = machine_type_tier(preferred_machine_type) if preferred_machine_type else None
     if preferred_machine_type:
         tier_types = [mt for mt in MACHINE_TYPES if tier is None or machine_type_tier(mt) == tier]
         candidates = [preferred_machine_type] + [mt for mt in tier_types if mt != preferred_machine_type]
-        print(f">>> Trying selected machine type first: {preferred_machine_type}.")
     else:
         startup_tier = machine_type_tier(current_mt) or "16-core"
         tier_types = [mt for mt in MACHINE_TYPES if machine_type_tier(mt) == startup_tier]
@@ -330,15 +329,14 @@ def start_vm_with_failover(vm: dict, preferred_machine_type: str | None = None) 
             candidates = [tier_default] + [mt for mt in tier_types if mt != tier_default]
         else:
             candidates = tier_types or [current_mt]
-        print(f">>> Cost optimization active: trying {startup_tier} default {candidates[0]} first, then fallbacks...\n")
 
     active_mt = current_mt
     for idx, candidate in enumerate(candidates, 1):
-        price_tag, desc = MACHINE_TYPE_DETAILS.get(candidate, ("", ""))
-        detail_str = f" ({price_tag} - {desc})" if price_tag else ""
+        price_tag, _desc = MACHINE_TYPE_DETAILS.get(candidate, ("", ""))
+        detail_str = f" ({price_tag})" if price_tag else ""
 
         if active_mt != candidate:
-            print(f">>> [{idx}/{len(candidates)}] Switching machine type to {candidate}{detail_str}...")
+            print(f">>> [{idx}/{len(candidates)}] {candidate}{detail_str} — switching...")
             res_set = run_gcloud(
                 ["compute", "instances", "set-machine-type", vm["instance"],
                  f"--machine-type={candidate}", f"--zone={vm['zone']}", *gcloud_scope(vm), "--quiet"],
@@ -346,19 +344,17 @@ def start_vm_with_failover(vm: dict, preferred_machine_type: str | None = None) 
             )
             if res_set.returncode != 0:
                 clean_set_err = parse_gcloud_error(f"{res_set.stdout}\n{res_set.stderr}", vm.get("zone", ""))
-                print(f"    ⚠ Notice: Could not set machine type to {candidate}: {clean_set_err}")
+                print(f"    ⚠ {candidate}: {clean_set_err}")
                 continue
             active_mt = candidate
         else:
-            print(f">>> [{idx}/{len(candidates)}] Candidate: {candidate}{detail_str}")
-
-        print(f">>> [{idx}/{len(candidates)}] Attempting to power on with {candidate}...")
+            print(f">>> [{idx}/{len(candidates)}] Starting {candidate}{detail_str}...")
         start_res = run_gcloud(
             ["compute", "instances", "start", vm["instance"], f"--zone={vm['zone']}", *gcloud_scope(vm)],
             check=False,
         )
         if start_res.returncode == 0:
-            print(f"\n ✔ Resources acquired! VM {vm['instance']} is RUNNING with {candidate}!")
+            print(f" ✔ {vm['instance']} running ({candidate}).")
             invalidate_vm_cache(vm)
             _notify_vm_started(vm, candidate)
             return wait_for_ssh(vm)
@@ -370,26 +366,23 @@ def start_vm_with_failover(vm: dict, preferred_machine_type: str | None = None) 
             "not have enough resources", "does not have enough resources", "quota", "exceeded",
         ))
         if exhausted:
-            print(f"    ✖ Start failed: {clean_err}")
+            print(f"    ✖ {clean_err}")
         else:
-            print(f"    ⚠ Non-capacity error: {clean_err}")
-            print(f">>> Retrying start on {candidate} once...")
+            print(f"    ⚠ {clean_err}; retrying...")
             retry = run_gcloud(
                 ["compute", "instances", "start", vm["instance"], f"--zone={vm['zone']}", *gcloud_scope(vm)],
                 check=False,
             )
             if retry.returncode == 0:
-                print(f"\n ✔ Resources acquired! VM {vm['instance']} is RUNNING with {candidate}!")
+                print(f" ✔ {vm['instance']} running ({candidate}).")
                 invalidate_vm_cache(vm)
                 _notify_vm_started(vm, candidate)
                 return wait_for_ssh(vm)
             err_text = f"{retry.stdout}\n{retry.stderr}"
-            print(f"    ✖ Retry failed: {parse_gcloud_error(err_text, vm.get('zone', ''))}")
-        if idx < len(candidates):
-            print("    ➔ Trying the next machine type...\n")
+            print(f"    ✖ {parse_gcloud_error(err_text, vm.get('zone', ''))}")
 
     if active_mt != current_mt:
-        print(f">>> Restoring configured machine type {current_mt} because no candidate booted.")
+        print(f">>> Restoring {current_mt}...")
         restore = run_gcloud(
             ["compute", "instances", "set-machine-type", vm["instance"],
              f"--machine-type={current_mt}", f"--zone={vm['zone']}", *gcloud_scope(vm), "--quiet"],
@@ -398,10 +391,10 @@ def start_vm_with_failover(vm: dict, preferred_machine_type: str | None = None) 
         if restore.returncode == 0:
             invalidate_vm_cache(vm)
         else:
-            print(f"⚠ Could not restore {current_mt}: {(restore.stderr or restore.stdout).strip()}")
+            print(f"⚠ Restore failed: {(restore.stderr or restore.stdout).strip()}")
 
     scope = f"{tier} " if preferred_machine_type and tier else ""
-    print(f"\n✖ Error: All {scope}machine types failed to power on in {vm['zone']}.")
+    print(f"✖ All {scope}machine types failed in {vm['zone']}.")
     return False
 
 
@@ -415,10 +408,7 @@ def ensure_vm_online(vm: dict) -> bool:
             pass
         state, _ = get_vm_state(vm, refresh=True)
         if state == "RUNNING":
-            print(
-                f">>> VM '{vm['instance']}' is RUNNING but SSH is not ready yet; waiting for SSH...",
-                flush=True,
-            )
+            print(f">>> '{vm['instance']}' running; waiting for SSH...", flush=True)
             return wait_for_ssh(vm)
     return start_vm_with_failover(vm)
 
@@ -473,10 +463,10 @@ def ensure_running(
             vm_exec(vm, sw_cmd, check=False, timeout=10)
             return True
         if state == "NEEDS_REMOUNT":
-            print(f">>> Mounting {target_disk} at {mount_point} (unmounting previous mount if any)...")
+            print(f">>> Mounting {target_disk} -> {mount_point}...")
             return mount_disk_on_vm(vm, target_disk, mount_point)
 
-    print(">>> Initializing VM and storage for build...")
+    print(">>> Preparing VM & disk...")
     if not ensure_disk_attached(vm, target_disk):
         return False
     if not start_vm_with_failover(vm):
@@ -486,36 +476,24 @@ def ensure_running(
 
 def start_vm(vm: dict) -> bool:
     """Start instance with capacity failover and print disk/SSH summary."""
-    print("=" * 60)
-    print("             GCP INSTANCE & DISK STARTUP")
-    print("=" * 60)
-    print(">>> Step 1/3: Checking GCP Instance State...")
+    print(">>> [1/3] Checking VM state...")
     status, ip = get_vm_state(vm)
     if status == "RUNNING":
-        print(f" ✔ VM '{vm['instance']}' is already powered ON.")
-        if ip:
-            print(f"    External IP: {ip}")
+        print(f" ✔ {vm['instance']} already ON ({ip or 'no IP'}).")
     else:
         if not start_vm_with_failover(vm):
-            print(f" ✖ Could not power on VM '{vm['instance']}' (no capacity in {vm['zone']}).")
+            print(f" ✖ Power-on failed in {vm['zone']}.")
             return False
 
-    print("\n>>> Step 2/3: Inspecting Attached Secondary Disks...")
+    print(">>> [2/3] Checking secondary disks...")
     from cli.infra.disk import secondary_disks
     secondary = [d["name"] for d in secondary_disks(vm)]
-    if secondary:
-        print(f" ✔ Attached secondary disk(s): {', '.join(secondary)}")
-    else:
-        print(" ℹ No secondary disk currently attached (use Disk Manager or start a build).")
+    print(f" ✔ {', '.join(secondary)}" if secondary else " ℹ No secondary disks.")
 
-    print("\n>>> Step 3/3: Verifying SSH access, boot mounts & RAM on VM...")
+    print(">>> [3/3] Checking SSH...")
     if not wait_for_ssh(vm):
         ip = get_vm_ip(vm)
-        print("=" * 60)
-        print(f" ✖ VM '{vm['instance']}' is RUNNING but SSH is NOT ready!")
-        print(f"    External IP: {ip or 'unknown'} | Status: RUNNING | SSH: FAILED")
-        print(f"    gcloud compute ssh {vm['instance']} --zone={vm['zone']}")
-        print("=" * 60)
+        print(f" ✖ SSH unreachable ({ip or 'no IP'}).")
         return False
 
     ip = get_vm_ip(vm)
@@ -526,17 +504,8 @@ def start_vm(vm: dict) -> bool:
     quoted_mounts = " ".join(shlex.quote(mount) for mount in mount_dirs)
     res = vm_exec(vm, f'for d in {quoted_mounts}; do mountpoint -q "$d" && echo "$d"; done', check=False, timeout=15)
     mounts = [line.strip() for line in (res.stdout or "").splitlines() if line.strip()]
-    print("")
-    print("=" * 60)
-    print(f" ✅ VM '{vm['instance']}' is ONLINE and READY!")
-    print(f"    External IP: {ip} | Status: RUNNING | SSH: OK")
-    if mounts:
-        print(f"    Mounted build storage: {' '.join(mounts)}")
-    else:
-        print("    ℹ No build disk mounted yet.")
-    print("=" * 60)
-    print("")
-    quoted_mounts = " ".join(shlex.quote(mount) for mount in mount_dirs)
+    mount_note = f" | Mounts: {' '.join(mounts)}" if mounts else ""
+    print(f"\n ✅ {vm['instance']} READY | IP: {ip}{mount_note}\n")
     res = vm_exec(vm, f"df -h / {quoted_mounts} 2>/dev/null; free -h", check=False, timeout=15)
     if res.stdout:
         print(res.stdout)
@@ -545,22 +514,16 @@ def start_vm(vm: dict) -> bool:
 
 def stop_vm(vm: dict, *, reason: str = "") -> bool:
     """Stop the instance to pause compute billing."""
-    print("=" * 60)
-    print("                 STOPPING GCP INSTANCE")
-    print("=" * 60)
     status, _ = get_vm_state(vm)
     if status != "RUNNING":
-        print(f" ✔ VM '{vm['instance']}' is already STOPPED ({status}).")
+        print(f" ✔ {vm['instance']} already stopped ({status}).")
         return True
 
-    print(f">>> Stopping VM '{vm['instance']}' to pause compute charges (~$0.726/hr)...")
+    print(f">>> Stopping {vm['instance']}...")
     res = run_gcloud(["compute", "instances", "stop", vm["instance"], f"--zone={vm['zone']}", *gcloud_scope(vm)], check=False)
     invalidate_vm_cache(vm)
     if res.returncode == 0:
-        print("=" * 60)
-        print(f" ✅ VM '{vm['instance']}' has been STOPPED successfully!")
-        print("    Compute billing has been PAUSED immediately.")
-        print("=" * 60)
+        print(f" ✅ {vm['instance']} stopped (billing paused).")
         try:
             from shared.notify import notify_vm_status
             notify_vm_status(
@@ -571,22 +534,18 @@ def stop_vm(vm: dict, *, reason: str = "") -> bool:
         except Exception:
             pass
         return True
-    print(f" ✖ Failed to stop VM: {(res.stderr or res.stdout).strip()}")
+    print(f" ✖ Stop failed: {(res.stderr or res.stdout).strip()}")
     return False
 
 
 def restart_vm(vm: dict) -> bool:
     """Restart the GCP instance (graceful OS reboot with gcloud reset fallback)."""
-    print("=" * 60)
-    print("                 RESTARTING GCP INSTANCE")
-    print("=" * 60)
     status, ip = get_vm_state(vm)
     if status != "RUNNING":
-        print(f">>> VM '{vm['instance']}' is currently powered OFF ({status}).")
+        print(f">>> {vm['instance']} is {status}; starting...")
         return start_vm(vm)
 
-    print(f">>> VM '{vm['instance']}' is currently RUNNING (IP: {ip}).")
-    print(">>> Sending reboot signal to VM...")
+    print(f">>> Rebooting {vm['instance']} ({ip})...")
     rebooted = False
     try:
         if vm_exec(vm, "sudo systemctl reboot || sudo reboot", check=False, timeout=10).returncode == 0:
@@ -595,42 +554,35 @@ def restart_vm(vm: dict) -> bool:
         pass
 
     if not rebooted:
-        print(">>> SSH reboot did not respond; performing GCP instance reset...")
+        print(">>> SSH reboot failed; resetting instance...")
         reset = run_gcloud(["compute", "instances", "reset", vm["instance"], f"--zone={vm['zone']}", *gcloud_scope(vm)], check=False)
         if reset.returncode != 0:
-            print(f" ✖ Failed to reset VM: {(reset.stderr or reset.stdout).strip() or 'gcloud error'}")
+            print(f" ✖ Reset failed: {(reset.stderr or reset.stdout).strip() or 'gcloud error'}")
             return False
 
     invalidate_vm_cache(vm)
-    print(">>> Reboot triggered. Waiting for SSH...")
+    print(">>> Waiting for SSH...")
     time.sleep(6)
     if not wait_for_ssh(vm, timeout=120):
-        print("=" * 60)
-        print(f" ✖ VM '{vm['instance']}' rebooted but SSH is not reachable yet.")
-        print("=" * 60)
+        print(f" ✖ {vm['instance']} rebooted; SSH unreachable.")
         return False
 
-    new_ip = get_vm_ip(vm)
-    print("=" * 60)
-    print(f" ✅ VM '{vm['instance']}' has been RESTARTED successfully!")
-    print(f"    External IP: {new_ip} | Status: RUNNING | SSH: OK")
-    print("=" * 60)
+    print(f" ✅ {vm['instance']} restarted | IP: {get_vm_ip(vm)}")
     return True
 
 
 def set_machine_type(vm: dict, new_type: str) -> bool:
     """Change the instance machine type, preserving its power state."""
-    print(f"\n>>> Switching {vm['instance']} to machine type: {new_type}...")
     current_type = get_instance_machine_type(vm)
     if current_type == new_type:
-        print(f">>> VM is already using {new_type}.")
+        print(f">>> Already on {new_type}.")
         return True
+    print(f">>> Switching {vm['instance']}: {current_type} -> {new_type}...")
     was_running = is_vm_running(vm)
     if was_running:
-        print(">>> Stopping VM before changing machine type...")
         res = run_gcloud(["compute", "instances", "stop", vm["instance"], f"--zone={vm['zone']}", *gcloud_scope(vm)], check=False)
         if res.returncode != 0:
-            print(f">>> Error: failed to stop VM: {(res.stderr or res.stdout).strip()}")
+            print(f">>> Stop failed: {(res.stderr or res.stdout).strip()}")
             return False
         invalidate_vm_cache(vm)
 
@@ -639,17 +591,16 @@ def set_machine_type(vm: dict, new_type: str) -> bool:
         check=False,
     )
     if res.returncode != 0:
-        print(f">>> Error: Failed to set machine type: {(res.stderr or res.stdout).strip()}")
+        print(f">>> Machine type change failed: {(res.stderr or res.stdout).strip()}")
         if was_running:
             start_vm_with_failover(vm, preferred_machine_type=current_type)
         return False
     print(">>> Machine type updated.")
     invalidate_vm_cache(vm)
     if was_running:
-        print(">>> Restarting VM...")
         if start_vm_with_failover(vm, preferred_machine_type=new_type):
             return True
-        print(f">>> No {machine_type_tier(new_type) or 'matching'} machine type booted; restoring {current_type}.")
+        print(f">>> No capacity; restoring {current_type}.")
         restore = run_gcloud(
             ["compute", "instances", "set-machine-type", vm["instance"], f"--machine-type={current_type}", f"--zone={vm['zone']}", *gcloud_scope(vm), "--quiet"],
             check=False,

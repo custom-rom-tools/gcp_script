@@ -162,11 +162,11 @@ def submenu_machine_type(vm: dict) -> None:
         if cpu_quotas:
             max_available = _max_quota_fit_cores(quotas)
             print(
-                f" {RED}{BOLD}Max listed CPU allowed by quota: {max_available} vCPU"
-                f" ({', '.join(cpu_quotas)} vCPU available){NC}\n"
+                f" {RED}{BOLD}Max quota-fit: {max_available} vCPU"
+                f" ({', '.join(cpu_quotas)} avail){NC}\n"
             )
         else:
-            print(f" {YELLOW}CPU quota data unavailable; machine availability cannot be verified.{NC}\n")
+            print(f" {YELLOW}Quota unavailable; availability unverified.{NC}\n")
 
         ordered = _render_machine_table(current_mt=current_mt, quotas=quotas)
         print_menu_footer(show_reload=True, leading_newline=False)
@@ -335,7 +335,7 @@ def submenu_create_vm(project: str) -> dict | None:
             break
         print(f"{RED}Invalid zone choice.{NC}")
 
-    print(f"\n>>> Checking project & Free Trial quotas in {new_zone}...", flush=True)
+    print(f"\n>>> Checking quotas in {new_zone}...", flush=True)
     quotas = get_zone_quotas(new_zone, project)
     req_cpus = machine_type_core_count(DEFAULT_MACHINE_TYPE) or 16
     req_ssd = int(preset_gen["size_gb"])
@@ -361,7 +361,7 @@ def submenu_create_vm(project: str) -> dict | None:
         rec_mt = DEFAULT_MACHINE_TYPE
     default_mt_idx = str(ordered.index(rec_mt) + 1) if rec_mt in ordered else "1"
     if rec_mt != DEFAULT_MACHINE_TYPE:
-        print(f" {YELLOW}Free Trial / quota note:{NC} Auto-selected {BOLD}{rec_mt}{NC} (fits current vCPU quota).")
+        print(f" {YELLOW}Quota:{NC} default {BOLD}{rec_mt}{NC} (fits vCPU quota).")
 
     while True:
         mt_choice = read_input(f"Choose machine type 1-{len(ordered)} [default: {default_mt_idx} ({rec_mt}), q=quit]: ").strip() or default_mt_idx
@@ -388,7 +388,7 @@ def submenu_create_vm(project: str) -> dict | None:
             max_ssd = max(0, int(ssd_avail))
             hdd_avail = quotas.get("disks_avail_gb")
             max_hdd = max(0, int(hdd_avail) - boot_size_gb) if hdd_avail is not None else disk_size_gb
-            print(f"\n {RED}[OVER QUOTA]{NC} Default {disk_size_gb}GB {disk_type} exceeds available SSD quota ({RED}{max_ssd}GB{NC}).")
+            print(f"\n {RED}[OVER QUOTA]{NC} {disk_size_gb}GB {disk_type} exceeds SSD quota ({RED}{max_ssd}GB{NC}).")
             if max_ssd >= 50:
                 print(f"   {GREEN}1){NC} Resize to {max_ssd}GB {disk_type} (fits remaining SSD quota)")
             print(f"   {GREEN}2){NC} Switch data disk to pd-standard HDD (up to {max_hdd}GB free)")
@@ -561,7 +561,7 @@ def submenu_billing(project: str) -> None:
     print_header("GCP BILLING OVERVIEW", project)
 
     if info["billing_enabled"] is None:
-        print(f" {YELLOW}Billing status could not be read. Check billing viewer permissions.{NC}")
+        print(f" {YELLOW}Billing unavailable (check viewer permissions).{NC}")
     else:
         state = "ENABLED" if info["billing_enabled"] else "DISABLED"
         color = GREEN if info["billing_enabled"] else RED
@@ -569,7 +569,7 @@ def submenu_billing(project: str) -> None:
     if info["billing_account"]:
         print(f" Billing account: {BOLD}{info['billing_account']}{NC}  {info['billing_account_name'] or ''}")
     else:
-        print(f" Billing account: {YELLOW}Unavailable or not linked to this project{NC}")
+        print(f" Billing account: {YELLOW}Unavailable / not linked{NC}")
 
     print(f"\n{BOLD}WELCOME CREDIT{NC}")
     print(f" {info['credits_url'] or f'{YELLOW}Link a billing account to view Credits.{NC}'}")
@@ -579,7 +579,7 @@ def submenu_billing(project: str) -> None:
         name = budget.get("displayName") or budget.get("name", "Budget")
         print(f" - {name}: {budget_amount(budget)}")
     if not info["budgets"]:
-        print(f" {YELLOW}No budgets found, or budget access is unavailable.{NC}")
+        print(f" {YELLOW}No budgets / access unavailable.{NC}")
     print_divider()
     pause()
 

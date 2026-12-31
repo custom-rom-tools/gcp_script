@@ -109,13 +109,13 @@ def upload_preferences(args: argparse.Namespace) -> tuple[bool, bool]:
 
 
 def report_summary(successes: list[str], failures: list[str], upload_links: list[str] | None = None) -> int:
-    banner("BUILD SUMMARY REPORT")
+    banner("BUILD SUMMARY")
     if successes:
-        print(" Successful Builds:")
+        print(" Succeeded:")
         for item in successes:
             print(f"  [OK] {item}")
     if failures:
-        print(" Failed Builds:")
+        print(" Failed:")
         for item in failures:
             print(f"  [FAIL] {item}")
 
@@ -158,8 +158,7 @@ def maybe_shutdown(
         _mark_idle_shutdown_pending()
         state = "cancelled" if is_cancelled else "finished with failures"
         print(
-            f"\n{label} {state}: Skipping immediate auto-shutdown; keeping VM online for inspection "
-            "(30-min idle watchdog active).",
+            f"\n{label} {state}: keeping VM online (30-min idle watchdog).",
             flush=True,
         )
         notify_vm_status(
@@ -178,7 +177,7 @@ def maybe_shutdown(
         )
         return
     reason = f"{label} and upload finished cleanly; powering off VM in 10s." if label == "Build" else f"{label} finished cleanly; powering off VM in 10s."
-    print("\nAuto-shutdown enabled: Powering down VM in 10 seconds to stop billing...", flush=True)
+    print("\nPowering off VM in 10s...", flush=True)
     notify_vm_status("POWERING_OFF", reason=reason, duration_secs=duration_secs)
     time.sleep(10)
     subprocess.run(["sudo", "poweroff"], check=False)
@@ -285,14 +284,14 @@ def reupload_artifact(
             print(f">>> [ERROR] Artifact is empty: {candidate}", flush=True)
             return False
 
-    print(f"\n>>> [REUPLOAD] Preparing to re-upload {len(upload_files)} file(s):", flush=True)
+    print(f"\n>>> [REUPLOAD] {len(upload_files)} file(s):", flush=True)
     for candidate in upload_files:
         print(f"    - {candidate.name}", flush=True)
-    print(f"    Remote subdir: {remote_subdir}", flush=True)
-    print(f"    Device       : {device}", flush=True)
-    print(f"    Build type   : {build_type}", flush=True)
-    print(f"    SourceForge  : {'enabled' if sf_upload else 'disabled'}", flush=True)
-    print(f"    Gofile.io    : {'enabled' if gofile_upload else 'disabled'}", flush=True)
+    print(f"    Subdir      : {remote_subdir}", flush=True)
+    print(f"    Device      : {device}", flush=True)
+    print(f"    Type        : {build_type}", flush=True)
+    print(f"    SourceForge : {'on' if sf_upload else 'off'}", flush=True)
+    print(f"    Gofile      : {'on' if gofile_upload else 'off'}", flush=True)
 
     work_dir = artifact_path.parent
     return upload_artifacts(
@@ -394,9 +393,9 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.dry_run:
             if not resolved_upload_files:
-                print(f"\n>>> [ERROR] Artifact not found or empty: {artifact_path}")
+                print(f"\n>>> [ERROR] Missing or empty: {artifact_path}")
                 return 1
-            print("\n>>> [DRY-RUN] Would re-upload existing artifacts (no upload performed).")
+            print("\n>>> [DRY-RUN] Re-upload preview:")
             for candidate in resolved_upload_files:
                 print(f"    Artifact : {candidate}")
             print(f"    Subdir   : {remote_subdir}")
@@ -431,7 +430,7 @@ def main(argv: list[str] | None = None) -> int:
                 target_desc,
                 start_ts,
                 130,
-                "Re-upload interrupted by user.",
+                "Re-upload interrupted.",
                 remote_subdir=remote_subdir,
                 upload_files=resolved_upload_files,
                 tracked_tg=tracked_tg,
@@ -445,13 +444,13 @@ def main(argv: list[str] | None = None) -> int:
                     target_desc,
                     start_ts,
                     exc.returncode,
-                    f"Re-upload stopped with signal exit {exc.returncode}.",
+                    f"Re-upload stopped (exit {exc.returncode}).",
                     remote_subdir=remote_subdir,
                     upload_files=resolved_upload_files,
                     tracked_tg=tracked_tg,
                 )
             elapsed = time.monotonic() - start_ts
-            print(f"\n>>> [ERROR] Re-upload failed with exit code {exc.returncode}: {exc.cmd}")
+            print(f"\n>>> [ERROR] Re-upload failed (exit {exc.returncode}): {exc.cmd}")
             notify_upload_result(
                 remote_subdir,
                 files=resolved_upload_files,
@@ -489,7 +488,7 @@ def main(argv: list[str] | None = None) -> int:
                 target_desc,
                 start_ts,
                 130,
-                "Re-upload was cancelled.",
+                "Re-upload cancelled.",
                 remote_subdir=remote_subdir,
                 upload_files=resolved_upload_files,
                 tracked_tg=tracked_tg,
@@ -500,7 +499,7 @@ def main(argv: list[str] | None = None) -> int:
         elapsed = time.monotonic() - start_ts
         upload_ok = bool(ok and (new_links or (not sf_upload and not gofile_upload)))
         if upload_ok:
-            print("\n>>> [REUPLOAD] Re-upload completed successfully.", flush=True)
+            print("\n>>> [REUPLOAD] Done.", flush=True)
             notify_upload_result(
                 remote_subdir,
                 raw_links=new_links,
@@ -514,7 +513,7 @@ def main(argv: list[str] | None = None) -> int:
                 maybe_shutdown([], args, duration_secs=elapsed, label="Re-upload")
             return 0
         else:
-            print("\n>>> [REUPLOAD] Re-upload failed.", flush=True)
+            print("\n>>> [REUPLOAD] Failed.", flush=True)
             notify_upload_result(
                 remote_subdir,
                 raw_links=new_links,
@@ -572,7 +571,7 @@ def main(argv: list[str] | None = None) -> int:
         if status is True:
             return report_summary([], [])
     except KeyboardInterrupt:
-        return _handle_build_cancel(args, target_desc, start_ts, 130, "Build interrupted by user.")
+        return _handle_build_cancel(args, target_desc, start_ts, 130, "Build interrupted.")
     except (KeyError, FileNotFoundError) as exc:
         print(f"Error: {exc}")
         return 2
@@ -583,9 +582,9 @@ def main(argv: list[str] | None = None) -> int:
                 target_desc,
                 start_ts,
                 exc.returncode,
-                f"Command stopped with signal exit {exc.returncode}.",
+                f"Stopped (exit {exc.returncode}).",
             )
-        print(f"\n>>> [ERROR] Command failed with exit code {exc.returncode}: {exc.cmd}")
+        print(f"\n>>> [ERROR] Failed (exit {exc.returncode}): {exc.cmd}")
         failures.append(str(exc.cmd))
     except Exception as exc:
         print(f"\n>>> [ERROR] {exc}")

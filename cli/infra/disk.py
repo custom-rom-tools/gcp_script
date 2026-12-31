@@ -635,18 +635,15 @@ def ensure_disk_attached(vm: dict, target_disk: str, size_gb: int | None = None,
             check=False, timeout=15,
         )
         if probe.returncode == 0:
-            print(f">>> Disk '{disk_name}' is attached and recognized.")
             return True
 
     if not disk_exists(vm, disk_name):
-        print(f">>> Target disk '{disk_name}' does not exist in GCP.")
-        print(f">>> Auto-creating and initializing {size_gb or meta['size_gb']}GB disk...")
+        print(f">>> Creating {disk_name} ({size_gb or meta['size_gb']}GB)...")
         return create_and_attach_disk(vm, disk_name, size_gb, meta["description"], on_hdd_fallback=on_hdd_fallback)
 
     if disk_name not in {d["name"] for d in secondary_disks(vm)}:
-        print(f">>> Attaching {disk_name} to {vm['instance']}...")
+        print(f">>> Attaching {disk_name}...")
         return attach_disk(vm, disk_name)
-    print(f">>> Disk '{disk_name}' is attached to {vm['instance']}.")
     return True
 
 
@@ -817,15 +814,13 @@ def create_and_attach_disk(
     description = description or meta["description"]
     dev_name = meta["device_name"]
 
-    print("=" * 60)
-    print(f" Creating & Auto-Linking Disk: {disk_name} ({size_gb}GB)")
-    print("=" * 60)
+    print(f">>> Creating disk {disk_name} ({size_gb}GB)...")
 
     if disk_exists(vm, disk_name):
         current = get_disk_size(vm, disk_name)
-        print(f" ✔ Disk '{disk_name}' already exists in GCP ({current or '?'}GB).")
+        print(f" ✔ Disk exists ({current or '?'}GB).")
         if current and current < size_gb:
-            print(f">>> Growing '{disk_name}' from {current}GB to {size_gb}GB...")
+            print(f">>> Resizing {current}GB -> {size_gb}GB...")
             res = run_gcloud(["compute", "disks", "resize", disk_name, f"--zone={vm['zone']}", f"--size={size_gb}GB", "--quiet", *_project_arg(vm)], check=False, timeout=300)
             invalidate_disk_cache(vm)
             print(" ✔ Disk resized." if res.returncode == 0 else f">>> Resize failed: {(res.stderr or res.stdout).strip()}")
@@ -933,18 +928,18 @@ sudo umount "$TMP_MP"
 rmdir "$TMP_MP" 2>/dev/null || true
 sudo blkid "$REAL_DEV" | grep -q 'TYPE="ext4"'
 """
-    print(f">>> Unmounting and formatting '{disk_name}' as clean ext4...")
+    print(f">>> Formatting '{disk_name}' (ext4)...")
     rc = vm_exec_stream(vm, cmd, timeout=600)
     invalidate_disk_cache(vm)
     if rc != 0:
-        print(f">>> Error: Failed to format {disk_name} (exit {rc}).")
+        print(f">>> Format failed (exit {rc}).")
         return False
     if meta.get("default_mount"):
         if not mount_disk_on_vm(vm, disk_name, meta["default_mount"]):
             return False
-        print(f">>> Disk {disk_name} formatted cleanly (ext4) and mounted at {meta['default_mount']}.")
+        print(f">>> Disk formatted & mounted: {meta['default_mount']}")
     else:
-        print(f">>> Disk {disk_name} formatted cleanly (ext4)!")
+        print(f">>> Formatted {disk_name} (ext4).")
     return True
 
 

@@ -195,10 +195,7 @@ def _run_rom_build(vm: dict, rom_key: str, label: str, version: str) -> None:
             return
 
         build_label = f"{label} Kernel A{version}" if rom_kernel_only else f"{label} A{version}"
-        if rom_kernel_only:
-            print(f"\n>>> Starting {build_label} build on VM using {label} ROM source...", flush=True)
-        else:
-            print(f"\n>>> Starting {build_label} build on VM...", flush=True)
+        print(f"\n>>> Starting {build_label}...", flush=True)
 
         dispatch_build(
             vm,
@@ -401,16 +398,16 @@ def _select_existing_artifact(
         disks = [resolved["disk"]]
         modes = {resolved["disk"]: resolved["mode"]}
 
-    print(f"\n>>> Checking ROM storage at {mount_point} for {device} ({rom_key} A{version})...", flush=True)
+    print(f"\n>>> Checking {mount_point} for {device} ({rom_key} A{version})...", flush=True)
 
     files: list[tuple[str, int, str, float]] = []  # (name, size_bytes, full_path, mtime)
     matched_source_disk = ""
     checked_disks: list[str] = []
     for disk in disks:
         disk_mode = modes.get(disk, "rom")
-        print(f">>> Mounting {disk} at {mount_point} to check source...", flush=True)
+        print(f">>> Mounting {disk} at {mount_point}...", flush=True)
         if not ensure_running(vm, disk, mount_point):
-            print(f"{YELLOW}>>> Could not mount {disk} at {mount_point}; skipping.{NC}", flush=True)
+            print(f"{YELLOW}>>> Mount failed for {disk}; skipping.{NC}", flush=True)
             continue
         checked_disks.append(disk)
 
@@ -432,7 +429,7 @@ def _select_existing_artifact(
         else:
             source_ok = True
         if not source_ok:
-            print(f">>> Skipping {disk}: mounted source manifest does not match {rom_key} A{version}.", flush=True)
+            print(f">>> Skipping {disk}: source mismatch ({rom_key} A{version}).", flush=True)
             continue
         matched_source_disk = matched_source_disk or disk
 
@@ -467,7 +464,7 @@ def _select_existing_artifact(
         if res.returncode != 0:
             clear_screen()
             print_header(f"{action_label.upper()} EXISTING ARTIFACT", vm["instance"])
-            print(f"{RED}>>> Could not scan the VM for build artifacts.{NC}")
+            print(f"{RED}>>> Artifact scan failed.{NC}")
             details = (res.stderr or res.stdout or "").strip()
             if details:
                 print(f"    {details}")
@@ -502,16 +499,15 @@ def _select_existing_artifact(
         clear_screen()
         print_header(f"{action_label.upper()} EXISTING ARTIFACT", vm["instance"])
         available_word = "uploadable" if action == "reupload" else "downloadable"
-        print(f"\n{RED}>>> No {available_word} artifacts found for {device} on the VM.{NC}")
+        print(f"\n{RED}>>> No {available_word} artifacts for {device}.{NC}")
         if workspace_names:
-            print(f"    Searched matching {rom_key} A{version} source at: {mount_point}/{'/'.join(workspace_names)}/out/target/product/{device}/")
-            print(f"    Mounted disks checked: {', '.join(checked_disks) if checked_disks else 'none'}")
+            print(f"    Path: {mount_point}/{'/'.join(workspace_names)}/out/target/product/{device}/")
+            print(f"    Disks: {', '.join(checked_disks) if checked_disks else 'none'}")
             if checked_disks and not matched_source_disk:
-                print(f"    None of the disks had a matching {rom_key} A{version} source manifest.")
+                print(f"    No disk matched {rom_key} A{version}.")
         else:
-            print(f"    Searched: {mount_point}/out/target/product/{device}/, {mount_point}/*/out/target/product/{device}/")
-            print(f"              {mount_point}/out/kernel/ and {mount_point}/*/out/kernel/")
-        print("    Tip: run a build for this device first, or check Disk Manager if a disk failed to mount.", flush=True)
+            print(f"    Paths: {mount_point}/[*/]out/target/product/{device}/, {mount_point}/[*/]out/kernel/")
+        print("    Tip: build first or check Disk Manager.", flush=True)
         pause()
         return None
 
@@ -521,15 +517,13 @@ def _select_existing_artifact(
         files.sort(key=lambda item: item[3], reverse=True)
     clear_screen()
     print_header(f"{action_label.upper()} EXISTING ARTIFACT", vm["instance"])
-    print(f" Select an existing artifact for {device}:\n")
-
-    print(f"\n{BOLD}Found artifacts for {device}:{NC}")
+    print(f"\n{BOLD}Artifacts for {device}:{NC}")
     for i, (name, size, full_path, _mtime) in enumerate(files, 1):
         print(f"   {GREEN}{i}){NC} {name} ({size / (1024 * 1024):.2f} MB) [{_artifact_kind(full_path)}]")
     print_menu_footer()
 
     if action == "reupload":
-        print(f"{DIM}Tip: select multiple files with commas (e.g. 1,2). The ROM zip is always uploaded first.{NC}")
+        print(f"{DIM}Multi-select with commas (e.g. 1,2); ROM zip uploads first.{NC}")
         prompt_text = f"\n Select file(s) to {action_label.lower()} [0-{len(files)}, e.g. 1 or 1,2, default: 0]: "
     else:
         prompt_text = f"\n Select file to {action_label.lower()} [0-{len(files)}, default: 0]: "
@@ -625,7 +619,7 @@ def _reupload_existing_artifact(vm: dict, rom_key: str = "", version: str = "") 
         return "back"
 
     # Dispatch re-upload to VM (no build, source disk is resolved from the path)
-    print(f"\n>>> Starting re-upload of {artifact_name} on the VM...", flush=True)
+    print(f"\n>>> Re-uploading {artifact_name}...", flush=True)
     default_variant = load_config("rom").get(rom_key, {}).get("default_variant", "userdebug")
     ok = dispatch_build(
         vm,
@@ -651,7 +645,7 @@ def _reupload_existing_artifact(vm: dict, rom_key: str = "", version: str = "") 
 def _run_batch_rom_build(vm: dict, version: str, available_roms: list[tuple[str, str]]) -> None:
     clear_screen()
     print_header(f"CUSTOM / BATCH BUILD - ANDROID {version}")
-    print(f" Select which ROMs to build sequentially (e.g. {YELLOW}all{NC}, {YELLOW}1,3{NC}, or names):\n")
+    print(f" Select ROMs ({YELLOW}all{NC}, {YELLOW}1,3{NC}, or names):\n")
     for idx, (_key, name) in enumerate(available_roms, 1):
         print(f"   {GREEN}{idx}){NC} {name}")
     print(f"\n   {CYAN}all){NC} Build ALL {len(available_roms)} ROMs sequentially")
@@ -673,7 +667,7 @@ def _run_batch_rom_build(vm: dict, version: str, available_roms: list[tuple[str,
         rom_names_csv = "all"
 
     print(f"\n {GREEN}Batch Queue:{NC} {BOLD}{display_names}{NC} (Android {version})")
-    print(f" {CYAN}Note:{NC} Each successful ROM cleans its workspace before the next starts.\n       Failure stops immediately and archives logs.\n")
+    print(f" {CYAN}Note:{NC} Auto-cleans per ROM; stops and archives logs on failure.\n")
 
     while True:
         device, reupload_selected = prompt_rom_device(
@@ -700,7 +694,7 @@ def _run_batch_rom_build(vm: dict, version: str, available_roms: list[tuple[str,
     if opts is None:
         return
 
-    print(f"\n>>> Starting Sequential Multi-ROM Batch Pipeline ({display_names})...", flush=True)
+    print(f"\n>>> Starting batch: {display_names}...", flush=True)
     dispatch_build(
         vm,
         target_type="rom",
@@ -734,7 +728,7 @@ def submenu_android_builds(vm: dict, version: str = "") -> None:
         available_roms = [(key, name) for key, name, _ in rom_entries]
         clear_screen()
         print_header(f"ANDROID {version} BUILDS MENU")
-        print(" Choose a ROM to build on the VM:\n")
+        print(" Choose a ROM:\n")
         for idx, (_key, name, _cfg) in enumerate(rom_entries, 1):
             print(f"   {GREEN}{idx}){NC} {name}")
         batch_num = len(rom_entries) + 1

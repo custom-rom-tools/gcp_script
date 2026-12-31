@@ -481,15 +481,14 @@ def _post_ssh_health_check(vm: dict) -> None:
         res = vm_exec(vm, "df -Pm / | awk 'NR==2{print $4}'", check=False, timeout=10)
         digits = re.sub(r"[^0-9]", "", res.stdout or "")
         if digits and int(digits) < 4096:
-            print(f">>> WARNING: only {digits}MB free on the VM boot disk.")
-            print("    Run 'ccache -C' or grow the boot disk before building.")
+            print(f">>> [WARN] Boot disk low: {digits}MB free (run 'ccache -C' or resize).")
     except Exception:
         pass
 
 
 def wait_for_ssh(vm: dict, timeout: int = 180) -> bool:
     """Wait until the VM accepts SSH, reporting progress."""
-    print(f">>> Waiting for SSH service to become ready (up to {timeout}s)...")
+    print(f">>> Waiting for SSH (up to {timeout}s)...")
     invalidate_vm_cache(vm)
     start = time.monotonic()
     while True:
@@ -498,7 +497,7 @@ def wait_for_ssh(vm: dict, timeout: int = 180) -> bool:
         if status == "RUNNING" and ip:
             try:
                 if vm_exec(vm, "true", check=False, timeout=8).returncode == 0:
-                    print(f"\n>>> SSH connection established ({elapsed}s).")
+                    print(f"\n>>> SSH ready ({elapsed}s).")
                     _post_ssh_health_check(vm)
                     return True
             except subprocess.TimeoutExpired:

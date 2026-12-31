@@ -34,7 +34,7 @@ def _sync_git_repo(
         )
         current_url = (res.stdout or "").strip().rstrip("/")
         if current_url.removesuffix(".git") != url.rstrip("/").removesuffix(".git"):
-            print(f">>> [GIT] Origin changed for {repo_dir.name}; re-cloning...", flush=True)
+            print(f">>> [GIT] Origin changed ({repo_dir.name}); re-cloning.", flush=True)
             shutil.rmtree(repo_dir, ignore_errors=True)
             need_clone = True
 
@@ -59,7 +59,7 @@ def _sync_git_repo(
         announce_stage("clean", f"Clean {repo_dir.name}")
         run_command(
             f"git -C {shlex.quote(str(repo_dir))} clean -fdx",
-            label=f">>> Cleaning {repo_dir.name}",
+            label=f"Cleaning {repo_dir.name}",
         )
 
 
@@ -90,10 +90,10 @@ def _ensure_kernel_host_tools() -> None:
     )
     if res.returncode == 0:
         return
-    print(">>> [SETUP] Installing missing kernel host build dependencies...", flush=True)
+    print(">>> [SETUP] Installing kernel build deps...", flush=True)
     run_command(
         f"sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq {' '.join(required_pkgs)}",
-        label=">>> Installing kernel build packages",
+        label="Installing kernel deps",
     )
 
 
@@ -187,7 +187,7 @@ def build_standalone_kernel(
 
     disk_line = build_disk_banner_line().rstrip()
     banner(
-        f"Building {flavor_name} (Android {version}) - Standalone AnyKernel3\n"
+        f"Building {flavor_name} (A{version}) - AnyKernel3\n"
         f" Flavor    : {flavor_key}\n"
         f" Target    : {device}\n"
         f" Kernel    : {kernel_url} [{kernel_branch}]\n"
@@ -202,15 +202,15 @@ def build_standalone_kernel(
 
     announce_stage("sync", f"Sync Kernel & Toolchains ({kernel_branch})")
     _sync_git_repo(clang_dir, kern_cfg["clang_url"], kern_cfg["clang_branch"],
-                   label=f">>> Syncing Clang toolchain [{kern_cfg['clang_branch']}]")
+                   label=f"Syncing Clang [{kern_cfg['clang_branch']}]")
     _sync_git_repo(gcc_dir, kern_cfg["gcc_url"], kern_cfg["gcc_branch"],
-                   label=f">>> Syncing GCC aarch64 toolchain [{kern_cfg['gcc_branch']}]")
+                   label=f"Syncing GCC [{kern_cfg['gcc_branch']}]")
     _sync_git_repo(libufdt_dir, kern_cfg["libufdt_url"], kern_cfg["libufdt_branch"],
-                   label=f">>> Syncing libufdt (mkdtboimg) [{kern_cfg['libufdt_branch']}]")
+                   label=f"Syncing libufdt [{kern_cfg['libufdt_branch']}]")
     _sync_git_repo(ak3_dir, kern_cfg["anykernel_url"], kern_cfg["anykernel_branch"],
-                   label=f">>> Syncing AnyKernel3 template [{kern_cfg['anykernel_branch']}]", clean_tree=True)
+                   label=f"Syncing AnyKernel3 [{kern_cfg['anykernel_branch']}]", clean_tree=True)
     _sync_git_repo(src_dir, kernel_url, kernel_branch,
-                   label=f">>> Syncing kernel source [{kernel_branch}]", clean_tree=True)
+                   label=f"Syncing kernel [{kernel_branch}]", clean_tree=True)
 
     invoke_helper("patch.py", ["--target", "kernel", "--rom", kern_cfg["patch_key"], "--dev", device], src_dir)
 
@@ -227,7 +227,7 @@ def build_standalone_kernel(
 
     nproc, prio_prefix = kernel_parallel_budget()
     if prio_prefix:
-        print(f">>> [PARALLEL] Soong build active; running kernel compile in gentle lane (-j{nproc}, nice/ionice).", flush=True)
+        print(f">>> [PARALLEL] Soong active; kernel lane -j{nproc} (nice/ionice).", flush=True)
     cc_cmd = "ccache clang" if shutil.which("ccache") else "clang"
     ccache_cap = get_ccache_size()
     build_env = {
@@ -249,7 +249,7 @@ def build_standalone_kernel(
         f"clang --version | head -n 1 && make {make_common} {shlex.quote(defconfig)}",
         cwd=src_dir,
         env=build_env,
-        label=f">>> Configuring {defconfig}",
+        label=f"Configuring {defconfig}",
     )
 
     compile_cmd = (
@@ -260,7 +260,7 @@ def build_standalone_kernel(
     )
     run_command(
         compile_cmd, cwd=src_dir, env=build_env,
-        label=f">>> Compiling kernel ({kernel_branch}, -j{nproc})", pty=True,
+        label=f"Compiling kernel ({kernel_branch}, -j{nproc})", pty=True,
     )
 
     boot_out = kout_dir / "arch" / "arm64" / "boot"
@@ -298,7 +298,7 @@ def build_standalone_kernel(
         run_command(
             f"python3 {shlex.quote(str(mkdtboimg))} create {shlex.quote(str(dtbo_img))} "
             f"--page_size={page_size} {dtbo_args}",
-            label=f">>> Building dtbo.img from {len(dtbo_files)} DTBO(s)",
+            label=f"Building dtbo.img ({len(dtbo_files)} DTBOs)",
         )
 
     anykernel_cfg = kern_cfg["anykernel"]
@@ -323,12 +323,12 @@ def build_standalone_kernel(
     run_command(
         f"zip -r9 {shlex.quote(str(zip_path))} . -x '*.git*'",
         cwd=stage_dir,
-        label=f">>> Creating AnyKernel3 zip ({zip_name})",
+        label=f"Zipping {zip_name}",
     )
     if not zip_path.is_file() or zip_path.stat().st_size == 0:
         raise RuntimeError(f"Failed to create AnyKernel3 zip: {zip_path}")
 
-    print(f">>> [READY] Flashable AnyKernel3 zip: {zip_path} ({zip_path.stat().st_size / (1024 * 1024):.2f} MB)", flush=True)
+    print(f">>> [READY] {zip_path} ({zip_path.stat().st_size / (1024 * 1024):.2f} MB)", flush=True)
 
     remote_subdir = f"{device.upper()}/{ver_cfg['upload_subdir']}"
     if not upload_artifacts(
@@ -366,7 +366,7 @@ def run_cli(args, sf_upload: bool, gofile_upload: bool) -> tuple[list[str], list
 
     flavors = resolve_kernel_flavors(ver_cfg, kern_cfg, args.kernel_flavor)
     if args.dry_run:
-        print(f"=== [DRY-RUN] Kernel Configuration Valid: {kern_cfg['name']} ===")
+        print(f"=== [DRY-RUN] {kern_cfg['name']} valid ===")
         print(f" Mode      : {kern_cfg.get('build_mode', 'standalone_anykernel3')}")
         print(f" Version   : Android {version}")
         print(f" Kernel    : {kern_cfg['kernel_repo_url']}")
@@ -424,7 +424,7 @@ def run_cli(args, sf_upload: bool, gofile_upload: bool) -> tuple[list[str], list
                     successes.append(label)
                 except Exception as exc:
                     failures.append(f"{label} ({exc})")
-                    print(f"\n>>> [ERROR] Failed to build {f_cfg['name']} for {device}: {exc}", flush=True)
+                    print(f"\n>>> [ERROR] Failed {f_cfg['name']} ({device}): {exc}", flush=True)
                     break
             if failures:
                 break

@@ -78,7 +78,7 @@ def compile_rom(
         lunch_step = f"lunch {shlex.quote(lunch_targets[0])}"
     else:
         checks = [f"lunch {shlex.quote(t)}" for t in lunch_targets]
-        lunch_step = " || ".join(checks[:-1]) + f" || {{ echo '>>> [LUNCH FALLBACK] Retrying with {lunch_targets[-1]}'; {checks[-1]}; }}"
+        lunch_step = " || ".join(checks[:-1]) + f" || {{ echo '>>> [LUNCH] Fallback: {lunch_targets[-1]}'; {checks[-1]}; }}"
     commands = [
         "set -o pipefail",
         "source build/envsetup.sh",
@@ -94,7 +94,7 @@ def compile_rom(
     commands.append(f"m -j{nproc} {targets}")
     with soong_build_lock(f"{build_target} ({lunch_targets[0]})", work_dir):
         announce_stage("compile", f"Compile {build_target} ({lunch_targets[0]})")
-        run_command(shell_join(commands), cwd=work_dir, label=f">>> Compiling {build_target} ({lunch_targets[0]})", pty=True)
+        run_command(shell_join(commands), cwd=work_dir, label=f"Compiling {build_target} ({lunch_targets[0]})", pty=True)
 
 
 def dry_run_rom(
@@ -105,7 +105,7 @@ def dry_run_rom(
     *,
     build_target_override: str | None = None,
 ) -> None:
-    print(f"=== [DRY-RUN] ROM Configuration Valid: {rom_cfg['name']} ===")
+    print(f"=== [DRY-RUN] {rom_cfg['name']} valid ===")
     print(f" Target devices: {devices}")
     print(f" Variant       : {variant}")
     print(f" Work Dir      : {rebase_work_dir(rom_cfg['work_dir'], rom_cfg['disk_mount'])}")
@@ -193,11 +193,11 @@ def build_rom_device(
     )
     if batch:
         if run_installclean:
-            print(f">>> Build configuration changed for {device}; running m installclean on stale installed outputs.", flush=True)
+            print(f">>> Config changed for {device}; running installclean.", flush=True)
         elif previous_identity == build_identity:
-            print(f">>> Build configuration matches the previous {device} build; skipping m installclean.", flush=True)
+            print(f">>> Config unchanged for {device}; skipping installclean.", flush=True)
         else:
-            print(f">>> No known stale installed outputs for {device}; skipping m installclean.", flush=True)
+            print(f">>> No stale outputs for {device}; skipping installclean.", flush=True)
 
     compile_rom(work_dir, lunch_targets, target, installclean=run_installclean)
     _save_build_identity(work_dir, device, build_identity)
@@ -218,7 +218,7 @@ def build_rom_device(
                 "to generic artifact discovery (it could upload a stale ROM zip)."
             )
         print(
-            ">>> [UPLOAD] Kernel-only build: uploading explicitly built "
+            ">>> [UPLOAD] Kernel-only: "
             + ", ".join(p.name for p in explicit_paths),
             flush=True,
         )
@@ -310,13 +310,13 @@ def build_rom_batch(
                     device_vendor=rom_cfg["device_vendor"],
                 )
             successes.append(device)
-            print(f"\n>>> [SUCCESS] {device} build succeeded!", flush=True)
+            print(f"\n>>> [OK] {device}", flush=True)
         except Exception as exc:
             failures.append(f"{device} ({exc})")
             print(f"\n>>> [FAILED] {device}: {exc}", flush=True)
-        print(f"\n>>> Device {index}/{total} finished.", flush=True)
+        print(f"\n>>> Device {index}/{total} done.", flush=True)
         if failures:
-            print(">>> Stopping device batch after the first failure; later devices were not started.", flush=True)
+            print(">>> Stopping batch after failure.", flush=True)
             break
 
     return successes, failures
@@ -414,7 +414,7 @@ def run_cli(args, sf_upload: bool, gofile_upload: bool) -> tuple[list[str], list
                         rom_successes.append(label)
                     except Exception as exc:
                         rom_failures.append(f"{label} ({exc})")
-                        print(f"\n>>> [ERROR] Failed to build {rom_name} for {device}: {exc}", flush=True)
+                        print(f"\n>>> [ERROR] Failed {rom_name} ({device}): {exc}", flush=True)
                 else:
                     ok, failed = build_rom_batch(
                         work_dir, r_cfg, ver_cfg, devices, variant,
@@ -425,14 +425,14 @@ def run_cli(args, sf_upload: bool, gofile_upload: bool) -> tuple[list[str], list
                     rom_failures.extend(f"{rom_name} {version} - {d}" for d in failed)
             except Exception as exc:
                 rom_failures.append(f"{rom_name} {version} ({exc})")
-                print(f"\n>>> [ERROR] Batch build aborted for {rom_name}: {exc}", flush=True)
+                print(f"\n>>> [ERROR] Batch aborted ({rom_name}): {exc}", flush=True)
 
             offset += len(devices)
             successes.extend(rom_successes)
             failures.extend(rom_failures)
             if rom_failures:
                 archive_failure_log(disk_mount=rom_mount, rom_key=r_key, version=version, work_dir=work_dir)
-                print(">>> Multi-ROM batch stopped after failure; preserving the source and output tree.", flush=True)
+                print(">>> Stopping batch after failure (tree kept).", flush=True)
                 break
             wipe_rom_workspace(disk_mount=rom_mount, work_dir=work_dir)
 
@@ -485,7 +485,7 @@ def run_cli(args, sf_upload: bool, gofile_upload: bool) -> tuple[list[str], list
             successes.append(label)
         except Exception as exc:
             failures.append(f"{label} ({exc})")
-            print(f"\n>>> [ERROR] Failed to build {rom_cfg['name']} for {device}: {exc}", flush=True)
+            print(f"\n>>> [ERROR] Failed {rom_cfg['name']} ({device}): {exc}", flush=True)
     else:
         batch_items = [f"{rom_cfg['name']} A{version} • {d}" + (" (Kernel)" if rom_konly else "") for d in devices]
         announce_batch_start(

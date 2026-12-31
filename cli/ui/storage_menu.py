@@ -53,7 +53,7 @@ SWAP_TARGETS = (
 
 
 def _hdd_fallback_prompt() -> bool:
-    print("\n>>> Notice: Regional SSD quota ('SSD_TOTAL_GB' = 500GB) may be exceeded.")
+    print("\n>>> SSD quota ('SSD_TOTAL_GB' = 500GB) may be exceeded.")
     ans = read_input("Create as pd-standard HDD instead? [Y/n, default: Y, e=abort]: ").strip().lower()
     return ans not in ("n", "no", "q", "quit", "exit")
 
@@ -148,11 +148,11 @@ def attach_disk_action(vm: dict, target_disk: str = "") -> bool:
         return False
     meta = get_disk_meta(disk_name, vm)
     if meta["is_general"]:
-        print(f">>> General disk '{disk_name}' attached (mounts automatically when a build starts).")
+        print(f">>> Attached '{disk_name}' (auto-mounts on build).")
     elif is_vm_running(vm):
         return mount_disk_on_vm(vm, disk_name, meta["default_mount"] or MOUNT_POINTS["rom"])
     else:
-        print(f">>> Disk is attached and will auto-mount to {meta['default_mount']} at boot.")
+        print(f">>> Attached (auto-mounts to {meta['default_mount']} on boot).")
     return True
 
 
@@ -170,17 +170,17 @@ def detach_disk_action(vm: dict, target_disk: str = "") -> bool:
         unmount_disk_on_vm(vm, disk_name)
     if not detach_disk(vm, disk_name):
         return False
-    print(f">>> Disk {disk_name} detached successfully!")
+    print(f">>> Detached {disk_name}.")
     return True
 
 
 def mount_disk_action(vm: dict, target_disk: str = "", mount_point: str = "") -> bool:
     if not is_vm_running(vm):
-        print(f"\n{YELLOW}>>> VM '{vm['instance']}' is powered OFF. Start the VM first to mount disks.{NC}")
+        print(f"\n{YELLOW}>>> VM '{vm['instance']}' is OFF. Start it to mount disks.{NC}")
         return False
     attached = sorted(secondary_disks(vm), key=lambda d: d.get("name", ""))
     if not attached:
-        print(f"\n{YELLOW}>>> No attached secondary disks found on '{vm['instance']}'.{NC}")
+        print(f"\n{YELLOW}>>> No secondary disks attached to '{vm['instance']}'.{NC}")
         return False
     usage = get_mount_info(vm)
 
@@ -215,9 +215,9 @@ def mount_disk_action(vm: dict, target_disk: str = "", mount_point: str = "") ->
             return False
         mount_point = mp_input or default_mp
 
-    print(f"\n>>> Mounting {BOLD}{target_disk}{NC} to {BOLD}{mount_point}{NC} on VM '{vm['instance']}'...")
+    print(f"\n>>> Mounting {BOLD}{target_disk}{NC} -> {BOLD}{mount_point}{NC}...")
     if mount_disk_on_vm(vm, target_disk, mount_point):
-        print(f"{GREEN}✔ Successfully mounted {target_disk} at {mount_point}!{NC}")
+        print(f"{GREEN}✔ Mounted {target_disk} at {mount_point}.{NC}")
         return True
     print(f"{RED}✖ Failed to mount {target_disk} at {mount_point}.{NC}")
     return False
@@ -230,16 +230,16 @@ def format_disk_action(vm: dict, target_disk: str = "", auto_yes: bool = False) 
         if not disk_name:
             return False
     if disk_name in (vm["instance"], *BOOT_DISK_MARKERS):
-        print(f">>> Error: '{disk_name}' is the VM boot disk and cannot be formatted.")
+        print(f">>> '{disk_name}' is the boot disk; cannot format.")
         return False
     if not disk_exists(vm, disk_name):
-        print(f">>> Error: Disk '{disk_name}' does not exist in GCP.")
+        print(f">>> Disk '{disk_name}' not found.")
         return False
     if not auto_yes:
         print_divider()
         print(f" ⚠️  CONFIRM DISK FORMAT: {disk_name}")
         print_divider()
-        print(" PERMANENTLY ERASES all source trees and build artifacts on this disk (keeps VM boot disk intact).")
+        print(" ERASES all data on this disk (boot disk stays intact).")
         if read_input(f"Type 'FORMAT' to confirm formatting {disk_name}: ").strip() != "FORMAT":
             print(">>> Aborted.")
             return False
@@ -253,7 +253,7 @@ def delete_disk_action(vm: dict, target_disk: str = "") -> bool:
         if not disk_name:
             return False
     if disk_name in (vm["instance"], *BOOT_DISK_MARKERS):
-        print(f">>> Error: '{disk_name}' is the VM boot disk and cannot be deleted.")
+        print(f">>> '{disk_name}' is the boot disk; cannot delete.")
         return False
     print_divider()
     print(f" PERMANENTLY DELETE DISK: {disk_name}")
@@ -262,7 +262,7 @@ def delete_disk_action(vm: dict, target_disk: str = "") -> bool:
         print(">>> Aborted.")
         return False
     if delete_disk_gcp(vm, disk_name):
-        print(f">>> Disk '{disk_name}' deleted successfully.")
+        print(f">>> Deleted '{disk_name}'.")
         return True
     print(f">>> Failed to delete '{disk_name}'.")
     return False
@@ -273,7 +273,7 @@ def submenu_disk_manager(vm: dict) -> None:
     while True:
         clear_screen()
         print_header("DISK MANAGEMENT (STORAGE)", f"VM: {vm['instance']} ({vm['zone']})")
-        print(f" {CYAN}Querying project & VM disks...{NC}\n", flush=True)
+        print(f" {CYAN}Loading disks...{NC}\n", flush=True)
         list_disks(vm, refresh=refresh)
         get_attached_disks(vm)
         get_mount_info(vm, refresh=refresh)
@@ -355,7 +355,7 @@ def _prompt_size(default: int) -> int:
 
 
 def submenu_delete_swap(vm: dict) -> None:
-    print(f"\n{YELLOW}>>> Searching for existing swapfiles on VM...{NC}")
+    print(f"\n{YELLOW}>>> Finding swapfiles...{NC}")
     swapfiles = find_existing_swapfiles(vm)
     print_divider()
     if swapfiles:
@@ -398,7 +398,7 @@ def submenu_swap_manager(vm: dict) -> None:
         clear_screen()
         print_header("SWAP MEMORY MANAGEMENT", f"VM: {vm['instance']}")
         if not is_vm_running(vm):
-            print(f"{RED}>>> VM is currently offline. Start the VM first.{NC}")
+            print(f"{RED}>>> VM is OFF. Start it first.{NC}")
             pause()
             return
 
@@ -438,7 +438,7 @@ def submenu_swap_manager(vm: dict) -> None:
         elif choice == "6":
             sz = _prompt_size(8)
             if sz > 0:
-                print(f">>> Creating persistent {sz}GB boot swapfile at /swapfile...")
+                print(f">>> Creating {sz}GB boot swapfile at /swapfile...")
                 print("✔ Boot swap active!" if create_boot_swap(vm, sz) else "✖ Failed to create boot swapfile.")
                 pause()
         elif choice == "7":

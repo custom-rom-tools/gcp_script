@@ -104,7 +104,7 @@ def find_target_repo(work_dir: Path, rel_file_path: str) -> tuple[Path, int]:
     return work_dir, 1
 
 
-def apply_patch_file(work_dir: Path, patch_file: Path) -> bool:
+def apply_patch_file(work_dir: Path, patch_file: Path, *, progress: str = "") -> bool:
     """
     Safely apply a unified diff / patch file to the appropriate repository.
     Handles strip levels, checks for existing application, and falls back to -3.
@@ -113,6 +113,7 @@ def apply_patch_file(work_dir: Path, patch_file: Path) -> bool:
         return False
 
     patch_name = patch_file.name
+    prog = f" {progress}" if progress else ""
     rel_files = parse_patch_target_files(patch_file)
 
     target_repo = work_dir
@@ -131,7 +132,7 @@ def apply_patch_file(work_dir: Path, patch_file: Path) -> bool:
             cmd = ["git", "-C", str(target_repo), "apply", "--reverse", "--check"] + extra + [p_level, str(patch_file)]
             res_rev = subprocess.run(cmd, capture_output=True, text=True)
             if res_rev.returncode == 0:
-                print(f">>> [PATCH] Already applied: {patch_name} (in {target_repo.name})")
+                print(f">>> [PATCH] Already applied{prog}: {patch_name} ({target_repo.name})", flush=True)
                 return True
 
     # 2. Try applying cleanly
@@ -143,7 +144,7 @@ def apply_patch_file(work_dir: Path, patch_file: Path) -> bool:
                 cmd_apply = ["git", "-C", str(target_repo), "apply", "--whitespace=nowarn"] + extra + [p_level, str(patch_file)]
                 res_apply = subprocess.run(cmd_apply, capture_output=True, text=True)
                 if res_apply.returncode == 0:
-                    print(f">>> [PATCH] Successfully applied: {patch_name} (to {target_repo.name} {p_level})")
+                    print(f">>> [PATCH] Applied{prog}: {patch_name} ({target_repo.name} {p_level})", flush=True)
                     return True
 
     # 3. Try with 3-way merge fallback
@@ -151,7 +152,7 @@ def apply_patch_file(work_dir: Path, patch_file: Path) -> bool:
         cmd_3way = ["git", "-C", str(target_repo), "apply", "-3", "--whitespace=nowarn", p_level, str(patch_file)]
         res_3way = subprocess.run(cmd_3way, capture_output=True, text=True)
         if res_3way.returncode == 0:
-            print(f">>> [PATCH] Successfully applied (3-way): {patch_name} (to {target_repo.name})")
+            print(f">>> [PATCH] Applied (3-way){prog}: {patch_name} ({target_repo.name})", flush=True)
             return True
 
     # 4. If target_repo was a subrepo, also attempt from work_dir root
@@ -163,13 +164,13 @@ def apply_patch_file(work_dir: Path, patch_file: Path) -> bool:
                 text=True,
             )
             if res_root.returncode == 0:
-                print(f">>> [PATCH] Successfully applied: {patch_name} (at root {p_level})")
+                print(f">>> [PATCH] Applied{prog}: {patch_name} (root {p_level})", flush=True)
                 return True
 
     color_start = "\033[33m" if "NO_COLOR" not in os.environ else ""
     color_end = "\033[0m" if color_start else ""
     print(
-        f">>> [PATCH] {color_start}[NOT APPLICABLE]{color_end}: {patch_name}.",
+        f">>> [PATCH] {color_start}Skipped{color_end}{prog}: {patch_name} (not applicable)",
         flush=True,
     )
     return False
@@ -282,28 +283,24 @@ def main() -> int:
     parser.add_argument("--device", "--dev", dest="device", default="", help="Target device code")
     args = parser.parse_args()
 
-    target_desc = f"Target: {args.target or 'all'} | ROM: {args.rom or 'none'} | Flavor: {args.flavor or 'none'} | Device: {args.device or 'all'}"
-    print(f">>> [PATCH] Checking patch requirements ({target_desc})")
+    target_desc = f"target={args.target or 'all'} rom={args.rom or '-'} flavor={args.flavor or '-'} dev={args.device or 'all'}"
+    print(f">>> [PATCH] Checking ({target_desc})")
 
     work_dir = Path.cwd()
     patches_root = find_patches_dir()
 
     if not patches_root:
-        print(">>> [PATCH] No patches/ directory found. Source tree ready.")
+        print(">>> [PATCH] No patches/ dir; skipping.")
         return 0
 
     patch_files = collect_patch_files(patches_root, args.target, args.rom, args.flavor)
     if not patch_files:
-        print(">>> [PATCH] No matching .patch files found for target. Source tree ready.")
+        print(">>> [PATCH] No matching patches; skipping.")
         return 0
 
     total_patches = len(patch_files)
-    print(f">>> [PATCH] Found {total_patches} patch(es) to process from {patches_root.name}:")
     for idx, pf in enumerate(patch_files, start=1):
-        print(f">>> [PATCH] Applying ({idx}/{total_patches}): {pf.name}", flush=True)
-        apply_patch_file(work_dir, pf)
-
-    print(">>> [PATCH] All patches processed. Source tree is ready for build.")
+        apply_patch_file(work_dir, pf, progress=f"({idx}/{total_patches})")
     return 0
 
 

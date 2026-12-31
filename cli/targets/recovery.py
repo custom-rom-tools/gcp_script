@@ -101,7 +101,7 @@ def _run_recovery_build(vm: dict, name: str, label: str, device: str) -> None:
     if opts is None:
         return
 
-    print(f"\n>>> Starting {label} build on VM...", flush=True)
+    print(f"\n>>> Starting {label}...", flush=True)
     dispatch_build(
         vm,
         target_type="recovery",

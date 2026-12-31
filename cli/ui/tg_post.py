@@ -249,7 +249,7 @@ def _clean_maintainer_url(value: str) -> str:
 
 def _read_multiline(prompt_text: str) -> list[str]:
     print(prompt_text)
-    print(f" {DIM}(Enter each line; submit an empty line to finish){NC}")
+    print(f" {DIM}(Blank line to finish){NC}")
     lines: list[str] = []
     while True:
         try:
@@ -798,7 +798,7 @@ def _prompt_links_and_details(spec: dict) -> str:
         if ss_files:
             found_bits.append(f"{len(ss_files)} screenshot(s)")
         print(f" {BOLD}Assets :{NC} {CYAN}{assets['folder']}{NC} ({', '.join(found_bits) or 'no images'})")
-    print(f"\n {DIM}Press Enter to skip optional fields (0=back, e=abort, q=quit):{NC}\n")
+    print(f"\n {DIM}Enter=skip, 0=back, e=abort, q=quit{NC}\n")
 
     def _ask(prompt_str: str) -> str:
         val = read_input(prompt_str).strip()
@@ -832,7 +832,7 @@ def _prompt_links_and_details(spec: dict) -> str:
                 parts.append(f"version={sf_meta['release_version']}")
             if sf_meta.get("build_date"):
                 parts.append(f"date={sf_meta['build_date']}")
-            print(f" {DIM}Detected from link: {', '.join(parts)}{NC}")
+            print(f" {DIM}Detected: {', '.join(parts)}{NC}")
 
     raw_xda = _ask(" XDA Thread link [optional]: ")
     if raw_xda in ("__BACK__", "__ABORT__"):
@@ -977,13 +977,13 @@ def submenu_tg_post() -> None:
                 if spec.get("post_screenshots") and spec.get("screenshots"):
                     ss_ch = _ss_chat_id_from_url(spec.get("screenshots_url", ""))
                     if ss_ch:
-                        print(f"\n {CYAN}>>> Uploading {len(spec['screenshots'])} screenshot(s) to {ss_ch}...{NC}")
+                        print(f"\n {CYAN}>>> Uploading {len(spec['screenshots'])} screenshot(s) -> {ss_ch}...{NC}")
                         ss_ok, ss_err, first_id = send_screenshots_album(token, ss_ch, spec["screenshots"], _build_ss_caption(spec))
                         if ss_ok and first_id:
                             post_spec["screenshots_post_url"] = f"https://t.me/{ss_ch.lstrip('@')}/{first_id}"
                             print(f" {GREEN}>>> Screenshots posted: {post_spec['screenshots_post_url']}{NC}")
                         elif not ss_ok:
-                            print(f" {RED}>>> Screenshots upload failed: {ss_err}{NC}")
+                            print(f" {RED}>>> Screenshots failed: {ss_err}{NC}")
                             cont = read_input(" Continue posting main release without updating screenshots link? [y/N]: ").strip().lower()
                             if cont not in ("y", "yes"):
                                 continue
@@ -993,5 +993,5 @@ def submenu_tg_post() -> None:
                     print(f"\n {GREEN}>>> Posted to {channel_id}!{NC}")
                     pause()
                     return
-                print(f"\n {RED}>>> Failed to post: {err}{NC}")
+                print(f"\n {RED}>>> Post failed: {err}{NC}")
                 pause()

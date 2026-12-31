@@ -107,7 +107,7 @@ def _run_linux_build(vm: dict, linux_key: str, label: str, device: str) -> None:
     if opts is None:
         return
 
-    print(f"\n>>> Starting {label} Linux OS build on {mount}...", flush=True)
+    print(f"\n>>> Starting {label}...", flush=True)
     dispatch_build(
         vm,
         target_type="linux",
@@ -175,7 +175,7 @@ def submenu_download_linux(vm: dict, download_fn) -> None:
         clear_screen()
         mount = entries[0][1].get("disk_mount") if entries else ""
         print_header(f"DOWNLOAD LINUX OS BUILDS ({mount})" if mount else "DOWNLOAD LINUX OS BUILDS")
-        print(" Select Linux OS target to download:\n")
+        print(" Select target:\n")
         for idx, (_key, cfg) in enumerate(entries, 1):
             print(f"   {GREEN}{idx}){NC} {cfg['name']}")
         all_num = len(entries) + 1

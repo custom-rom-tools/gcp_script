@@ -188,7 +188,7 @@ def submenu_kernel_target_build(vm: dict, version: str = "") -> None:
         return
 
     mount = kernel_cfg["disk_mount"]
-    print(f"\n>>> Starting standalone {name} A{version} ({flavor}) AnyKernel3 build on {mount}...", flush=True)
+    print(f"\n>>> Starting {name} A{version} ({flavor})...", flush=True)
     dispatch_build(
         vm,
         target_type="kernel",
@@ -214,7 +214,7 @@ def submenu_kernel_builds(vm: dict) -> None:
     while True:
         clear_screen()
         print_header(f"STANDALONE KERNEL BUILDS MENU (AnyKernel3 / {MOUNT_POINTS['kernel']})")
-        print(f" Builds flashable AnyKernel3 .zip using dedicated {DISK_PRESETS['kernel']['name']} at {MOUNT_POINTS['kernel']}:\n")
+        print(f" AnyKernel3 .zip ({DISK_PRESETS['kernel']['name']}, {MOUNT_POINTS['kernel']}):\n")
         for idx, ver in enumerate(versions, 1):
             print(f"   {GREEN}{idx}){NC} Android {ver} Kernel ({kernel_name} AnyKernel3)")
         print(f"\n   {CYAN}0){NC} Back\n   {RED}q){NC} Quit")

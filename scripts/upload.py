@@ -135,10 +135,10 @@ def main() -> None:
 
     files = resolve_artifacts(raw_inputs, build_type=build_type, remote_subdir=remote_subdir)
     if not files:
-        print(f">>> [ERROR] No valid build artifacts found for target '{target_arg}' (build_type: {build_type}).")
+        print(f">>> [ERROR] No artifacts for '{target_arg}' ({build_type}).")
         sys.exit(1)
 
-    print(f"\nArtifacts to upload ({len(files)}):")
+    print(f"\nUploading {len(files)} file(s):")
     for f in files:
         try:
             print(f" - {f.name} ({f.stat().st_size / (1024 * 1024):.2f} MB)")
@@ -169,7 +169,7 @@ def main() -> None:
     run_sf = bool(do_sf and key_file)
 
     if run_sf and do_gofile:
-        print("\n>>> [UPLOAD] Uploading to SourceForge and Gofile.io in parallel...", flush=True)
+        print("\n>>> [UPLOAD] Uploading to SourceForge + Gofile...", flush=True)
         with ThreadPoolExecutor(max_workers=2) as pool:
             sf_fut = pool.submit(upload_sf, files, remote_subdir, key_file, quiet_console=True, error_out=errors_out)
             gf_fut = pool.submit(upload_fallback, files, remote_subdir, errors_out=errors_out)
@@ -186,24 +186,24 @@ def main() -> None:
                 uploaded_links.append(("SourceForge", remote_subdir, sf_url))
                 sf_ok = True
         elif not do_sf:
-            print("\n>>> [SOURCEFORGE] Skipped (not enabled for this build).")
+            print("\n>>> [SF] Skipped (disabled).")
 
         fallback_to_gofile = gofile_fallback and do_sf and not sf_ok and not do_gofile
         if fallback_to_gofile:
-            print("\n>>> [FALLBACK] SourceForge upload failed; falling back to Gofile.io...")
+            print("\n>>> [FALLBACK] SF failed; using Gofile...")
         if do_gofile or fallback_to_gofile:
             uploaded_links.extend(upload_fallback(files, remote_subdir=remote_subdir, errors_out=errors_out))
         else:
-            print("\n>>> [GOFILE] Skipped (not enabled for this build).")
+            print("\n>>> [GOFILE] Skipped (disabled).")
 
     for prov, err_msg in errors_out.items():
         record_upload_failure(prov, err_msg, target=remote_subdir)
 
     if errors_out:
-        print("\n=== FAILED UPLOADS SUMMARY ===")
+        print("\n=== FAILED UPLOADS ===")
         for prov, err_msg in errors_out.items():
             print(f" [{prov}] {err_msg}")
-        print("==============================")
+        print("======================")
 
     record_links(uploaded_links, remote_subdir)
     recorded_failures = read_upload_failures()
@@ -216,9 +216,9 @@ def main() -> None:
             failed=not uploaded_links,
         )
     if uploaded_links:
-        print("\nUpload complete.")
+        print("\n>>> [UPLOAD] Done.")
     elif do_sf or do_gofile:
-        print("\n>>> [WARN] No upload provider returned a download link.")
+        print("\n>>> [WARN] No upload link returned.")
         sys.exit(1)
 
 

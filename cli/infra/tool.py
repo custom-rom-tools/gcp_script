@@ -34,12 +34,12 @@ def upload_env_file(vm: dict, local_path: str = ".env") -> bool:
         print(">>> Error: Target VM is offline.")
         return False
 
-    print(f">>> Pushing {env_file.name} to ~/.build_env on {vm['instance']}...")
+    print(f">>> Syncing env ({env_file.name})...", end="", flush=True)
     res = vm_push(vm, [env_file], "~/.build_env")
     if res.returncode != 0:
         detail_lines = (res.stderr or res.stdout or "").strip().splitlines()
-        detail = detail_lines[-1] if detail_lines else "SSH connection failed"
-        print(f">>> Environment sync failed ({detail}); waiting for VM SSH and retrying once...", flush=True)
+        detail = detail_lines[-1] if detail_lines else "SSH failed"
+        print(f" failed ({detail}); retrying...", flush=True)
         reset_ssh_control_sockets()
         from cli.infra.vm import ensure_vm_online
         if ensure_vm_online(vm):
@@ -48,7 +48,7 @@ def upload_env_file(vm: dict, local_path: str = ".env") -> bool:
         print((res.stderr or res.stdout or "").strip())
         return False
     vm_exec(vm, "chmod 600 ~/.build_env && sed -i 's/\\r$//' ~/.build_env", check=False, timeout=15)
-    print(">>> Secrets & Upload config synced cleanly to VM.")
+    print(" ok.", flush=True)
     return True
 
 
@@ -57,13 +57,12 @@ def sync_env_to_vm(vm: dict) -> bool:
     candidates = (REPO_ROOT / ".env", Path.cwd() / ".env", Path.home() / ".build_env")
     env_file = next((path for path in candidates if path.is_file()), None)
     if env_file is None:
-        print(">>> No local .env or ~/.build_env found; leaving the VM's existing ~/.build_env unchanged.")
+        print(">>> No local .env found; keeping VM ~/.build_env.")
         return True
     from cli.infra.vm import ensure_vm_online
     if not ensure_vm_online(vm):
-        print(f">>> Error: VM '{vm.get('instance', 'VM')}' is not reachable.")
+        print(f">>> Error: VM '{vm.get('instance', 'VM')}' unreachable.")
         return False
-    print(f">>> Syncing environment to VM before operation ({env_file.name})...", flush=True)
     return upload_env_file(vm, str(env_file))
 
 
@@ -77,14 +76,14 @@ def upload_sf_key(vm: dict, key_path: str = "") -> bool:
         print(">>> Error: Target VM is offline.")
         return False
 
-    print(f">>> Pushing {key.name} to ~/.ssh/sf_key on {vm['instance']}...")
+    print(f">>> Syncing SF key ({key.name})...", end="", flush=True)
     vm_exec(vm, "mkdir -p ~/.ssh && chmod 700 ~/.ssh", check=False, timeout=15)
     res = vm_push(vm, [key], "~/.ssh/sf_key")
     if res.returncode != 0:
-        print((res.stderr or res.stdout or "").strip())
+        print(f" failed: {(res.stderr or res.stdout or '').strip()}")
         return False
     vm_exec(vm, "chmod 600 ~/.ssh/sf_key", check=False, timeout=15)
-    print(">>> SourceForge SSH key deployed successfully.")
+    print(" ok.", flush=True)
     return True
 
 
@@ -122,7 +121,7 @@ def sync_sf_key_to_vm(vm: dict) -> bool:
     candidates.extend([Path.home() / ".ssh" / "sf_key", Path.home() / ".ssh" / "sourceforge_key"])
     key = next((c for c in candidates if c.is_file() and c.stat().st_size > 0), None)
     if key is None:
-        print(">>> [WARN] Local SourceForge SSH key not found; VM will use any existing ~/.ssh/sf_key.", flush=True)
+        print(">>> [WARN] No local SF key; keeping VM ~/.ssh/sf_key.", flush=True)
         return False
 
     digest = hashlib.sha256(key.read_bytes()).hexdigest()
@@ -134,7 +133,6 @@ def sync_sf_key_to_vm(vm: dict) -> bool:
     )
     if (chk.stdout or "").strip() == digest:
         return True
-    print(f">>> Syncing SourceForge SSH key ({key.name} -> ~/.ssh/sf_key) to VM...", flush=True)
     return upload_sf_key(vm, str(key))
 
 

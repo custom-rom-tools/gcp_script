@@ -27,7 +27,7 @@ class UploadQueue:
         self._jobs: list[tuple[str, Future[bool]]] = []
 
     def submit(self, device: str, *args, **kwargs) -> None:
-        print(f">>> Upload for {device} started in background; continuing with the next device.", flush=True)
+        print(f">>> Upload queued for {device}.", flush=True)
         self._jobs.append((device, self._executor.submit(upload_artifacts, *args, **kwargs)))
 
     def finish(self) -> list[str]:
@@ -154,6 +154,9 @@ def build_target_session(
     batch_index: int = 1,
     batch_total: int = 1,
     preset_stages: dict[str, str] | None = None,
+    mode: str = "",
+    base_repo: str = "",
+    manifest: str = "",
 ) -> Iterator[dict]:
     """Scope live progress, stage timers, upload links, and completion notifications to a single target."""
     if env_truthy("GCP_BUILD_DRY_RUN", False):
@@ -227,6 +230,9 @@ def build_target_session(
                 batch_info="" if batch_items else batch_info,
                 batch_items=batch_items,
                 disk=os.environ.get("GCP_BUILD_DISK", ""),
+                mode=mode,
+                base_repo=base_repo,
+                manifest=manifest,
             )
         reporter.start()
         yield session_state
@@ -245,13 +251,14 @@ def build_target_session(
     finally:
         reporter.stop()
         elapsed = time.monotonic() - start_ts
+        active_elapsed = max(0.0, elapsed - float(reporter.stage_durations.get("wait") or 0.0))
         new_links = get_new_upload_links(initial_links)
         upload_failures = read_upload_failures()
         final_label = str(session_state.get("label") or label)
         tracked_tg = reporter.tracked_tg_ids
         if cancelled:
             if batch_total > 1:
-                update_batch_queue(batch_index, "cancelled", duration_secs=elapsed, finalize=True)
+                update_batch_queue(batch_index, "cancelled", duration_secs=active_elapsed, finalize=True)
             notify_build_result(
                 [],
                 [],
@@ -285,7 +292,7 @@ def build_target_session(
                 update_batch_queue(
                     batch_index,
                     "succeeded",
-                    duration_secs=elapsed,
+                    duration_secs=active_elapsed,
                     finalize=(batch_index >= batch_total),
                 )
         else:
@@ -379,17 +386,17 @@ def sync_sources(work_dir: Path) -> None:
 
     for attempt, jobs in enumerate(retry_jobs, start=1):
         sync_cmd = f"repo sync -c -j{jobs} --force-sync --no-clone-bundle --no-tags --retry-fetches=3"
-        print(f"\n>>> [SYNC] Running repo sync with -j{jobs} (attempt {attempt}/{len(retry_jobs)})...", flush=True)
+        print(f"\n>>> [SYNC] repo sync -j{jobs} (try {attempt}/{len(retry_jobs)})...", flush=True)
         if run_command(sync_cmd, cwd=work_dir, check=False, pty=True) == 0:
-            print(">>> [SYNC] Repository synchronization completed successfully.", flush=True)
+            print(">>> Repo sync ok.", flush=True)
             return
 
         if attempt < len(retry_jobs):
             delay = retry_delays[min(attempt - 1, len(retry_delays) - 1)]
             next_jobs = retry_jobs[attempt]
             print(
-                f"\n>>> [WARN] repo sync failed (attempt {attempt}/{len(retry_jobs)}, possible HTTP 429 rate limit).\n"
-                f">>> Adaptive backoff: Cleaning locks, waiting {delay}s, and lowering concurrency to -j{next_jobs}...",
+                f"\n>>> [WARN] repo sync failed (try {attempt}/{len(retry_jobs)}); "
+                f"retrying in {delay}s with -j{next_jobs}...",
                 flush=True,
             )
             time.sleep(delay)
@@ -405,7 +412,7 @@ def clone_local_manifest(work_dir: Path, url: str, branch: str) -> None:
     run_command(
         f"git clone --progress -b {shlex.quote(branch)} {shlex.quote(url)} .repo/local_manifests",
         cwd=work_dir,
-        label=f">>> Cloning local manifest {url} [{branch}]",
+        label=f"Cloning manifest {url} [{branch}]",
     )
 
 
@@ -415,7 +422,7 @@ def repo_init(work_dir: Path, url: str, branch: str, *, git_lfs: bool = False) -
     run_command(
         f"repo init -q -u {shlex.quote(url)} -b {shlex.quote(branch)}{lfs}",
         cwd=work_dir,
-        label=f">>> Initializing repo {url} [{branch}]",
+        label=f"Repo init {url} [{branch}]",
     )
     cloned_repo = work_dir / ".repo" / "repo" / "repo"
     if cloned_repo.is_file():
@@ -450,7 +457,7 @@ def upload_artifacts(
     ]
     uploader = next((c for c in candidates if c.is_file()), None)
     if not uploader:
-        print(">>> [WARN] upload.py is missing; artifacts were not uploaded.", flush=True)
+        print(">>> [WARN] upload.py missing; skipping upload.", flush=True)
         return False
 
     explicit = [p for p in (artifact_paths or []) if p.is_file() and p.stat().st_size > 0]
@@ -496,10 +503,10 @@ def upload_artifacts(
         clear_upload_progress()
     except Exception:
         pass
-    print(f"\n>>> Uploading artifacts to {remote_subdir}...", flush=True)
+    print(f"\n>>> Uploading to {remote_subdir}...", flush=True)
     rc = run_command(" ".join(uploader_cmd), cwd=work_dir, check=False, env=env)
     if rc != 0:
-        print(f">>> [ERROR] Upload failed for {device} ({remote_subdir}).", flush=True)
+        print(f">>> [ERROR] Upload failed: {device} ({remote_subdir})", flush=True)
     return rc == 0
 
 
@@ -596,12 +603,12 @@ def archive_failure_log(
     if not copied:
         return None
 
-    print(f"\n>>> [FAILURE LOG ARCHIVED] Preserved build log to: {dest_log}", flush=True)
+    print(f"\n>>> [LOG] Saved failure log: {dest_log}", flush=True)
     try:
         lines = dest_log.read_text(encoding="utf-8", errors="replace").splitlines()[-100:]
         err_lines = [l for l in lines if any(k in l.lower() for k in ("failed:", "ninja: build stopped", "error:"))]
         if err_lines:
-            print(">>> [DETECTED COMPILATION ERRORS]:", flush=True)
+            print(">>> [ERRORS]:", flush=True)
             for el in err_lines[-5:]:
                 print(f"    {el}", flush=True)
     except Exception:
@@ -616,14 +623,14 @@ def archive_failure_log(
 
 def wipe_rom_workspace(disk_mount: str | Path, work_dir: Path | None = None) -> None:
     """Delete ROM workspace folder to reclaim disk space while preserving swapfile and logs."""
-    print("\n>>> [CLEANUP] Removing ROM workspace folder to free disk space (strictly preserving swapfile)...", flush=True)
+    print("\n>>> [CLEANUP] Cleaning workspace (keeping swapfile)...", flush=True)
     try:
         os.chdir(Path.home())
     except Exception:
         pass
 
     if work_dir and work_dir.exists():
-        print(f"    Removing workspace folder: {work_dir}...", flush=True)
+        print(f"    Removing {work_dir}...", flush=True)
         subprocess.run(["rm", "-rf", str(work_dir)], check=False)
 
     mount_path = Path(disk_mount)
@@ -649,7 +656,7 @@ def wipe_rom_workspace(disk_mount: str | Path, work_dir: Path | None = None) -> 
                 else:
                     item.unlink(missing_ok=True)
             except Exception as exc:
-                print(f"    Warning: could not remove {item.name}: {exc}", flush=True)
+                print(f"    [WARN] rm {item.name}: {exc}", flush=True)
 
     subprocess.run(["sync"], check=False)
-    print(">>> [CLEANUP] Workspace folder removed. Disk space reclaimed (swapfile preserved).", flush=True)
+    print(">>> Cleanup done (swap kept).", flush=True)

@@ -103,7 +103,7 @@ def submenu_gitcookies(vm: dict) -> None:
     if not require_vm_running(vm, "configure .gitcookies"):
         pause()
         return
-    print(" Paste cookie content or full shell snippet below, then press Enter on a blank line:")
+    print(" Paste cookie content or snippet, then blank line:")
     lines: list[str] = []
     while True:
         try:

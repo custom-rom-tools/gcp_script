@@ -53,18 +53,34 @@ _REPO_SYNC_PCT_RE = re.compile(r"(Fetching|Checking out|Syncing)(?:\s+(?:project
 _GIT_PROGRESS_RE = re.compile(r"(Receiving objects|Resolving deltas|Compressing objects):\s*(\d+)%\s*\((\d+)/(\d+)\)", re.IGNORECASE)
 _STAGE_KEY_RE = re.compile(r">>>\s*\[STAGE:([a-z0-9_-]+)\]\s*(.*)$", re.IGNORECASE)
 _CLEAN_PROGRESS_RE = re.compile(r">>>\s*\[CLEAN\]\s*Checked\s+(\d+)/(\d+)\s+repositories", re.IGNORECASE)
-_PATCH_PROGRESS_RE = re.compile(r">>>\s*\[PATCH\]\s*Applying\s+\(?(\d+)/(\d+)\)?", re.IGNORECASE)
+_PATCH_PROGRESS_RE = re.compile(
+    r">>>\s*\[PATCH\]\s*(?:Applied(?:\s+\(3-way\))?|Already applied|Skipped|Reverted|Already reverted|Failed|Applying)\s+\(?(\d+)/(\d+)\)?",
+    re.IGNORECASE,
+)
 _KERNEL_CFG_RE = re.compile(r"^>>>\s*Configuring\s+(.+)$", re.IGNORECASE)
 _KERNEL_COMPILE_RE = re.compile(r"^>>>\s*Compiling\s+kernel\b", re.IGNORECASE)
 _AK3_PKG_RE = re.compile(r"^>>>\s*\[PACKAGE\]\s*(.+)$", re.IGNORECASE)
 _LINUX_PKG_RE = re.compile(r"^>>>\s*Packaging\s+\d+\s+Linux\s+OS\s+image", re.IGNORECASE)
 _ROOTFS_RPM_BUILD_RE = re.compile(r"^\*\s*Building\s+rpm/([^\s]+)", re.IGNORECASE)
 _ROOTFS_RPM_DONE_RE = re.compile(r"^\*\s*Building\s+of\s+([^\s]+)\s+finished\s+successfully", re.IGNORECASE)
-_ROOTFS_MIC_INSTALL_RE = re.compile(r"\bInstalling:\s+(\S+).*?\[(\d+)/(\d+)\]", re.IGNORECASE)
+_ROOTFS_MIC_INSTALL_RE = re.compile(
+    r"(?:\bInstalling:\s+(\S+).*?\[\s*(\d+)\s*/\s*(\d+)\s*\]|\(\s*(\d+)\s*/\s*(\d+)\s*\)\s+Installing:\s+(\S+))",
+    re.IGNORECASE,
+)
+_ROOTFS_MIC_RETRIEVE_RE = re.compile(
+    r"(?:\bRetrieving(?:\s+package)?\s+:?\s*\S+.*?\[\s*(\d+)\s*/\s*(\d+)\s*\]|\(\s*(\d+)\s*/\s*(\d+)\s*\)\s+Retrieving:\s+\S+)",
+    re.IGNORECASE,
+)
+_ROOTFS_CURL_PCT_RE = re.compile(
+    r"^\s*(\d{1,3})\s+(\d+(?:\.\d+)?[kMGTP]?)\s+\d{1,3}\s+\d+(?:\.\d+)?[kMGTP]?\s+\d+\s+\d+\s+[\d.]+[kMGTP]?\s+[\d.]+[kMGTP]?\s+(?:--:--:--|\d+:\d+:\d+)\s+(?:--:--:--|\d+:\d+:\d+)\s+(?:--:--:--|\d+:\d+:\d+)\s+[\d.]+[kMGTP]?\s*$"
+)
 _ROOTFS_MIC_REFRESH_RE = re.compile(r"\bRefreshing\s+repository:\s*(\S+)", re.IGNORECASE)
 _ROOTFS_MIC_PACK_RE = re.compile(r"\bPack\s+rootfs\s+to\b", re.IGNORECASE)
 _ROOTFS_MIC_SCRIPTS_RE = re.compile(r"\bRunning\s+pack\s+scripts\b", re.IGNORECASE)
-_ROOTFS_UT_CMD_RE = re.compile(r"^>>>\s*(Downloading\s+.+|Building\s+bootable\s+Halium\s+boot\.img|Building\s+bootable\s+Ubuntu\s+Touch\s+rootfs\b.*)", re.IGNORECASE)
+_ROOTFS_UT_CMD_RE = re.compile(
+    r"^>>>\s*(Downloading\s+.+|Installing\s+Sailfish\s+Platform\s+SDK\b.*|Building\s+bootable\s+Halium\s+boot\.img|Building\s+bootable\s+Ubuntu\s+Touch\s+rootfs\b.*)",
+    re.IGNORECASE,
+)
 _SOONG_FINAL_BUILD_MARKER = ">>> [SOONG_FINAL_BUILD]"
 _STARTING_NINJA_RE = re.compile(r"^starting ninja(?:\.\.\.)?$", re.IGNORECASE)
 _BUILD_DONE_RE = re.compile(r"^#### build completed successfully\b", re.IGNORECASE)
@@ -1100,6 +1116,9 @@ def _request_json(
                     print(f"\n>>> [WARN] {service} HTTP 429: waiting {cooldown:.1f}s before retry ({attempt}/{attempts - 1})", flush=True)
                     time.sleep(min(cooldown, RATE_LIMIT_MAX_SLEEP_SECS))
                     continue
+            if exc.code in (500, 502, 503, 504) and attempt < network_attempts:
+                time.sleep(min(2.0 * attempt, 5.0))
+                continue
             print(f"\n>>> [WARN] {service} HTTP {exc.code}: {body or exc.reason}", flush=True)
             return False, {"http_code": exc.code, "body": body, **parsed_err}
         except Exception as exc:
@@ -1150,6 +1169,9 @@ def _post_request(
                     print(f"\n>>> [WARN] {service} HTTP 429: waiting {cooldown:.1f}s before retry ({attempt}/{attempts - 1})", flush=True)
                     time.sleep(min(cooldown, RATE_LIMIT_MAX_SLEEP_SECS))
                     continue
+            if exc.code in (500, 502, 503, 504) and attempt < network_attempts:
+                time.sleep(min(2.0 * attempt, 5.0))
+                continue
             print(f"\n>>> [WARN] {service} HTTP {exc.code}: {body or exc.reason}", flush=True)
             return False
         except Exception as exc:
@@ -1540,14 +1562,25 @@ def _classify_ota_line(line_low: str) -> tuple[str, str] | None:
     return None
 
 
-def _classify_rootfs_line(ln: str) -> tuple[str, int | None, str] | None:
+def _classify_rootfs_line(ln: str, current_subphase: str = "") -> tuple[str, int | None, str] | None:
     """Extract live progress (subphase, pct, tasks) during Linux OS / Sailfish SDK / rootfs builds."""
     m = _ROOTFS_MIC_INSTALL_RE.search(ln)
     if m:
-        done_n, total_n = int(m.group(2)), int(m.group(3))
+        done_n, total_n = int(m.group(2) or m.group(4)), int(m.group(3) or m.group(5))
         if total_n > 0:
             pct_val = min(100, int((done_n * 100) / total_n))
             return "Installing Rootfs", pct_val, f"{done_n}/{total_n}"
+    m = _ROOTFS_MIC_RETRIEVE_RE.search(ln)
+    if m:
+        done_n, total_n = int(m.group(1) or m.group(3)), int(m.group(2) or m.group(4))
+        if total_n > 0:
+            pct_val = min(100, int((done_n * 100) / total_n))
+            return "Downloading RPMs", pct_val, f"{done_n}/{total_n}"
+    m = _ROOTFS_CURL_PCT_RE.match(ln)
+    if m and m.group(2) != "0":
+        pct_val = min(100, int(m.group(1)))
+        label = current_subphase if current_subphase.lower().startswith("downloading") else "Downloading"
+        return label, pct_val, ""
     if _ROOTFS_MIC_PACK_RE.search(ln):
         return "Packing tar.bz2", None, ""
     if _ROOTFS_MIC_SCRIPTS_RE.search(ln):
@@ -1638,7 +1671,7 @@ def _parse_log_snapshot(log_path: Path | None = None) -> dict:
                 stage_key, stage, subphase, pct, tasks = "compile", "Compile", "Compiling", None, ""
             continue
         m_ninja = _NINJA_PROGRESS_RE.match(ln)
-        if m_ninja:
+        if m_ninja and stage_key != "rootfs":
             pct_val = int(m_ninja.group(1))
             done_n, total_n = int(m_ninja.group(2)), int(m_ninja.group(3))
             tasks = f"{done_n}/{total_n}"
@@ -1678,7 +1711,7 @@ def _parse_log_snapshot(log_path: Path | None = None) -> dict:
                 subphase = ota_hit[1]
                 continue
         if stage_key == "rootfs":
-            rf_hit = _classify_rootfs_line(ln)
+            rf_hit = _classify_rootfs_line(ln, subphase)
             if rf_hit:
                 subphase, pct, tasks = rf_hit
             continue
@@ -1915,7 +1948,16 @@ def _host_label() -> tuple[str, str]:
     return key, host
 
 
-def _format_target_block_tg(target_desc: str, variant: str = "", work_dir: str = "", disk: str = "") -> list[str]:
+def _format_target_block_tg(
+    target_desc: str,
+    variant: str = "",
+    work_dir: str = "",
+    disk: str = "",
+    *,
+    mode: str = "",
+    base_repo: str = "",
+    manifest: str = "",
+) -> list[str]:
     parsed = _parse_target_details(target_desc)
     host_key, host = _host_label()
     rows = [f"🖥 <b>{host_key}:</b> <code>{html.escape(host)}</code>"]
@@ -1930,6 +1972,12 @@ def _format_target_block_tg(target_desc: str, variant: str = "", work_dir: str =
         rows.append(f"📱 <b>Device:</b> <code>{html.escape(parsed['device'])}</code>")
     if variant:
         rows.append(f"⚙️ <b>Variant:</b> <code>{html.escape(variant)}</code>")
+    if mode:
+        rows.append(f"🧩 <b>Mode:</b> <code>{html.escape(mode)}</code>")
+    if base_repo:
+        rows.append(f"🔗 <b>Base Repo:</b> <code>{html.escape(base_repo)}</code>")
+    if manifest:
+        rows.append(f"📜 <b>Manifest:</b> <code>{html.escape(manifest)}</code>")
     if work_dir:
         rows.append(f"📁 <b>Workspace:</b> <code>{html.escape(work_dir)}</code>")
     return rows
@@ -2036,6 +2084,9 @@ def _render_batch_queue_message(state: dict) -> str:
     variant = str(state.get("variant") or "")
     work_dir = str(state.get("work_dir") or "")
     disk_name = str(state.get("disk") or "")
+    mode = str(state.get("mode") or "")
+    base_repo = str(state.get("base_repo") or "")
+    manifest = str(state.get("manifest") or "")
     items = [str(x) for x in (state.get("items") or [])]
     statuses = [str(x) for x in (state.get("statuses") or [])]
     durations = [str(x) for x in (state.get("durations") or [])]
@@ -2050,7 +2101,15 @@ def _render_batch_queue_message(state: dict) -> str:
     tg_lines = [
         "🚀 <b>BUILD STARTED</b>",
         "━━━━━━━━━━━━━━━━━━",
-        *_format_target_block_tg(target_desc, variant=variant, work_dir=work_dir, disk=disk_name),
+        *_format_target_block_tg(
+            target_desc,
+            variant=variant,
+            work_dir=work_dir,
+            disk=disk_name,
+            mode=mode,
+            base_repo=base_repo,
+            manifest=manifest,
+        ),
         *_format_batch_queue_tg_lines(items, statuses, durations, overall=overall),
     ]
     if option_rows:
@@ -2152,6 +2211,9 @@ def notify_build_start(
     batch_info: str = "",
     batch_items: list[str] | None = None,
     disk: str = "",
+    mode: str = "",
+    base_repo: str = "",
+    manifest: str = "",
 ) -> dict[str, bool]:
     """Send formatted build-started (or tracked bulk queue) notification to Telegram and Discord."""
     _load_runtime_env()
@@ -2195,6 +2257,9 @@ def notify_build_start(
             "variant": variant,
             "work_dir": work_dir,
             "disk": disk_name,
+            "mode": mode,
+            "base_repo": base_repo,
+            "manifest": manifest,
             "option_rows": [[k, v] for k, v in option_rows],
             "res_lines": res_lines,
             "items": items_clean,
@@ -2215,7 +2280,15 @@ def notify_build_start(
         tg_lines = [
             header,
             "━━━━━━━━━━━━━━━━━━",
-            *_format_target_block_tg(target_desc, variant=variant, work_dir=work_dir, disk=disk_name),
+            *_format_target_block_tg(
+                target_desc,
+                variant=variant,
+                work_dir=work_dir,
+                disk=disk_name,
+                mode=mode,
+                base_repo=base_repo,
+                manifest=manifest,
+            ),
         ]
         if batch_items:
             tg_lines.append(f"📋 <b>Queue ({len(batch_items)}):</b>")
@@ -2245,6 +2318,12 @@ def notify_build_start(
         dc_fields.append({"name": "Device", "value": f"`{parsed['device']}`", "inline": True})
     if variant:
         dc_fields.append({"name": "Variant", "value": f"`{variant}`", "inline": True})
+    if mode:
+        dc_fields.append({"name": "Mode", "value": f"`{mode}`", "inline": False})
+    if base_repo:
+        dc_fields.append({"name": "Base Repo", "value": f"`{base_repo}`", "inline": False})
+    if manifest:
+        dc_fields.append({"name": "Manifest", "value": f"`{manifest}`", "inline": False})
     if is_bulk and batch_items:
         queue_block = "\n".join(f"{i}. {item}" for i, item in enumerate(batch_items[:25], start=1))
         if len(batch_items) > 25:
@@ -2289,7 +2368,13 @@ def notify_build_progress(
 
     host_key, host = _host_label()
     parsed = _parse_target_details(target_desc)
-    dur_str = _format_duration(elapsed_secs) or "0s"
+    live_durs = dict(stage_durations or {})
+    if stage_key and stage_elapsed_secs is not None:
+        live_durs[stage_key] = live_durs.get(stage_key, 0.0) + stage_elapsed_secs
+    wait_secs = float(live_durs.get("wait") or 0.0)
+    wait_str = _format_duration(wait_secs) if wait_secs >= 1.0 else ""
+    active_elapsed = max(0.0, elapsed_secs - wait_secs) if elapsed_secs is not None else None
+    dur_str = _format_duration(active_elapsed) or "0s"
     batch_suffix = f" {batch_info}" if batch_info else ""
     in_progress_title = (
         "BUILD WAITING"
@@ -2319,10 +2404,9 @@ def notify_build_progress(
         tg_lines.append("")
 
     tg_lines.append(f"⏰ <b>Elapsed:</b> <code>{html.escape(dur_str)}</code>")
+    if wait_str:
+        tg_lines.append(f"⏸ <b>Wait:</b> <code>{html.escape(wait_str)}</code>")
 
-    live_durs = dict(stage_durations or {})
-    if stage_key and stage_elapsed_secs is not None:
-        live_durs[stage_key] = live_durs.get(stage_key, 0.0) + stage_elapsed_secs
     stage_rows = _render_stage_pipeline(
         parsed["build_type"],
         stage_key,
@@ -2365,6 +2449,8 @@ def notify_build_progress(
             {"name": "Stage", "value": f"{stage}" + (f" ({subphase})" if subphase else ""), "inline": True},
             {"name": "Elapsed", "value": f"`{dur_str}`", "inline": True},
         ]
+        if wait_str:
+            dc_fields.append({"name": "Wait", "value": f"`{wait_str}`", "inline": True})
         if progress_lines:
             dc_fields.append({"name": "Progress", "value": "\n".join(f"`{pl}`" for pl in progress_lines), "inline": False})
         if stage_rows:
@@ -2564,7 +2650,7 @@ class BuildProgressReporter:
                 continue
 
             m_ninja = _NINJA_PROGRESS_RE.match(ln)
-            if m_ninja:
+            if m_ninja and self._active_stage_key != "rootfs":
                 pct_val = int(m_ninja.group(1))
                 done_n, total_n = int(m_ninja.group(2)), int(m_ninja.group(3))
                 self._cur_tasks = f"{done_n}/{total_n}"
@@ -2668,7 +2754,7 @@ class BuildProgressReporter:
                 continue
 
             if self._active_stage_key == "rootfs":
-                rf_hit = _classify_rootfs_line(ln)
+                rf_hit = _classify_rootfs_line(ln, self._subphase)
                 if rf_hit:
                     self._subphase, self._cur_pct, self._cur_tasks = rf_hit
                 continue
@@ -2872,7 +2958,9 @@ def notify_build_result(
     host_key, host = _host_label()
     parsed = _parse_target_details(target_desc)
     target_label = _target_display_label(target_desc, parsed=parsed)
-    dur_str = _format_duration(duration_secs)
+    wait_secs = float((stage_durations or {}).get("wait") or 0.0)
+    wait_str = _format_duration(wait_secs) if wait_secs >= 1.0 else ""
+    dur_str = _format_duration(max(0.0, duration_secs - wait_secs)) if duration_secs is not None else ""
     links = _clean_links(upload_links)
     failed_uploads = list(upload_failures) if upload_failures is not None else read_upload_failures()
     batch_suffix = f" {batch_info}" if batch_info else ""
@@ -2937,6 +3025,8 @@ def notify_build_result(
         tg_lines.extend(f"📈 <code>{html.escape(line)}</code>" for line in progress_lines)
     if dur_str:
         tg_lines.append(f"\n⏰ <b>Elapsed:</b> <code>{html.escape(dur_str)}</code>")
+    if wait_str:
+        tg_lines.append(f"⏸ <b>Wait:</b> <code>{html.escape(wait_str)}</code>")
     if stage_rows:
         tg_lines.append("\n🧭 <b>Build Stages:</b>")
         tg_lines.extend(f"<code>{html.escape(row)}</code>" for row in stage_rows)
@@ -2961,6 +3051,8 @@ def notify_build_result(
         dc_fields.append({"name": "Variant", "value": f"`{variant}`", "inline": True})
     if dur_str:
         dc_fields.append({"name": "Elapsed", "value": f"`{dur_str}`", "inline": True})
+    if wait_str:
+        dc_fields.append({"name": "Wait", "value": f"`{wait_str}`", "inline": True})
     if stage_rows:
         dc_fields.append({"name": "Build Stages", "value": "```\n" + "\n".join(stage_rows) + "\n```", "inline": False})
     if successes and failures:

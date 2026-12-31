@@ -182,7 +182,7 @@ def ensure_gcloud_authenticated() -> bool:
     if check_gcloud_auth():
         return True
     print("\n" + "=" * 65)
-    print(" ⚠️  No active Google Cloud account detected.")
+    print(" ⚠️  No active gcloud account.")
     print("=" * 65)
     choice = read_input("Sign in to Google Cloud now? [Y/n, default: Y, e=abort]: ").strip().lower()
     if choice in ("q", "quit", "exit"):
@@ -306,7 +306,7 @@ def prompt_reupload_options(header_detail: str = "") -> dict | None:
     if (gofile_upload := _ask_yes_no_quit("Upload to Gofile.io?", gofile_default)) is None:
         return None
     if not sf_upload and not gofile_upload:
-        print(f"\n{YELLOW}>>> No upload targets selected. Aborting.{NC}")
+        print(f"\n{YELLOW}>>> No upload targets; aborting.{NC}")
         return None
     if (auto_shutdown := prompt_auto_shutdown("upload ends")) is None:
         return None

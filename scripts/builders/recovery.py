@@ -54,7 +54,7 @@ def _ensure_recovery_dependencies(work_dir: Path, rec_cfg: dict) -> None:
                 )
             ),
             cwd=work_dir,
-            label=f">>> Cloning {dependency['directory']}",
+            label=f"Cloning {dependency['directory']}",
         )
 
 
@@ -161,7 +161,7 @@ def _compile_recovery(
     targets = " ".join(shlex.quote(t) for t in build_target.split())
     commands.append("echo '>>> [SOONG_FINAL_BUILD]'")
     commands.append(f"m -j{nproc} {targets}")
-    run_command(shell_join(commands), cwd=work_dir, label=f">>> Compiling {build_target} ({lunch_targets[0]})", pty=True)
+    run_command(shell_join(commands), cwd=work_dir, label=f"Compiling {build_target} ({lunch_targets[0]})", pty=True)
 
 
 def build_recovery_flavor(
@@ -250,11 +250,11 @@ def build_recovery_flavor(
                     raise RuntimeError("upload failed")
 
             successes.append(device)
-            print(f"\n>>> [SUCCESS] {rec_name} build succeeded for {device}!", flush=True)
+            print(f"\n>>> [OK] {rec_name} ({device})", flush=True)
         except Exception as exc:
             failures.append(f"{device} ({exc})")
             print(f"\n>>> [FAILED] {rec_name} for {device}: {exc}", flush=True)
-            print(">>> Stopping device batch after the first failure; later devices were not started.", flush=True)
+            print(">>> Stopping batch after failure.", flush=True)
             break
 
     return successes, failures
@@ -282,7 +282,7 @@ def run_cli(args, sf_upload: bool, gofile_upload: bool) -> tuple[list[str], list
 
     if args.dry_run:
         for flavor, cfg, devices, variant in plan:
-            banner(f"=== [DRY-RUN] Recovery Configuration Valid: {cfg['name']} ===")
+            banner(f"[DRY-RUN] {cfg['name']} valid")
             print(f" Devices : {devices}")
             print(f" Variant : {variant}")
             print(f" Work Dir: {rebase_work_dir(cfg['work_dir'], cfg['disk_mount'])}")

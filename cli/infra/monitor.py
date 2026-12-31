@@ -393,7 +393,7 @@ def follow_live_logs(vm: dict, lines: int = 400, log_path: str = "") -> int:
     if not path:
         print(">>> No build log found.")
         return 1
-    print(f">>> Following {path} in realtime (last {lines} lines, Ctrl+C to stop)\n")
+    print(f">>> Tailing {path} (Ctrl+C to stop)\n")
     cmd = f"tail -n {int(lines)} -F -- {shlex.quote(path)}"
     while True:
         wait_while_mac_locked()
@@ -402,21 +402,21 @@ def follow_live_logs(vm: dict, lines: int = 400, log_path: str = "") -> int:
             return rc
         reset_ssh_control_sockets()
         if rc == 254 or is_mac_screen_locked():
-            print("\n>>> Mac locked — paused live log stream. Will resume cleanly on unlock... (Ctrl+C to stop)", flush=True)
+            print("\n>>> Mac locked — paused. Resuming on unlock... (Ctrl+C to stop)", flush=True)
         else:
             state, _ = get_vm_state(vm, refresh=True)
             if state in VM_SHUTDOWN_STATES:
-                print(f"\n>>> VM '{vm.get('instance', '')}' is now {state}.")
+                print(f"\n>>> VM '{vm.get('instance', '')}' is {state}.")
                 return 0
-            print("\n>>> Log stream disconnected (Mac sleep/network drop). Auto-reconnecting... (Ctrl+C to stop)", flush=True)
+            print("\n>>> Disconnected. Reconnecting... (Ctrl+C to stop)", flush=True)
         status, payload = wait_for_ssh_reconnect(vm)
         if status == "CANCELLED":
-            print("\n>>> Stopped live log stream.", flush=True)
+            print("\n>>> Log stream stopped.", flush=True)
             return 130
         if status == "SHUTDOWN":
-            print(f"\n>>> VM '{vm.get('instance', '')}' is now {payload}.")
+            print(f"\n>>> VM '{vm.get('instance', '')}' is {payload}.")
             return 0
-        print(">>> Reconnected! Resuming live log stream...\n", flush=True)
+        print(">>> Reconnected.\n", flush=True)
 
 
 def view_log_snapshot(vm: dict, log_path: str = "") -> int:
@@ -624,15 +624,15 @@ echo "BUILD_CANCEL_TIMEOUT:$status_file"
     output = (res.stdout or "").strip()
     if "BUILD_CANCELLED" in output:
         if _ensure_cancel_notification(vm):
-            print(">>> Build cancelled; cancellation notification delivered.")
+            print(">>> Build cancelled (notified).")
         else:
-            print(">>> Build cancelled, but the cancellation notification could not be delivered.")
+            print(">>> Build cancelled (notify failed).")
         return True
     if "BUILD_NOT_RUNNING" in output:
-        print(">>> No active build was found.")
+        print(">>> No active build.")
         return False
     if output.startswith("BUILD_FINISHED:"):
-        print(f">>> Build finished before cancellation: {output.split(':', 1)[1]}")
+        print(f">>> Already finished: {output.split(':', 1)[1]}")
         return False
 
     status_path = next(
@@ -640,10 +640,10 @@ echo "BUILD_CANCEL_TIMEOUT:$status_file"
         "",
     )
     if not status_path:
-        print(f">>> Error: Could not confirm build cancellation: {(res.stderr or output).strip()}")
+        print(f">>> Cancel failed: {(res.stderr or output).strip()}")
         return False
 
-    print(">>> Cancellation did not finish in time; stopping remaining build processes...")
+    print(">>> Cancel timed out; force-stopping...")
     fallback = (
         f"echo \"BUILD_STATUS: CANCELLED (forced stop, $(date))\" | sudo tee {shlex.quote(status_path)} >/dev/null; "
         "tmux kill-session -t rom-build 2>/dev/null || true; "
@@ -660,11 +660,11 @@ echo "BUILD_CANCEL_TIMEOUT:$status_file"
     )
     fallback_res = vm_exec(vm, fallback, check=False, timeout=45)
     if fallback_res.returncode != 0:
-        print(f">>> Warning: build was stopped, but cleanup reported: {(fallback_res.stderr or fallback_res.stdout).strip()}")
+        print(f">>> Cleanup warning: {(fallback_res.stderr or fallback_res.stdout).strip()}")
     if _ensure_cancel_notification(vm):
-        print(">>> Build forcibly stopped; cancellation status and notification sent.")
+        print(">>> Build force-stopped (notified).")
     else:
-        print(">>> Warning: build was forcibly stopped, but cancellation notification failed.")
+        print(">>> Build force-stopped (notify failed).")
     return True
 
 

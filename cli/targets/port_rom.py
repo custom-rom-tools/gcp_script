@@ -111,7 +111,7 @@ def prompt_port_rom_inputs(
             print(f"{RED}Invalid donor selection.{NC}")
             return None
     else:
-        print(f"   {DIM}Tip: Paste donor{ver_tag} OTA .zip URL or VM file path (e.g. {MOUNT_POINTS['port_rom']}/donors/donor.zip){NC}")
+        print(f"   {DIM}Donor{ver_tag} OTA URL or path (e.g. {MOUNT_POINTS['port_rom']}/donors/donor.zip){NC}")
         donor = read_input(f" Donor{ver_tag} OTA URL or VM path [q=quit, empty=cancel]: ").strip()
 
     if not donor or donor.lower() in ("0", "b", "back"):
@@ -150,7 +150,7 @@ def _run_port_rom_build(vm: dict, oem_key: str, oem_cfg: dict, device: str) -> N
     if opts is None:
         return
 
-    print(f"\n>>> Starting {oem_cfg['name']} Port Kitchen for {device}...", flush=True)
+    print(f"\n>>> Starting {oem_cfg['name']} Port ({device})...", flush=True)
     version = _port_android_version(oem_cfg)
     if not version:
         raise ValueError(f"No Android version configured for Port ROM '{oem_key}'.")
@@ -181,7 +181,7 @@ def submenu_port_rom_builds(vm: dict) -> None:
     while True:
         clear_screen()
         print_header(f"{ver_tag}PORT ROMS KITCHEN ({MOUNT_POINTS['port_rom']})")
-        print(f" Choose Target OEM ROM to Port onto {base_device} Base:\n")
+        print(f" Target OEM ROM (base: {base_device}):\n")
         for idx, (_key, cfg) in enumerate(entries, 1):
             print(f"   {GREEN}{idx}){NC} {cfg['name']}")
         print(f"\n   {CYAN}0){NC} Back\n   {RED}q){NC} Quit")

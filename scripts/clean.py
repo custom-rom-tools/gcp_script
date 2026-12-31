@@ -150,7 +150,7 @@ def find_target_repos(repo_root: Path) -> list[Path]:
 
 def clean_locks(repo_root: Path) -> None:
     """Remove stale *.lock files and 0-byte index files from .repo and git metadata."""
-    print(">>> Cleaning stale git & repo lock files...", flush=True)
+    print(">>> [CLEAN] Removing stale locks...", flush=True)
     repo_meta = repo_root / ".repo"
     git_dirs: set[Path] = set()
 
@@ -206,7 +206,7 @@ def clean_locks(repo_root: Path) -> None:
                         removed += 1
         except OSError:
             pass
-    print(f">>> Removed {removed} stale Git lock/index file(s).", flush=True)
+    print(f">>> [CLEAN] Removed {removed} lock/index file(s).", flush=True)
 
 
 def prepare_target_repos(repo_root: Path) -> None:
@@ -214,14 +214,14 @@ def prepare_target_repos(repo_root: Path) -> None:
     target_repos = find_target_repos(repo_root)
     if not target_repos:
         return
-    print(f">>> Inspecting {len(target_repos)} target repositories...", flush=True)
+    print(f">>> [CLEAN] Inspecting {len(target_repos)} target repo(s)...", flush=True)
     for repo_dir in target_repos:
         rel = repo_dir.relative_to(repo_root)
         if repo_dir.is_symlink():
-            print(f">>> Removing manual symlink: {rel}", flush=True)
+            print(f">>> [CLEAN] Removing symlink: {rel}", flush=True)
             repo_dir.unlink()
         elif not is_repo_managed(repo_dir, repo_root):
-            print(f">>> Removing manual/unmanaged clone: {rel}", flush=True)
+            print(f">>> [CLEAN] Removing unmanaged clone: {rel}", flush=True)
             shutil.rmtree(repo_dir, ignore_errors=True)
 
 
@@ -433,7 +433,7 @@ def reset_all_dirty_repos(repo_root: Path) -> bool:
     # Keep concurrency bounded (<= 8) with preloadIndex disabled so disk I/O stays smooth on large trees.
     workers = min(8, max(2, os.cpu_count() or 4))
     started = time.monotonic()
-    print(f">>> [CLEAN] Checking {len(repos)} repositories ({workers} workers)...", flush=True)
+    print(f">>> [CLEAN] Checking {len(repos)} repos ({workers} workers)...", flush=True)
 
     normalized: list[str] = []
     failed: list[str] = []
@@ -466,14 +466,14 @@ def reset_all_dirty_repos(repo_root: Path) -> bool:
     if is_tty:
         print("", flush=True)
     if normalized:
-        print(f">>> [CLEAN] Normalized {len(normalized)} dirty or misaligned repositories:")
+        print(f">>> [CLEAN] Reset {len(normalized)} repo(s):")
         for rel in sorted(normalized):
             print(f"    - {rel}")
     if failed:
-        print(f">>> [WARNING] Could not verify/reset {len(failed)} repositories:")
+        print(f">>> [WARN] Failed {len(failed)} repo(s):")
         for rel in sorted(failed):
             print(f"    - {rel}")
-    print(f">>> [CLEAN] Repository check completed in {time.monotonic() - started:.1f}s.", flush=True)
+    print(f">>> [CLEAN] Checked in {time.monotonic() - started:.1f}s.", flush=True)
     return not failed
 
 
@@ -486,13 +486,13 @@ def main() -> int:
     args, _ = parser.parse_known_args()
 
     repo_root = Path(args.path).resolve()
-    print(f"=== Starting Source Workspace Cleanup in {repo_root} ===", flush=True)
+    print(f"=== Cleaning {repo_root} ===", flush=True)
     kill_stale_processes()
     clean_locks(repo_root)
     prepare_target_repos(repo_root)
     if not reset_all_dirty_repos(repo_root):
         return 1
-    print("=== Cleanup Complete (out/ directory preserved) ===", flush=True)
+    print("=== Clean done (out/ kept) ===", flush=True)
     return 0
 
 

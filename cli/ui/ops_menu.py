@@ -51,8 +51,7 @@ from shared.config import env_truthy, load_config
 def require_vm_running(vm: dict, action: str = "continue") -> bool:
     if is_vm_running(vm):
         return True
-    print(f"\n>>> VM '{vm['instance']}' is currently powered OFF.")
-    print(f">>> Please start the VM first to {action}.")
+    print(f"\n>>> VM '{vm['instance']}' is OFF. Start it to {action}.")
     return False
 
 
@@ -61,11 +60,11 @@ def _ensure_vm_online(vm: dict, action: str) -> bool:
         return True
     clear_screen()
     print_header("VM OFFLINE")
-    print(f" {YELLOW}>>> VM '{vm['instance']}' is currently powered OFF.{NC}")
+    print(f" {YELLOW}>>> VM '{vm['instance']}' is OFF.{NC}")
     answer = read_input(f"\n Power on VM now to {action}? [Y/n, default: Y, e=abort]: ").strip().lower()
     if answer in ("n", "no", "q", "quit", "exit"):
         return False
-    print(f"\n>>> Powering on VM '{vm['instance']}'...")
+    print(f"\n>>> Starting '{vm['instance']}'...")
     return start_vm(vm) and is_vm_running(vm)
 
 
@@ -102,8 +101,7 @@ def run_download_with_lifecycle(
         cancelled = True
 
     if cancelled:
-        print(f"\n{YELLOW}>>> [CANCELLED] Download was cancelled before completion.{NC}")
-        print(f"{YELLOW}>>> Download cancelled. Keeping VM online for inspection (powers off after 30 minutes of idle).{NC}")
+        print(f"\n{YELLOW}>>> Download cancelled. VM stays on (30m idle shutdown).{NC}")
         _keep_vm_online_after_download(
             vm,
             "Download cancelled. Keeping VM online for inspection; will auto-shutdown after 30 minutes of idle.",
@@ -111,16 +109,16 @@ def run_download_with_lifecycle(
         return False
 
     if not ok:
-        print(f"\n{YELLOW}>>> Download failed. Keeping VM online for inspection (powers off after 30 minutes of idle).{NC}")
+        print(f"\n{YELLOW}>>> Download failed. VM stays on (30m idle shutdown).{NC}")
         _keep_vm_online_after_download(
             vm,
             "Download failed. Keeping VM online for inspection; will auto-shutdown after 30 minutes of idle.",
         )
         return False
 
-    print(f"\n{GREEN}>>> [SUCCESS] Download completed successfully!{NC}")
+    print(f"\n{GREEN}>>> Download done.{NC}")
     if not auto_shutdown:
-        print(f"{CYAN}>>> VM will remain alive and automatically power off after 30 minutes of idle.{NC}")
+        print(f"{CYAN}>>> VM stays on (30m idle shutdown).{NC}")
         _keep_vm_online_after_download(
             vm,
             "Auto-shutdown disabled for this download. VM stays online and powers off after 30 minutes of idle.",
@@ -129,13 +127,12 @@ def run_download_with_lifecycle(
 
     active_res = vm_exec(vm, "[ -e /run/gcp-build-active ] && echo ACTIVE || true", check=False, timeout=10)
     if "ACTIVE" in (active_res.stdout or ""):
-        print(f"\n{YELLOW}>>> An active build/upload is still running on '{vm['instance']}'; skipping download auto-shutdown.{NC}")
+        print(f"\n{YELLOW}>>> Active job on '{vm['instance']}'; skipping auto-shutdown.{NC}")
         return True
 
-    print(f"\n{YELLOW}>>> Download succeeded. Auto-shutdown requested in 10 seconds.{NC}")
-    print(f"{YELLOW}>>> Press any key to cancel shutdown and keep the VM online for inspection...{NC}")
+    print(f"\n{YELLOW}>>> Shutdown in 10s — press any key to cancel...{NC}")
     if wait_keypress_timeout(10.0):
-        print(f"\n{GREEN}>>> Auto-shutdown cancelled by user. Keeping VM online.{NC}")
+        print(f"\n{GREEN}>>> Cancelled. VM stays on (30m idle shutdown).{NC}")
         _keep_vm_online_after_download(
             vm,
             "Auto-shutdown cancelled by user after: Download succeeded. VM stays online (30-min idle watchdog active).",
@@ -161,7 +158,7 @@ def download_artifacts(
     from cli.infra.tool import sync_env_to_vm
 
     if not sync_env_to_vm(vm):
-        print(">>> Error: Could not sync the local environment to the VM; download cancelled.")
+        print(">>> Env sync failed; download cancelled.")
         return False
 
     local_dir = REPO_ROOT / "downloads" / artifact_type
@@ -246,15 +243,15 @@ def run_existing_artifact_action(
         from cli.infra.tool import sync_env_to_vm
 
         if not sync_env_to_vm(vm):
-            print(">>> Error: Could not sync the local environment to the VM; download cancelled.")
+            print(">>> Env sync failed; download cancelled.")
             pause()
             return
 
     resolved = resolve_build_disk(vm, target_type)
     mount_point = resolved["mount_point"]
-    print(f"\n>>> Preparing {artifact_label} storage at {mount_point} for {action_label.lower()}...", flush=True)
+    print(f"\n>>> Mounting {mount_point} for {action_label.lower()}...", flush=True)
     if not ensure_running(vm, resolved["disk"], mount_point):
-        print(f"{RED}>>> Could not start the VM or mount {artifact_label} storage. {action_label} cancelled.{NC}")
+        print(f"{RED}>>> Start/mount failed for {artifact_label} storage. {action_label} cancelled.{NC}")
         pause()
         return
 
@@ -270,7 +267,7 @@ def run_existing_artifact_action(
     clear_screen()
     print_header(f"{action_label.upper()} EXISTING {artifact_label.upper()} ({device})", vm["instance"])
     if not artifacts:
-        print(f"{RED}>>> No existing {artifact_label} artifacts found on the VM.{NC}")
+        print(f"{RED}>>> No {artifact_label} artifacts found.{NC}")
         pause()
         return
 
@@ -280,7 +277,7 @@ def run_existing_artifact_action(
         print(f"      {DIM}{path}{NC}")
     print_menu_footer()
     if action == "reupload":
-        print(f"{DIM}Tip: select multiple files with commas (e.g. 1,2). The ROM zip is always uploaded first.{NC}")
+        print(f"{DIM}Multi-select with commas (e.g. 1,2); ROM zip uploads first.{NC}")
         prompt_text = f"\n Select file(s) to {action_label.lower()} [0-{len(artifacts)}, e.g. 1 or 1,2, default: 0]: "
     else:
         prompt_text = f"\n Select file to {action_label.lower()} [0-{len(artifacts)}, default: 0]: "
@@ -382,7 +379,7 @@ def run_existing_artifact_action(
         reupload_extra_paths=[item[1] for item in extra_artifacts],
     )
     if not ok:
-        print(f"{RED}>>> Re-upload did not complete successfully.{NC}")
+        print(f"{RED}>>> Re-upload failed.{NC}")
     pause()
 
 
@@ -438,7 +435,7 @@ def submenu_live_tmux(vm: dict) -> None:
     print_header("LIVE BUILD SESSION (TMUX)")
     jobs = list_active_jobs(vm)["jobs"]
     if not jobs:
-        print(">>> No active tmux build session found.")
+        print(">>> No active tmux session.")
         pause()
         return
     if len(jobs) == 1:
@@ -552,7 +549,7 @@ def show_farm_specs(vm: dict) -> None:
 def _print_build_dashboard(vm: dict) -> dict:
     clear_screen()
     print_header("VM BUILD STATUS & TELEMETRY DASHBOARD", vm["instance"])
-    print(f" {CYAN}Querying remote build status & progress...{NC}", flush=True)
+    print(f" {CYAN}Loading build status...{NC}", flush=True)
     data = collect_build_status(vm)
     clear_screen()
     print_header("VM BUILD STATUS & TELEMETRY DASHBOARD", vm["instance"])
@@ -653,7 +650,7 @@ def submenu_build_status(vm: dict) -> None:
     if not is_vm_running(vm):
         clear_screen()
         print_header("BUILD STATUS & ERROR LOGS (OFFLINE)")
-        print(f" {YELLOW}>>> VM '{vm['instance']}' is currently powered OFF (Compute billing paused).{NC}\n")
+        print(f" {YELLOW}>>> VM '{vm['instance']}' is OFF (billing paused).{NC}\n")
         meta = read_metadata_state(vm)
         status = meta.get("last-build-status") or "NO_BUILD_RECORDED"
         stamp = meta.get("last-build-timestamp") or ""
@@ -782,7 +779,7 @@ def submenu_stop_build(vm: dict) -> None:
         print_menu_footer(extra_items=(("a", "Stop ALL jobs", RED),))
         sel = read_input(f"\nSelect job to stop [1-{len(jobs)}, a=ALL, 0=abort, default: 0]: ").strip().lower() or "0"
         if sel == "0":
-            print(">>> Aborted. Jobs continue running.")
+            print(">>> Aborted.")
             pause()
             return
         if sel == "a":
@@ -803,12 +800,12 @@ def submenu_stop_build(vm: dict) -> None:
     print(f"{YELLOW}>>> Active build & compilation processes:{NC}")
     print("\n".join(get_running_build_processes(vm)) or "None (No active compiler processes).")
     if read_input("\nAre you sure you want to STOP and cancel the current build? [y/N, default: N, e=abort]: ").strip().lower() not in ("y", "yes"):
-        print(">>> Aborted. Build continues running.")
+        print(">>> Aborted.")
         pause()
         return
     target_id = str(jobs[0].get("job_id") or "") if len(jobs) == 1 and not jobs[0].get("legacy") else ""
     if stop_active_build(vm, job_id=target_id):
-        print(f"{GREEN}>>> Build has been terminated.{NC}")
+        print(f"{GREEN}>>> Build stopped.{NC}")
     pause()
 
 
@@ -828,7 +825,7 @@ def submenu_vm_info(vm: dict) -> None:
             print_kv("Zone", zone)
             print_kv("CPU Platform", info.get("cpuPlatform", "Unknown"))
         else:
-            print(" Unable to retrieve instance information from GCP.")
+            print(" Could not fetch VM info.")
         print()
         show_farm_specs(vm)
         print_menu_footer(show_reload=True)
@@ -852,6 +849,6 @@ def submenu_ssh_console(vm: dict) -> None:
     if not require_vm_running(vm, "open an SSH console"):
         pause()
         return
-    print(">>> Connecting via interactive SSH... (Type 'exit' or Ctrl+D to return)\n")
+    print(">>> Connecting via SSH... ('exit' or Ctrl+D to return)\n")
     vm_exec_tty(vm, "bash -l")
     pause()

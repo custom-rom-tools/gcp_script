@@ -170,15 +170,14 @@ def soong_build_lock(label: str, work_dir: Path | str, *, poll_secs: float = 2.0
                     update_job_phase("WAITING_FOR_BUILD_SLOT")
                     announce_stage("wait", f"Queued for Soong Build Slot (after {holder_label})")
                     print(
-                        f"\n>>> [QUEUE] Sources are synced and ready. Waiting for Soong build slot "
-                        f"(currently building: {holder_label})...",
+                        f"\n>>> [QUEUE] Waiting for Soong slot (active: {holder_label})...",
                         flush=True,
                     )
                     waited = True
                 time.sleep(poll_secs)
 
         if waited:
-            print(f"\n>>> [QUEUE] Soong build slot acquired for {label}. Starting compilation!", flush=True)
+            print(f"\n>>> [QUEUE] Soong slot acquired for {label}.", flush=True)
 
         holder_info = {
             "label": label,

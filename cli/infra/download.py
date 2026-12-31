@@ -77,12 +77,12 @@ def parse_selection(text: str, count: int) -> list[int]:
 def pull_one_artifact(vm: dict, remote_path: str, local_dir: Path, label: str = "Artifact") -> bool:
     local_dir.mkdir(parents=True, exist_ok=True)
     local_dest = local_dir / Path(remote_path).name
-    print(f">>> Downloading {Path(remote_path).name} -> {local_dest}...")
+    print(f">>> Downloading {Path(remote_path).name}...")
     res = vm_pull(vm, [remote_path], str(local_dest))
     if res.returncode == 0 and local_dest.is_file():
         print(f">>> {label} saved: {local_dest}")
         return True
-    print(f">>> Error: Failed to download {remote_path}: {(res.stderr or res.stdout).strip()}")
+    print(f">>> Download failed: {(res.stderr or res.stdout).strip()}")
     return False
 
 
@@ -132,12 +132,12 @@ def download_single_log(vm: dict, remote_path: str, local_dir: Path | None = Non
     local_dir = local_dir or REPO_ROOT / "downloads" / "logs"
     local_dir.mkdir(parents=True, exist_ok=True)
     local_dest = local_dir / _local_log_filename(remote_path)
-    print(f">>> Downloading {remote_path} -> {local_dest}...")
+    print(f">>> Downloading {Path(remote_path).name}...")
     res = _pull_clean_log(vm, remote_path, local_dest)
     if res.returncode == 0 and local_dest.is_file():
         print(f">>> Log saved: {local_dest}")
         return True
-    print(f">>> Error: Failed to download {remote_path}: {(res.stderr or res.stdout).strip()}")
+    print(f">>> Download failed: {(res.stderr or res.stdout).strip()}")
     return False
 
 
@@ -198,6 +198,6 @@ def auto_download_failed_log(vm: dict, log_dir_or_mount: str) -> Path | None:
     local_file = local_dir / (base_name if base_name.startswith("build_failed_") else f"build_failed_{base_name}")
     pull = _pull_clean_log(vm, remote_log, local_file)
     if pull.returncode == 0 and local_file.is_file() and local_file.stat().st_size > 0:
-        print(f"\n>>> [AUTO-DOWNLOAD] Failed build log saved: {local_file}", flush=True)
+        print(f"\n>>> Failed log saved: {local_file}", flush=True)
         return local_file
     return None
