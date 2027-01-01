@@ -347,10 +347,26 @@ def _run_git(repo_dir: Path, args: list[str], timeout: int = 300) -> subprocess.
     )
 
 
+def _log_git_failure(
+    repo_dir: Path,
+    action: str,
+    result: subprocess.CompletedProcess[str] | None = None,
+    error: Exception | None = None,
+) -> None:
+    detail = str(error) if error else ""
+    if result is not None:
+        detail = result.stderr.strip() or result.stdout.strip() or f"exit status {result.returncode}"
+    if len(detail) > 500:
+        detail = detail[:497] + "..."
+    print(f">>> [CLEAN] ERROR {repo_dir}: {action} failed: {detail}", flush=True)
+
+
 def _check_and_fix_repo(
     repo_dir: Path,
     repo_root: Path,
     expected_spec: tuple[str, str] | None,
+    *,
+    status_timeout: int = 300,
 ) -> tuple[bool, bool, str | None]:
     """Check one repo for local changes and attached/wrong branch; fix in place if needed.
     Returns (changed, ok, rel_path).
@@ -358,11 +374,13 @@ def _check_and_fix_repo(
     rel = str(repo_dir.relative_to(repo_root))
     git_dir = _resolve_git_dir(repo_dir)
     if not git_dir:
+        _log_git_failure(repo_dir, "resolve .git", error=OSError("missing Git directory"))
         return False, False, rel
 
     try:
         head_raw = (git_dir / "HEAD").read_text(encoding="utf-8", errors="ignore").strip()
-    except OSError:
+    except OSError as exc:
+        _log_git_failure(repo_dir, "read HEAD", error=exc)
         return False, False, rel
 
     attached = head_raw.startswith("ref:")
@@ -383,10 +401,12 @@ def _check_and_fix_repo(
         status_args.append("-uno")
 
     try:
-        st = _run_git(repo_dir, status_args, timeout=300)
-    except (subprocess.TimeoutExpired, OSError):
+        st = _run_git(repo_dir, status_args, timeout=status_timeout)
+    except OSError as exc:
+        _log_git_failure(repo_dir, "git status", error=exc)
         return False, False, rel
     if st.returncode != 0:
+        _log_git_failure(repo_dir, "git status", result=st)
         return False, False, rel
 
     dirty = bool(st.stdout.strip())
@@ -395,19 +415,29 @@ def _check_and_fix_repo(
 
     try:
         if dirty:
-            if _run_git(repo_dir, ["reset", "--hard", "HEAD"]).returncode != 0:
+            reset = _run_git(repo_dir, ["reset", "--hard", "HEAD"])
+            if reset.returncode != 0:
+                _log_git_failure(repo_dir, "git reset --hard HEAD", result=reset)
                 return True, False, rel
-            if _run_git(repo_dir, ["clean", "-fd"]).returncode != 0:
+            clean = _run_git(repo_dir, ["clean", "-fd"])
+            if clean.returncode != 0:
+                _log_git_failure(repo_dir, "git clean -fd", result=clean)
                 return True, False, rel
 
         if attached or wrong_revision:
             target = expected_sha or current_sha
             if not target:
                 rev = _run_git(repo_dir, ["rev-parse", "--verify", "HEAD^{commit}"], timeout=15)
-                target = rev.stdout.strip().lower() if rev.returncode == 0 else ""
-            if target and _run_git(repo_dir, ["checkout", "--force", "--detach", target]).returncode != 0:
+                if rev.returncode != 0 or not rev.stdout.strip():
+                    _log_git_failure(repo_dir, "resolve HEAD", result=rev)
+                    return True, False, rel
+                target = rev.stdout.strip().lower()
+            checkout = _run_git(repo_dir, ["checkout", "--force", "--detach", target])
+            if checkout.returncode != 0:
+                _log_git_failure(repo_dir, f"git checkout --force --detach {target}", result=checkout)
                 return True, False, rel
-    except (subprocess.TimeoutExpired, OSError):
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        _log_git_failure(repo_dir, "git cleanup operation", error=exc)
         return True, False, rel
 
     return True, True, rel
@@ -437,6 +467,7 @@ def reset_all_dirty_repos(repo_root: Path) -> bool:
 
     normalized: list[str] = []
     failed: list[str] = []
+    timed_out: list[Path] = []
     total = len(repos)
     step = max(1, min(100, total // 20))
     is_tty = sys.stdout.isatty()
@@ -452,7 +483,19 @@ def reset_all_dirty_repos(repo_root: Path) -> bool:
             for repo_dir in repos
         }
         for done, fut in enumerate(as_completed(futures), start=1):
-            changed, ok, rel = fut.result()
+            try:
+                changed, ok, rel = fut.result()
+            except subprocess.TimeoutExpired as exc:
+                # Only read-only probes propagate timeouts. Never repeat a
+                # timed-out reset, clean or checkout.
+                repo_dir = futures[fut]
+                print(f">>> [CLEAN] {repo_dir}: {exc}. Retrying after parallel checks.", flush=True)
+                timed_out.append(repo_dir)
+                continue
+            except OSError as exc:
+                _log_git_failure(futures[fut], "inspect Git metadata", error=exc)
+                failed.append(str(futures[fut].relative_to(repo_root)))
+                continue
             if not ok and rel:
                 failed.append(rel)
             elif changed and rel:
@@ -465,6 +508,23 @@ def reset_all_dirty_repos(repo_root: Path) -> bool:
 
     if is_tty:
         print("", flush=True)
+    # Cold, large trees on the shared build disk can saturate I/O during
+    # the parallel pass. Give each slow probe one attempt on its own.
+    for repo_dir in timed_out:
+        rel = str(repo_dir.relative_to(repo_root))
+        print(f">>> [CLEAN] Retrying {rel} alone...", flush=True)
+        try:
+            changed, ok, _ = _check_and_fix_repo(
+                repo_dir, repo_root, expectations.get(rel), status_timeout=900
+            )
+        except (subprocess.TimeoutExpired, OSError) as exc:
+            _log_git_failure(repo_dir, "inspect Git metadata", error=exc)
+            failed.append(rel)
+            continue
+        if not ok:
+            failed.append(rel)
+        elif changed:
+            normalized.append(rel)
     if normalized:
         print(f">>> [CLEAN] Reset {len(normalized)} repo(s):")
         for rel in sorted(normalized):
