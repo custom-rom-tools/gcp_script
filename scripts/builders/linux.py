@@ -129,9 +129,10 @@ def _has_prebuilt_android_artifacts(
             p = stage / img
             if not (p.is_file() and p.stat().st_size > 0):
                 missing.append(str(p))
-        dtb = prod_out / "dtb.img"
-        if not (dtb.is_file() and dtb.stat().st_size > 0):
-            missing.append(str(dtb))
+        for img in ("dtb.img", "dtbo.img"):
+            p = prod_out / img
+            if not (p.is_file() and p.stat().st_size > 0):
+                missing.append(str(p))
         kernel = prod_out / "obj" / "KERNEL_OBJ" / "arch" / "arm64" / "boot" / "Image.gz"
         if not ((kernel.is_file() and kernel.stat().st_size > 0) or ((prod_out / "kernel").is_file() and (prod_out / "kernel").stat().st_size > 0)):
             missing.append(str(kernel))
